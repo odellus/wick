@@ -1,0 +1,207 @@
+//! Function transformations: reverse-mode automatic differentiation.
+//!
+//! `grad(f)` / `valueAndGrad(f)` are comptime higher-order functions. When the
+//! returned callable is traced inside a ZML compilation, it records a Wengert
+//! tape of `f`, then walks it in reverse, emitting cotangent ops into the same
+//! MLIR block. Backward ops are themselves recorded by any outer active tape,
+//! so `grad(grad(f))` works by construction.
+const std = @import("std");
+const zml = @import("zml");
+
+const tape = @import("tape.zig");
+const Tape = tape.Tape;
+const NodeId = tape.NodeId;
+const Tensor = @import("tensor.zig").Tensor;
+
+fn Arg0Of(comptime F: type) type {
+    const Args = std.meta.ArgsTuple(F);
+    return @typeInfo(Args).@"struct".field_types[0];
+}
+
+/// Returns a callable computing both `f(args)` and the gradient of the scalar
+/// result with respect to `args[0]` (a Tensor or struct of Tensors).
+pub fn valueAndGrad(comptime f: anytype) type {
+    const F = @TypeOf(f);
+    const Args = std.meta.ArgsTuple(F);
+    const Ret = @typeInfo(F).@"fn".return_type.?;
+    const Arg0 = Arg0Of(F);
+    return struct {
+        pub fn call(args: Args) struct { value: Ret, grads: Arg0 } {
+            var t = Tape.init(std.heap.page_allocator);
+            defer t.deinit();
+            t.push();
+            defer Tape.pop();
+
+            inline for (args) |arg| registerLeaves(&t, arg);
+
+            const value = @call(.auto, f, args);
+            std.debug.assert(value.rank() == 0);
+            std.debug.assert(value.dtype().class() == .float);
+
+            const grads = backward(&t, args[0], value);
+            return .{ .value = value, .grads = grads };
+        }
+    };
+}
+
+/// Gradient-only variant of `valueAndGrad`.
+pub fn grad(comptime f: anytype) type {
+    const F = @TypeOf(f);
+    const Args = std.meta.ArgsTuple(F);
+    const Arg0 = Arg0Of(F);
+    const VG = valueAndGrad(f);
+    return struct {
+        pub fn call(args: Args) Arg0 {
+            return VG.call(args).grads;
+        }
+    };
+}
+
+fn registerLeaves(t: *Tape, v: anytype) void {
+    const T = @TypeOf(v);
+    if (T == Tensor) {
+        t.put(v, .leaf);
+        return;
+    }
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| inline for (s.field_names) |fname| {
+            registerLeaves(t, @field(v, fname));
+        },
+        else => {},
+    }
+}
+
+/// Rebuild a value of the same type, replacing each Tensor leaf via `f`.
+fn mapTensors(v: anytype, ctx: anytype, comptime f: fn (@TypeOf(ctx), Tensor) Tensor) @TypeOf(v) {
+    const T = @TypeOf(v);
+    if (T == Tensor) return f(ctx, v);
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| {
+            var out: T = undefined;
+            inline for (s.field_names) |fname| {
+                @field(out, fname) = mapTensors(@field(v, fname), ctx, f);
+            }
+            return out;
+        },
+        else => return v,
+    }
+}
+
+const Cotangents = std.AutoArrayHashMapUnmanaged(NodeId, Tensor);
+
+fn accumulate(cot: *Cotangents, alloc: std.mem.Allocator, id: NodeId, contrib: Tensor) void {
+    if (id == tape.EXTERNAL) return;
+    if (cot.getPtr(id)) |slot| {
+        slot.* = slot.*.add(contrib);
+    } else {
+        cot.put(alloc, id, contrib) catch @panic("OOM");
+    }
+}
+
+/// Reduce a cotangent back to the shape of a (possibly broadcast) operand:
+/// sum over leading extra axes and over axes that were size-1 in the operand.
+fn unbroadcast(c: Tensor, target: zml.Shape) Tensor {
+    var t = c;
+    // sum is keepdims, so squeeze each summed leading axis via reshape.
+    while (t.rank() > target.rank()) {
+        t = t.sumAxis(0);
+        t = t.reshape(t.dims()[1..]);
+    }
+    for (0..target.rank()) |ax| {
+        if (target.dim(ax) == 1 and t.dim(ax) != 1) t = t.sumAxis(@intCast(ax));
+    }
+    if (!std.mem.eql(i64, t.dims(), target.dims())) t = t.reshape(target.dims());
+    return t;
+}
+
+fn backward(t: *Tape, arg0: anytype, result: Tensor) @TypeOf(arg0) {
+    const alloc = t.allocator();
+    var cot: Cotangents = .empty;
+    const result_id = t.ref(result);
+    std.debug.assert(result_id != tape.EXTERNAL);
+    cot.put(alloc, result_id, Tensor.scalar(1, result.dtype())) catch @panic("OOM");
+
+    // Snapshot: backward ops append to the same tape but are not re-processed.
+    const n = t.nodes.items.len;
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        const c = cot.get(@intCast(i)) orelse continue;
+        const node = t.nodes.items[i];
+        switch (node.op) {
+            .leaf, .constant => {},
+            .add => |ids| {
+                const a = t.operand(ids[0]);
+                const b = t.operand(ids[1]);
+                accumulate(&cot, alloc, ids[0], unbroadcast(c, a.shape()));
+                accumulate(&cot, alloc, ids[1], unbroadcast(c, b.shape()));
+            },
+            .sub => |ids| {
+                const a = t.operand(ids[0]);
+                const b = t.operand(ids[1]);
+                accumulate(&cot, alloc, ids[0], unbroadcast(c, a.shape()));
+                accumulate(&cot, alloc, ids[1], unbroadcast(c.neg(), b.shape()));
+            },
+            .mul => |ids| {
+                const a = t.operand(ids[0]);
+                const b = t.operand(ids[1]);
+                accumulate(&cot, alloc, ids[0], unbroadcast(c.mul(b), a.shape()));
+                accumulate(&cot, alloc, ids[1], unbroadcast(c.mul(a), b.shape()));
+            },
+            .div => |ids| {
+                const a = t.operand(ids[0]);
+                const b = t.operand(ids[1]);
+                accumulate(&cot, alloc, ids[0], unbroadcast(c.div(b), a.shape()));
+                accumulate(&cot, alloc, ids[1], unbroadcast(c.mul(a).div(b.square()).neg(), b.shape()));
+            },
+            .neg => |id| {
+                accumulate(&cot, alloc, id, c.neg());
+            },
+            .matmul => |ids| {
+                const a = t.operand(ids[0]);
+                const b = t.operand(ids[1]);
+                // c[m,n]; ga = c @ b^T ; gb = a^T @ c
+                accumulate(&cot, alloc, ids[0], c.matmul(b.transpose(.{ 1, 0 })));
+                accumulate(&cot, alloc, ids[1], a.transpose(.{ 1, 0 }).matmul(c));
+            },
+            .transpose => |tr| {
+                const a = t.operand(tr.a);
+                var inv: [tape.MAX_RANK]u3 = undefined;
+                for (tr.perm.buf[0..tr.perm.len], 0..) |p, ax| inv[p] = @intCast(ax);
+                accumulate(&cot, alloc, tr.a, c.transpose(inv[0..tr.perm.len]));
+                _ = a;
+            },
+            .sum => |s| {
+                const a = t.operand(s.a);
+                accumulate(&cot, alloc, s.a, c.broadcastTo(a.shape()));
+            },
+            .mean => |m| {
+                const a = t.operand(m.a);
+                const inv_n = 1.0 / @as(f64, @floatFromInt(m.count));
+                accumulate(&cot, alloc, m.a, c.scale(inv_n).broadcastTo(a.shape()));
+            },
+            .reshape => |id| {
+                const a = t.operand(id);
+                accumulate(&cot, alloc, id, c.reshape(a.dims()));
+            },
+            .broadcast => |id| {
+                const a = t.operand(id);
+                accumulate(&cot, alloc, id, unbroadcast(c, a.shape()));
+            },
+            .convert => |id| {
+                const a = t.operand(id);
+                accumulate(&cot, alloc, id, c.convert(a.dtype()));
+            },
+        }
+    }
+
+    const Collect = struct {
+        t: *Tape,
+        cot: *Cotangents,
+        fn leaf(ctx: @This(), leaf_t: Tensor) Tensor {
+            const id = ctx.t.ref(leaf_t);
+            return ctx.cot.get(id) orelse leaf_t.zerosLike();
+        }
+    };
+    return mapTensors(arg0, Collect{ .t = t, .cot = &cot }, Collect.leaf);
+}

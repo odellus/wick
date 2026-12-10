@@ -1,0 +1,251 @@
+# Wick — Differentiable Programming for Zig on ZML
+
+Status: **vertical slice complete and verified** — compiled linear-regression
+training (loss 5.58 → 2.1e-4, weights recovered) plus 6 passing numerical tests
+including a finite-difference gradient check. Phases 1–3 done; expanding AD next.
+This is the living design document. Decisions are recorded with rationale;
+incorrect assumptions from the original spec are called out explicitly.
+
+## 1. Investigation findings (Phase 1)
+
+### ZML as it actually is (checkout `zml/`, commit 159d5145, Zig 0.17.1, Bazel)
+
+ZML today is an **inference stack** (its own words, `docs/learn/concepts.md`).
+There is **no autodiff, no optimizer, no training loop** anywhere in the tree
+(verified by grep). The NN layer (`zml/nn/nn.zig`) is inference-oriented:
+Linear, TokenEmbedding, LayerNorm, rmsNorm, rope, scaledDot/attention,
+activations, upsample/resize. Quantization (`zml/quantization/`) already
+supports packed sub-byte weights (i4, fp4) with per-block scales.
+
+Core facts that shape our architecture:
+
+* **`Tensor` is a symbolic value, not data.** `zml/core/tensor.zig`:
+  `Tensor = { id: Id (unique u64), _shape: Shape, _value: ?*const mlir.Value }`.
+  `Shape` carries dims, dtype, *dimension tags*, and sharding. Outside a
+  compilation a Tensor is pure metadata (used to describe exe inputs).
+* **Compilation = tracing a Zig function.** `platform.compile(alloc, io,
+  model, .forward, args_spec, opts)` → `Compiler.compile` → `emitMlir`:
+  creates one MLIR block, registers input tensors as block arguments, then
+  simply *calls the user function* with `Compiler.current()` active
+  (thread-local). Every `Tensor` method emits StableHLO ops into the current
+  block **immediately** (`binaryOp`, `dotGeneral`, `broadcast`, ... all end in
+  `.appendTo(currentBlock())`). There is no intermediate graph data structure
+  in ZML, no op dispatch hook, and no tape. The "graph" is the MLIR block.
+* **Consequence (key architectural insight):** a function transformation in
+  Wick is just a Zig higher-order function that wraps the traced function.
+  Reverse-mode AD can record a tape *during* tracing and then emit backward
+  ops into the *same* MLIR block, because tracing is ordinary Zig code and
+  the block stays open until the function returns. No ZML modification is
+  needed for AD. This validates the spec's central hypothesis.
+* **Broadcasting is tag-based and restrictive.** `binaryOp` requires equal
+  shapes, or matching tags with `canBroadcastTo`, or scalar-vs-tensor.
+  NumPy-style implicit broadcasting is *not* general. Wick must materialize
+  broadcasts explicitly (and track them for gradient reduction).
+* **`dot` is tag-contracting; `dotGeneral(lhs, rhs, contracting, batching)`**
+  takes explicit axis pairs — the right primitive for Wick matmul.
+* **Execution:** `Exe` wraps a PJRT loaded executable. `Buffer` = device
+  memory; `Slice` = host bytes + shape; `Bufferized(T)` mirrors a struct of
+  Tensors into a struct of Buffers. `FnExe(f)` gives typed Input/Output.
+* **Donation already exists.** `Tensor.reuseBuffer(origin)` marks
+  input→output buffer aliasing (`tf.aliasing_output`); `Exe.Runner.run`
+  destroys donated input handles and fills output destinations in place.
+  This is exactly what a compiled training step needs: params in, updated
+  params out, **zero host/device transfers per iteration**.
+* **PJRT plugins are prebuilt** (`mirror.zml.ai/plugins/...` for CPU and
+  CUDA, hermetic CUDA redist). Building Wick does **not** require building
+  XLA. Local hardware: RTX 3070 Ti Laptop (CUDA target available), CPU
+  fallback always available.
+* **I/O:** safetensors registry + `io.Loader`/`TensorStore` for weights;
+  `Buffer.fromSlice` / `Buffer.toSliceAlloc` for host transfer.
+* **Zig 0.17 `std.Io`** is threaded through every API (compile, call,
+  buffers). Wick follows the same convention.
+
+### JAX programming model (what we take, what we leave)
+
+JAX traces Python functions into a functional IR (jaxpr), then implements
+`grad/jvp/vjp/vmap/jit` as *transformations of that IR*, with lowering to
+StableHLO at the end. `grad` = `jvp` + partial-eval transpose; `vmap` =
+batching interpreter; `jit` = trace + compile + cache. Transformations
+compose because they all consume/produce the same IR.
+
+We take: **transformations are composable operations on functions**, leaves
+are marked explicitly (JAX differentiates w.r.t. arguments; Candle marks
+`Var` nodes), reverse mode accumulates cotangents over a topologically
+ordered tape, broadcasting gradients reduce over broadcast axes.
+
+We leave: Python-style runtime dispatch, pytrees (Zig structs + comptime
+reflection replace them), and a separate IR *for now* (see §2 decision).
+
+### Prior art / alternatives considered
+
+* **Candle** (`candle/candle-core/src/backprop.rs`): eager tensors, tape of
+  `Op` enums attached to nodes, `sorted_nodes` topo-walk, `broadcast_back`
+  for reduction. Good reference for VJP rules and gradient accumulation,
+  but its eager model is wrong for us: ZML has no eager kernel dispatch.
+* **Enzyme-JAX / Enzyme-MLIR**: compiler-level AD on MLIR/StableHLO.
+  Powerful (differentiates through control flow, custom C++), but requires
+  injecting C++ passes into ZML's pipeline — a heavy dependency that
+  violates "ZML is the backend, don't recreate compiler infrastructure".
+  Rejected as the primary mechanism; remains a possible future escape hatch
+  for differentiating opaque fused kernels.
+* **Direct MLIR-block differentiation** (walk the emitted StableHLO ops,
+  reverse them): feasible since the block is linear SSA, but fragile —
+  ZML emits sharding constraints, converts, custom_calls, and region ops
+  (reduce/while/scatter bodies) that an AD pass would have to understand.
+  Rejected in favor of recording at the Wick API level where semantics are
+  known exactly.
+* No existing Zig AD-on-ZML project was found (web search); the space is open.
+
+## 2. Architecture (Phase 2)
+
+Three layers, one direction of dependency: `nn → grad/tensor → zml`.
+
+```
+wick.zig            public namespace
+├── tensor.zig      wick.Tensor: tracing wrapper over zml.Tensor + tape hooks
+├── tape.zig        Wengert tape: nodes, ops, reverse traversal (grad/vjp)
+├── grad.zig        grad / valueAndGrad / vjp / jvp function transformations
+├── jit.zig         thin typed wrapper over platform.compile / FnExe
+├── nn.zig          Linear, Embedding, norms, activations, attention, ...
+├── optim.zig       SGD, Adam, AdamW (state as tensors, compiled updates)
+└── quant.zig       (later) blockwise INT4 symmetric, packed, per-block scale
+```
+
+### Differentiation representation — decision
+
+**Chosen: trace-time Wengert tape whose backward pass emits ordinary forward
+ops ("tape + symbolic re-emission"), with no separate IR in v1.**
+
+* `wick.Tensor` wraps `zml.Tensor` plus a tape-node id. Every Wick op
+  (a) calls the underlying ZML op — MLIR is emitted immediately and ZML
+  does all shape inference, (b) appends `{op, inputs, output, attrs}` to the
+  active tape (if any).
+* `grad(f)` returns a comptime-generated function-like struct. When traced
+  inside `platform.compile`, it: opens a tape, traces `f` with argument
+  tensors registered as leaves, then walks the tape in reverse, building
+  cotangent `wick.Tensor`s **using the same Wick ops**. Backward ops are
+  therefore themselves recorded by any *outer* tape → **higher-order
+  differentiation works by construction** (`grad(grad(f))`), satisfying
+  design principle 7 without extra machinery.
+* Gradient accumulation: a node's cotangent is the sum of contributions
+  from all consumers (handles shared params, multiple consumers, diamonds).
+  Disconnected nodes get zero cotangent lazily (no ops emitted for
+  unreachable subgraphs).
+* Broadcasting: Wick binary ops compute the NumPy broadcast shape, emit
+  explicit `broadcast`/`broadcastLeft` to equal shapes before the ZML op,
+  and record per-input broadcast axes; the VJP reduces (sum) cotangents
+  over exactly those axes and reshapes back. This sidesteps ZML's
+  tag-restrictive broadcasting entirely.
+* Differentiation metadata (tape) lives in a Wick-owned arena, keyed by
+  tape-node ids — never by MLIR pointers. ZML keeps sole ownership of MLIR
+  values, contexts, executables. Tapes are freed when the transformation
+  returns; only the emitted MLIR survives.
+
+Why not a separate functional IR (full jaxpr analog)? It is the cleaner
+long-term design for `vmap` (IR rewriting) and checkpointing, but it doubles
+every op's plumbing (shape rule + emitter + VJP) and re-implements shape
+inference ZML already does. The tape design gets higher-order AD for free
+and delegates all shape/dtype work to ZML. `vmap` will be implemented
+functorch-style as batched tracers re-tracing `f` with per-op batching
+rules — no IR required. If we later hit a wall (e.g. rematerialization
+needs graph surgery), introducing an IR is an additive refactor: the tape
+already *is* a linear SSA IR; we would just defer emission.
+
+### Compilation & execution
+
+* `jit` is intentionally thin: ZML's `platform.compile` already traces,
+  compiles, and caches nothing per-call. Wick adds typed ergonomics
+  (`FnExe`-based) and shape-keyed caching of compiled executables.
+* Training step pattern (milestone 1):
+
+  ```zig
+  fn trainStep(p: Params, x: T, y: T) struct { Params, T } {
+      const loss, const grads = valueAndGrad(lossFn)(p, x, y);
+      const p2 = sgdUpdate(p, grads, lr);   // each field .reuseBuffer(p.field)
+      return .{ p2, loss };
+  }
+  ```
+  Compiled once; per iteration `Runner.run` swaps donated param buffers in
+  place on device. Only the scalar loss is read back (optionally).
+* No eager mode. Numerical tests compile tiny functions on the CPU platform
+  and compare against host-side finite differences. This keeps one code
+  path (design principle 3) and makes tests exercise the real compiler.
+
+### NN / optimizers
+
+* Layers are plain structs of `wick.Tensor` (or `zml.Tensor` for
+  inference-only weights), `forward` methods — mirroring ZML conventions so
+  `Bufferized` and safetensors loading keep working.
+* Optimizer state is a struct of tensors; `init` builds symbolic state,
+  `update` is a pure function `(params, grads, state) -> (params, state)`
+  compiled into the step. Adam/AdamW follow Optax's scale-by-bias-correction
+  formulation.
+
+## 3. Risks
+
+1. **Tag/shape friction at emission.** ZML ops assert on tags/shapes in
+   debug mode. Mitigation: Wick emits fully-explicit shapes/broadcasts;
+   early smoke test compiles a trivial add to validate the emission path.
+2. **`reuseBuffer` propagation through struct returns.** Donation must
+   propagate to *each* output field; verify with a two-iteration loop that
+   buffers are actually donated (no growth in device memory).
+3. **Bazel integration.** zml is a bzlmod root with many overrides that
+   only apply at the root. Wick sources live in `wick/` (this repo); the
+   zml checkout gets a minimal, documented `bazel_dep(wick)` +
+   `local_path_override` so builds run from the zml root with all its
+   overrides intact. (Alternative — wick as root copying zml's overrides —
+   rejected as fragile.)
+4. **Numerical correctness of broadcast reductions** — the classic AD bug
+   farm. Mitigation: finite-difference tests per op, incl. rank-changing
+   broadcasts, before any NN work.
+5. **ZML API drift** (young, fast-moving repo, Zig 0.17 std.Io churn).
+   Mitigation: pin the checkout; keep the Wick↔ZML surface small.
+
+## 4. Implementation sequence
+
+1. [x] Investigate ZML/JAX/Candle; establish architecture (this doc).
+2. [x] Build integration: wick module builds against zml; smoke test
+       compiles & runs on CPU (4-device replicated mesh).
+3. [x] Vertical slice: tape + grad for {add, mul, sub, div, matmul, sum, mean,
+       square, neg, transpose, reshape, broadcast, convert}; SGD; compiled
+       linear-regression training loop (donated param buffers, zero host
+       round-trips); loss 5.58 → 2.1e-4, weights/bias recovered;
+       finite-difference gradient check passes. (Phase 3 gate met.)
+4. [ ] Expand AD coverage (Phase 4 list) + edge-case tests (shared params,
+       multiple consumers, disconnected nodes, nested composition,
+       grad-of-grad).
+5. [ ] `valueAndGrad`/`vjp` polish, `jvp` (forward mode, dual tracers),
+       `jit` caching, then `vmap` (batched tracers). (Phase 5.)
+6. [ ] NN layer + Adam/AdamW; small MLP end-to-end.
+7. [ ] Quantization subsystem (INT4 symmetric blockwise) — separate, no
+       AD-layer compromises. (Phase 6.)
+
+## 5. Log of corrected assumptions
+
+* Spec assumed ZML might need graph-construction changes for AD — it does
+  not; tracing is plain Zig and the block stays open (verified in
+  `Compiler.emitMlir`).
+* Spec's `zml.Tensor`-returning `grad(loss_fn)` sketch doesn't fit Zig/ZML:
+  transformations are comptime higher-order functions returning typed
+  callables; gradients are returned as structs mirroring the input struct
+  (comptime reflection over Zig structs replaces pytrees).
+* ZML has no `Context` object à la old candle-era ZML; the compilation
+  context is `Compiler` (thread-local current), created per compile call.
+* **`zml.Tensor.sum` is keepdims** (reduced axis → 1, rank preserved). The
+  first `unbroadcast` used `while (rank > target.rank) sumAxis(0)` to drop
+  leading axes — but keepdims never lowers rank, so this was an **infinite
+  loop** whenever a cotangent had to reduce rank (the bias `[1]` case). It
+  spun at 100% CPU growing the tape (~1 GB) and looked like a compiler hang.
+  Fix: after each leading-axis sum, `reshape(dims[1..])` to squeeze it. This
+  is why matmul-only and square-mean grads compiled fast but the bias loss
+  hung. Lesson: never assume a reduce lowers rank; check keepdims semantics.
+* **`grad` requires scalar output (JAX semantics).** `grad(grad(f))` for
+  vector `x` is not directly well-typed: the inner `grad(f)` returns a vector,
+  so the outer `grad` needs a scalar. The Hessian-diagonal idiom is
+  `grad(x => grad(f)(x).sumAll())`. The higher-order test was corrected to
+  sum the inner gradient; it still exercises the tape-stack (outer tape
+  records the inner backward ops), which is the real higher-order mechanism.
+* **Nominal struct typing at the jit boundary.** `MapType` produces anonymous
+  struct types; a locally-declared `P` is not interchangeable with
+  `Lowered(P)`. Executable specs must be typed `wick.Lowered(P)` (as linreg
+  does) or `@call`/`compileFn` reject them.

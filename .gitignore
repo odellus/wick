@@ -1,0 +1,7 @@
+# External checkouts / reference trees (not part of the Wick library).
+# zml/ is the backend checkout (its own git repo); candle/ is reference only.
+/zml/
+/candle/
+
+# Bazel / build artifacts
+/bazel-*

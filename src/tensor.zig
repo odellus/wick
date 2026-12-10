@@ -1,0 +1,244 @@
+//! Wick Tensor: a thin tracing wrapper over `zml.Tensor`.
+//!
+//! Ops emit StableHLO through ZML immediately (ZML owns all MLIR values and
+//! does all shape inference) and record into every active tape. NumPy-style
+//! broadcasting is materialized explicitly so gradient reduction is exact.
+const std = @import("std");
+const zml = @import("zml");
+
+const tape = @import("tape.zig");
+const Tape = tape.Tape;
+
+pub const Tensor = struct {
+    z: zml.Tensor,
+
+    pub fn init(dimz: anytype, dt: zml.DataType) Tensor {
+        return .{ .z = .init(dimz, dt) };
+    }
+
+    pub fn fromZml(z: zml.Tensor) Tensor {
+        return .{ .z = z };
+    }
+
+    pub fn shape(self: Tensor) zml.Shape {
+        return self.z.shape();
+    }
+    pub fn dtype(self: Tensor) zml.DataType {
+        return self.z.dtype();
+    }
+    pub fn dims(self: Tensor) []const i64 {
+        return self.z.dims();
+    }
+    pub fn rank(self: Tensor) u4 {
+        return self.z.rank();
+    }
+    pub fn dim(self: Tensor, ax: usize) i64 {
+        return self.z.dims()[ax];
+    }
+    pub fn count(self: Tensor) usize {
+        return self.z.count();
+    }
+
+    /// A constant scalar. Recorded as a constant (no gradient).
+    pub fn scalar(val: anytype, dt: zml.DataType) Tensor {
+        const out: Tensor = .{ .z = .scalar(val, dt) };
+        for (tape.active()) |t| t.put(out, .constant);
+        return out;
+    }
+
+    pub fn zerosLike(self: Tensor) Tensor {
+        return scalar(0, self.dtype()).broadcastTo(self.shape());
+    }
+    pub fn onesLike(self: Tensor) Tensor {
+        return scalar(1, self.dtype()).broadcastTo(self.shape());
+    }
+
+    /// Explicit NumPy-style broadcast to `out_shape` (same dtype).
+    pub fn broadcastTo(self: Tensor, out_shape: zml.Shape) Tensor {
+        if (std.mem.eql(i64, self.dims(), out_shape.dims())) return self;
+        std.debug.assert(out_shape.rank() >= self.rank());
+        const off = out_shape.rank() - self.rank();
+        var axes: [tape.MAX_RANK]i64 = undefined;
+        for (0..self.rank()) |i| axes[i] = @intCast(off + i);
+        const out: Tensor = .{ .z = self.z.broadcast(out_shape, axes[0..self.rank()]) };
+        for (tape.active()) |t| t.put(out, .{ .broadcast = t.ref(self) });
+        return out;
+    }
+
+    fn broadcastShape(a: Tensor, b: Tensor) zml.Shape {
+        std.debug.assert(a.dtype() == b.dtype());
+        const r = @max(a.rank(), b.rank());
+        var out_dims: [tape.MAX_RANK]i64 = undefined;
+        for (0..r) |i| {
+            const da = if (i >= r - a.rank()) a.dim(i - (r - a.rank())) else 1;
+            const db = if (i >= r - b.rank()) b.dim(i - (r - b.rank())) else 1;
+            std.debug.assert(da == db or da == 1 or db == 1);
+            out_dims[i] = @max(da, db);
+        }
+        return .init(out_dims[0..r], a.dtype());
+    }
+
+    fn binary(a: Tensor, b: Tensor, comptime op: enum { add, sub, mul, div }) Tensor {
+        const out_shape = broadcastShape(a, b);
+        const ab = a.broadcastTo(out_shape);
+        const bb = b.broadcastTo(out_shape);
+        const z = switch (op) {
+            .add => ab.z.add(bb.z),
+            .sub => ab.z.sub(bb.z),
+            .mul => ab.z.mul(bb.z),
+            .div => ab.z.div(bb.z),
+        };
+        const out: Tensor = .{ .z = z };
+        for (tape.active()) |t| {
+            const ids: [2]tape.NodeId = .{ t.ref(a), t.ref(b) };
+            t.put(out, switch (op) {
+                .add => .{ .add = ids },
+                .sub => .{ .sub = ids },
+                .mul => .{ .mul = ids },
+                .div => .{ .div = ids },
+            });
+        }
+        return out;
+    }
+
+    pub fn add(a: Tensor, b: Tensor) Tensor {
+        return binary(a, b, .add);
+    }
+    pub fn sub(a: Tensor, b: Tensor) Tensor {
+        return binary(a, b, .sub);
+    }
+    pub fn mul(a: Tensor, b: Tensor) Tensor {
+        return binary(a, b, .mul);
+    }
+    pub fn div(a: Tensor, b: Tensor) Tensor {
+        return binary(a, b, .div);
+    }
+
+    pub fn square(a: Tensor) Tensor {
+        return a.mul(a);
+    }
+
+    pub fn neg(a: Tensor) Tensor {
+        const out: Tensor = .{ .z = a.z.negate() };
+        for (tape.active()) |t| t.put(out, .{ .neg = t.ref(a) });
+        return out;
+    }
+
+    /// Multiply by a constant scalar.
+    pub fn scale(a: Tensor, k: anytype) Tensor {
+        return a.mul(scalar(k, a.dtype()));
+    }
+
+    /// 2-D matrix multiply: a[m,k] @ b[k,n] -> [m,n].
+    pub fn matmul(a: Tensor, b: Tensor) Tensor {
+        std.debug.assert(a.rank() == 2 and b.rank() == 2);
+        std.debug.assert(a.dim(1) == b.dim(0));
+        const out: Tensor = .{ .z = a.z.dotGeneral(b.z, &.{.{ 1, 0 }}, &.{}) };
+        for (tape.active()) |t| t.put(out, .{ .matmul = .{ t.ref(a), t.ref(b) } });
+        return out;
+    }
+
+    fn toAxes(perm: anytype) tape.Axes {
+        const T = @TypeOf(perm);
+        var axes: tape.Axes = .{};
+        if (comptime @typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".is_tuple) {
+            inline for (perm) |p| {
+                axes.buf[axes.len] = @intCast(p);
+                axes.len += 1;
+            }
+        } else {
+            for (perm) |p| {
+                axes.buf[axes.len] = @intCast(p);
+                axes.len += 1;
+            }
+        }
+        return axes;
+    }
+
+    pub fn transpose(a: Tensor, perm: anytype) Tensor {
+        const axes = toAxes(perm);
+        const out: Tensor = .{ .z = a.z.transpose(axes.buf[0..axes.len]) };
+        for (tape.active()) |t| t.put(out, .{ .transpose = .{ .a = t.ref(a), .perm = axes } });
+        return out;
+    }
+
+    /// Sum over the given axes (comptime tuple), keepdims: reduced axes become 1.
+    pub fn sum(a: Tensor, comptime axes: anytype) Tensor {
+        var z = a.z;
+        inline for (axes) |ax| z = z.sum(ax);
+        const out: Tensor = .{ .z = z };
+        const ax = toAxes(axes);
+        for (tape.active()) |t| t.put(out, .{ .sum = .{ .a = t.ref(a), .axes = ax } });
+        return out;
+    }
+
+    pub fn mean(a: Tensor, comptime axes: anytype) Tensor {
+        var n: i64 = 1;
+        inline for (axes) |ax| {
+            n *= a.dim(ax);
+        }
+        var z = a.z;
+        inline for (axes) |ax| z = z.sum(ax);
+        const out: Tensor = .{ .z = z.divByConst(n) };
+        const ax = toAxes(axes);
+        for (tape.active()) |t| t.put(out, .{ .mean = .{ .a = t.ref(a), .axes = ax, .count = n } });
+        return out;
+    }
+
+    /// Sum over a single runtime axis, keepdims.
+    pub fn sumAxis(a: Tensor, ax: u3) Tensor {
+        const out: Tensor = .{ .z = a.z.sum(ax) };
+        var axes: tape.Axes = .{ .len = 1 };
+        axes.buf[0] = ax;
+        for (tape.active()) |t| t.put(out, .{ .sum = .{ .a = t.ref(a), .axes = axes } });
+        return out;
+    }
+
+    /// Sum of all elements, returning a scalar.
+    pub fn sumAll(a: Tensor) Tensor {
+        var z = a.z;
+        var axes: tape.Axes = .{ .len = @intCast(a.rank()) };
+        for (0..a.rank()) |ax| {
+            z = z.sum(ax);
+            axes.buf[ax] = @intCast(ax);
+        }
+        const reduced: Tensor = .{ .z = z };
+        for (tape.active()) |t| t.put(reduced, .{ .sum = .{ .a = t.ref(a), .axes = axes } });
+        return reduced.reshape(.{});
+    }
+
+    /// Mean of all elements, returning a scalar.
+    pub fn meanAll(a: Tensor) Tensor {
+        const n: i64 = @intCast(a.count());
+        var z = a.z;
+        var axes: tape.Axes = .{ .len = @intCast(a.rank()) };
+        for (0..a.rank()) |ax| {
+            z = z.sum(ax);
+            axes.buf[ax] = @intCast(ax);
+        }
+        const reduced: Tensor = .{ .z = z };
+        for (tape.active()) |t| t.put(reduced, .{ .sum = .{ .a = t.ref(a), .axes = axes } });
+        const out: Tensor = .{ .z = reduced.z.reshape(.{}).divByConst(n) };
+        // Record as mean over all axes directly on the scalar result.
+        for (tape.active()) |t| t.put(out, .{ .mean = .{ .a = t.ref(a), .axes = axes, .count = n } });
+        return out;
+    }
+
+    pub fn reshape(a: Tensor, new_dims: anytype) Tensor {
+        const out: Tensor = .{ .z = a.z.reshape(new_dims) };
+        for (tape.active()) |t| t.put(out, .{ .reshape = t.ref(a) });
+        return out;
+    }
+
+    pub fn convert(a: Tensor, dt: zml.DataType) Tensor {
+        if (a.dtype() == dt) return a;
+        const out: Tensor = .{ .z = a.z.convert(dt) };
+        for (tape.active()) |t| t.put(out, .{ .convert = t.ref(a) });
+        return out;
+    }
+
+    /// Donate the buffer of `origin` (an executable input) to this output.
+    pub fn reuseBuffer(self: Tensor, origin: Tensor) Tensor {
+        return .{ .z = self.z.reuseBuffer(origin.z) };
+    }
+};
