@@ -479,4 +479,57 @@ low-rank adapter, all compiled to StableHLO and run on the box.
   needs `inline for` (comptime field index); pointer-capture `|*b|` over a
   tuple of values is illegal — iterate a tuple of pointers instead.
 
+## 8. Incremental decode & state (sprint 4 / 10.2)
+
+### State design — `DecodeState`
+
+One compiled `Model.step(st, ids[1]) -> {st, logits[1,V]}` graph carries all
+recurrent state; weights stay trace-time constants. Per layer:
+
+* **GatedDeltaNet (30/40 layers):** `LinearState{S[B,nv,dk,dv], conv[B,K-1,P]}`.
+  Per token: `S *= exp(g); delta = (v - S^T k) * beta; S += k ⊗ delta;
+  out = S^T q`. Conv window rolls by concat: `concat(st.conv.slice1d(1,1,K-2),
+  new_qkv)` — **K-2, not K-1** (the new token occupies the last slot). State is
+  O(1) in sequence length.
+* **QSA (10/40 layers):** `FullState{K,V,kgr,psum}`. K/V rows appended at `pos`
+  via `writeRow` — a position-mask `select` (the tape has NO scatter /
+  dynamic-update op, so decode needs no new tape op). The indexer compresses
+  incrementally: `psum` accumulates raw k; a group completes when
+  `(pos+1) % ratio == 0`, its candidate key is written at `g_write = pos/ratio`
+  via mask (masked out until complete), `psum` resets. Top-k over
+  `kG = min(budget/ratio, MAXGROUPS)` groups + tail, expanded to token mask.
+* `DecodeState{layers: []LayerState, pos}` — `LayerState = union(enum){linear,
+  full}`. **`layers` must be a mutable `[]` slice** (not `[]const`) so buffers
+  can be filled/deinited across steps. `pos` advances by 1 per step;
+  `ropeTablesAt(offset)` gives runtime-position RoPE.
+
+### Verification strategy
+
+Two gates against greedy re-prefill of the full sequence (`qwen4_decode.zig`):
+sparse budget=8 asserts generated tokens match (logit diff 0.00355 is top-k
+flipping on FP near-ties between sequential and tree group means); dense
+budget=MAXLEN asserts logits bit-exact (CPU 6e-8, ROCm 2.3e-7), proving
+`step == forward` mathematically. Decode compiles once; re-prefill recompiles
+per length, so the tok/s ratio (~6000×) overstates the structural win — the
+real win is O(1) linear-layer state.
+
+### Sprint-4 corrected assumptions (10.2)
+
+* **Latent gate bug:** `GatedDeltaNet.forward` used `z.transpose(.{0,2,1,3})`
+  (head-major) while `core` is time-major — misaligned for T>1, coincident at
+  T=1. Sprint-2 parity passed because the torch ref had the SAME bug. Fixed to
+  `z.reshape(.{B*T*nv,dv})` in both; parity re-verified 5.96e-8 at T=8.
+  Lesson: parity against a reference only proves the two agree, not that
+  either is right — decode-vs-forward cross-checks catch what shared-bug
+  parity cannot.
+* **Comptime-generic jit fns:** `fn StepFn(comptime b: i64) type { return
+  struct { pub fn f(...) ... }; }` then `wick.jit(StepFn(b).f)` — return the
+  struct TYPE; `.f` is a fn value, not a type. Anonymous struct return types
+  are nominal: construct `.{.st=..., .logits=...}` explicitly at the boundary.
+* **Buffer-facing state:** use `zml.meta.MapType(Tensor, zml.Buffer).map(T)`
+  for the executable IO struct (`Lowered(T)` maps to zml.Tensor leaves, which
+  is the SPEC side). `Results.fill` needs slice fields pre-allocated with
+  correct union tags; deinit old inputs manually (no implicit donation).
+
+
 

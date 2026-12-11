@@ -169,6 +169,47 @@ cd ~/src/wick/zml
 ./bazel-bin/external/wick+/examples/gpu_check   # platform target = cpu
 ```
 
+## 6. O(1) incremental decode — Qwen4 tiny (sprint 10.2)
+
+`examples/qwen4_decode.zig`: ONE compiled `step` graph carries per-layer state —
+GatedDeltaNet recurrent state `S[B,nv,dk,dv]` + conv window (30/40 layers, O(1)
+in T) and QSA sparse KV cache with incremental indexer group compression
+(10/40 layers). Appends are position-mask selects (the tape has no scatter op).
+Weights are trace-time constants (seed 42); tiny cfg, MAXLEN=32, 16-token
+prompt + 8 generated tokens. Two parity gates vs greedy re-prefill:
+
+* **sparse indexer (budget=8, real arch):** generated tokens match 8/8; max
+  logit diff 0.00355 — top-k flips on FP near-ties (sequential vs tree group
+  means), not a math error.
+* **dense indexer (budget=MAXLEN):** logits **bit-exact** — proves the decode
+  step is mathematically identical to forward.
+
+| platform | decode tok/s | re-prefill tok/s | dense max\|Δ\| |
+|---|---|---|---|
+| CPU | 4267–4531 | 0.7 | 6e-8 |
+| ROCm gfx1151 | 1188–1395 | 0.1–0.2 | 2.3e-7 |
+
+Honesty notes: the ~6000× ratio is inflated — re-prefill recompiles per
+sequence length (static shapes) while decode compiles ONCE. The structural win
+is O(1) state: linear-layer state is constant in T; only the 10 QSA layers grow
+KV (bounded by the indexer budget). The tiny graph is launch-bound on GPU (§5),
+so CPU decode is faster here; GPU decode wins at 35B scale where compute
+dominates dispatch.
+
+Also fixed a latent bug: `GatedDeltaNet.forward` transposed the gate `z`
+head-major while `core` is time-major — gate misaligned for T>1 (coincides at
+T=1, which is why sprint-2 parity passed: the torch ref had the same bug).
+Fixed in `qwen4.zig` AND `bench/qwen4_ref.py`; torch parity re-verified
+**5.96e-8** at T=8; full suite 71/71.
+
+Reproduce:
+```
+cd ~/src/wick/zml
+./bazel.sh build @wick//examples:qwen4_decode                      # cpu
+./bazel.sh build @wick//examples:qwen4_decode --@zml//platforms:rocm=true
+./bazel-bin/external/wick+/examples/qwen4_decode
+```
+
 ## Takeaways
 
 * **Correctness:** Wick's Qwen4 matches an independent torch implementation to

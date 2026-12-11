@@ -103,7 +103,7 @@ def gdn(x, p, cfg):
         ot = (S * qt).sum(2).reshape(B, nv, 1, dv)
         outs.append(ot)
     core = torch.cat(outs, dim=2).transpose(1, 2).reshape(B * T * nv, dv)
-    zf = z.transpose(1, 2).reshape(B * T * nv, dv)
+    zf = z.reshape(B * T * nv, dv)  # time-major, aligned with core (T>1 safe)
     normed = rms_norm_gated(core, p['norm_w'], zf, cfg['eps'])
     return normed.reshape(B, T, value_dim) @ p['out_proj']
 
