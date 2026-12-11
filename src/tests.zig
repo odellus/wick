@@ -1597,6 +1597,30 @@ test "qwen4 tiny full forward produces finite logits" {
     };
 }
 
+test "qwen4 tiny forward at non-multiple-of-ratio length" {
+    const platform = zml.testing.env();
+    const f = struct {
+        fn f(ids: Tensor) Tensor {
+            var prng: std.Random.DefaultPrng = .init(42);
+            const m = q4.init(std.heap.page_allocator, tinyQ4(), prng.random());
+            defer q4.deinit(m, std.heap.page_allocator);
+            return m.forward(ids);
+        }
+    }.f;
+    const ids_spec: zml.Tensor = .init(.{10}, .i32);
+    var exe = try wick.jit(f).compile(alloc, io(), platform, .{ids_spec}, .{});
+    defer exe.deinit();
+    const ids = [10]i32{ 1, 5, 3, 29, 0, 17, 8, 2, 6, 11 };
+    var ib = try bufFrom([10]i32, ids_spec.shape(), &ids, platform);
+    defer ib.deinit();
+    var out = try exe.eval(alloc, io(), .{ib});
+    defer out.deinit();
+    const logits = try out.getValue([10][32]f32, io());
+    for (logits) |row| for (row) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+    };
+}
+
 test "qwen4 MoE grad flows to input" {
     const platform = zml.testing.env();
     const loss = struct {

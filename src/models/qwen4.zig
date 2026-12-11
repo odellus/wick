@@ -258,7 +258,7 @@ pub const Indexer = struct {
         const budget = cfg.indexer_budget;
         const rot = cfg.rotaryDim();
         const eps = cfg.rms_norm_eps;
-        const G = @divExact(T, ratio);
+        const G = @divTrunc(T + ratio - 1, ratio); // ceil; incomplete group zero-padded
 
         const qk = dense(x, self.qk_proj);
         const q = qk.slice1d(2, 0, nq * idh).reshape(.{ B, T, nq, idh });
@@ -267,7 +267,10 @@ pub const Indexer = struct {
         const qr = rope(qn, cos.reshape(.{ 1, T, 1, rot }), sin.reshape(.{ 1, T, 1, rot }), rot);
 
         // Compress keys: mean over groups of `ratio`, norm, rope at group start.
-        const kg = k.reshape(.{ B, G, ratio, idh }).sumAxis(2).scale(1.0 / @as(f64, @floatFromInt(ratio))).reshape(.{ B, G, idh });
+        // Right-pad to G*ratio so a trailing incomplete group is zero-filled;
+        // the causal mask (g < (t+1)/ratio) never selects it.
+        const kp = k.padAxis(1, 0, G * ratio - T);
+        const kg = kp.reshape(.{ B, G, ratio, idh }).sumAxis(2).scale(1.0 / @as(f64, @floatFromInt(ratio))).reshape(.{ B, G, idh });
         const kgn = rmsNorm(kg, self.k_norm_w, eps);
         const starts = Tensor.iota(.init(.{G}, .i32), 0).mul(Tensor.scalar(ratio, .i32));
         const cos_g = cos.gatherRows(starts).reshape(.{ 1, G, 1, rot });
