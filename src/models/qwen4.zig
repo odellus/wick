@@ -82,7 +82,7 @@ fn dimsCopy(t: Tensor) [MAX_RANK]i64 {
 }
 
 /// x[..., In] @ w[In, Out] -> [..., Out] (flatten leading dims).
-fn dense(x: Tensor, w: Tensor) Tensor {
+pub fn dense(x: Tensor, w: Tensor) Tensor {
     const in = x.dim(x.rank() - 1);
     const n: i64 = @intCast(@divExact(x.count(), @as(usize, @intCast(in))));
     const y = x.reshape(.{ n, in }).matmul(w);
@@ -487,8 +487,10 @@ pub const Model = struct {
     final_mix: GatedResidual,
     lm_head: Tensor, // [H, V]
 
-    /// ids[T] (i32) -> logits[T, V]. Prefill, batch 1, no padding.
-    pub fn forward(self: Model, ids: Tensor) Tensor {
+    /// ids[T] (i32) -> hidden[T, H]. The frozen backbone up to (but not
+    /// including) the lm_head projection. Split out so an adapter (e.g. LoRA)
+    /// can be applied to the hidden state before the head.
+    pub fn hidden(self: Model, ids: Tensor) Tensor {
         const T = ids.dim(0);
         const H = self.cfg.hidden_size;
         const emb = self.embed.gatherRows(ids).reshape(.{ 1, T, H });
@@ -498,7 +500,12 @@ pub const Model = struct {
             hyper = layer.forward(hyper, tables.cos, tables.sin, self.cfg);
         }
         const h = self.final_mix.mix(hyper, self.cfg);
-        return dense(h.reshape(.{ T, H }), self.lm_head);
+        return h.reshape(.{ T, H });
+    }
+
+    /// ids[T] (i32) -> logits[T, V]. Prefill, batch 1, no padding.
+    pub fn forward(self: Model, ids: Tensor) Tensor {
+        return dense(self.hidden(ids), self.lm_head);
     }
 };
 // ---- host-side initialization ----
