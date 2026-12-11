@@ -27,10 +27,12 @@ coherent unit with `Session-Id: manipulative-poetic-beaver-of-genius`.
       (2026-12-10: 46 tests pass; commits 7805657, 49c81dd, def44f2 + vmap commit.
       vmap covers elementwise/matmul/reductions/softmax/reshape/broadcast;
       structural ops under vmap panic as unsupported — future work.)
-- [ ] Phase 6: NN + optimizers — Linear layer, MLP, Adam/AdamW (bias-corrected),
-      end-to-end MLP regression/classification on synthetic data.
-      Criteria: MLP loss decreases; Adam matches finite-diff-free reference
-      trajectory on a quadratic; tests green.
+- [x] Phase 6: NN + optimizers — Linear layer + He init, MLP(sizes), Adam/AdamW
+      (bias-corrected, donated moment state), end-to-end MLP regression.
+      Criteria: MLP loss decreases; Adam matches hand-computed first step and
+      converges on a quadratic; tests green.
+      (2026-12-10: 51 tests pass; examples/mlp.zig fits sin(x), loss
+      0.0553 -> 0.0001. Adam state mirrors params via MapType Tensor->Moment.)
 - [ ] Phase 7: INT4 quantization — blockwise symmetric packed i4 + per-block
       scales, dequant-matmul path, quantized linear layer inference +
       straight-through or dequant grad path. Criteria: dequant roundtrip error

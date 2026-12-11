@@ -924,3 +924,285 @@ test "vmap softmax rows sum to 1" {
         try std.testing.expectApproxEqAbs(@as(f32, 1), s, 1e-4);
     }
 }
+
+// ---- Phase 6: NN layers + Adam/AdamW ----
+
+fn sqLoss(x: Tensor) Tensor {
+    return x.square().sumAll();
+}
+
+test "nn.Linear forward computes x@w+b" {
+    const platform = zml.testing.env();
+    const L = wick.nn.Linear;
+    const f = struct { fn f(l: L, x: Tensor) Tensor { return l.forward(x); } }.f;
+    const l_spec: wick.Lowered(L) = .{ .w = .init(.{ 2, 3 }, .f32), .b = .init(.{3}, .f32) };
+    const x_spec: zml.Tensor = .init(.{ 4, 2 }, .f32);
+    var exe = try wick.jit(f).compile(alloc, io(), platform, .{ l_spec, x_spec }, .{});
+    defer exe.deinit();
+    const wd = [2][3]f32{ .{ 1, 2, 3 }, .{ -1, 0.5, 2 } };
+    const bd = [3]f32{ 0.5, -1, 2 };
+    const xd = [4][2]f32{ .{ 1, 2 }, .{ -1, 0.5 }, .{ 0.25, 3 }, .{ 2, -2 } };
+    var wb = try bufFrom([2][3]f32, l_spec.w.shape(), &wd, platform);
+    defer wb.deinit();
+    var bb = try bufFrom([3]f32, l_spec.b.shape(), &bd, platform);
+    defer bb.deinit();
+    var xb = try bufFrom([4][2]f32, x_spec.shape(), &xd, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{ .{ wb, bb }, xb });
+    defer out.deinit();
+    const got = try out.getValue([4][3]f32, io());
+    for (0..4) |n| for (0..3) |j| {
+        var want = bd[j];
+        for (0..2) |k| want += xd[n][k] * wd[k][j];
+        try std.testing.expectApproxEqAbs(want, got[n][j], 1e-4);
+    };
+}
+
+test "nn.MLP forward shape and value (relu hidden)" {
+    const platform = zml.testing.env();
+    const M = wick.nn.MLP(&.{ 2, 3, 1 });
+    const f = struct { fn f(m: M, x: Tensor) Tensor { return m.forward(x, .relu); } }.f;
+    const m_spec: wick.Lowered(M) = .{ .layers = .{
+        .{ .w = .init(.{ 2, 3 }, .f32), .b = .init(.{3}, .f32) },
+        .{ .w = .init(.{ 3, 1 }, .f32), .b = .init(.{1}, .f32) },
+    } };
+    const x_spec: zml.Tensor = .init(.{ 4, 2 }, .f32);
+    var exe = try wick.jit(f).compile(alloc, io(), platform, .{ m_spec, x_spec }, .{});
+    defer exe.deinit();
+    const w0 = [2][3]f32{ .{ 1, 2, 3 }, .{ -1, 0.5, 2 } };
+    const b0 = [3]f32{ 0.5, -1, 2 };
+    const w1 = [3][1]f32{ .{1}, .{0.5}, .{-2} };
+    const b1 = [1]f32{0.25};
+    const xd = [4][2]f32{ .{ 1, 2 }, .{ -1, 0.5 }, .{ 0.25, 3 }, .{ 2, -2 } };
+    var w0b = try bufFrom([2][3]f32, .init(.{ 2, 3 }, .f32), &w0, platform);
+    defer w0b.deinit();
+    var b0b = try bufFrom([3]f32, .init(.{3}, .f32), &b0, platform);
+    defer b0b.deinit();
+    var w1b = try bufFrom([3][1]f32, .init(.{ 3, 1 }, .f32), &w1, platform);
+    defer w1b.deinit();
+    var b1b = try bufFrom([1]f32, .init(.{1}, .f32), &b1, platform);
+    defer b1b.deinit();
+    var xb = try bufFrom([4][2]f32, x_spec.shape(), &xd, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{ .{ .{ .{ w0b, b0b }, .{ w1b, b1b } } }, xb });
+    defer out.deinit();
+    const got = try out.getValue([4][1]f32, io());
+    for (0..4) |n| {
+        var h: [3]f32 = undefined;
+        for (0..3) |j| {
+            var acc = b0[j];
+            for (0..2) |k| acc += xd[n][k] * w0[k][j];
+            h[j] = @max(acc, 0);
+        }
+        var want = b1[0];
+        for (0..3) |j| want += h[j] * w1[j][0];
+        try std.testing.expectApproxEqAbs(want, got[n][0], 1e-4);
+    }
+}
+
+test "nn.MLP gradients match finite differences (all params)" {
+    const platform = zml.testing.env();
+    const M = wick.nn.MLP(&.{ 2, 3, 1 });
+    const loss = struct {
+        fn loss(m: M, x: Tensor, y: Tensor) Tensor {
+            const d = m.forward(x, .relu).sub(y);
+            return d.square().meanAll();
+        }
+    }.loss;
+    const vg_fn = struct {
+        fn vg(m: M, x: Tensor, y: Tensor) struct { Tensor, M } {
+            const r = wick.valueAndGrad(loss).call(.{ m, x, y });
+            return .{ r.value, r.grads };
+        }
+    }.vg;
+    const m_spec: wick.Lowered(M) = .{ .layers = .{
+        .{ .w = .init(.{ 2, 3 }, .f32), .b = .init(.{3}, .f32) },
+        .{ .w = .init(.{ 3, 1 }, .f32), .b = .init(.{1}, .f32) },
+    } };
+    const x_spec: zml.Tensor = .init(.{ 4, 2 }, .f32);
+    const y_spec: zml.Tensor = .init(.{ 4, 1 }, .f32);
+    var loss_exe = try wick.jit(loss).compile(alloc, io(), platform, .{ m_spec, x_spec, y_spec }, .{});
+    defer loss_exe.deinit();
+    var vg_exe = try wick.jit(vg_fn).compile(alloc, io(), platform, .{ m_spec, x_spec, y_spec }, .{});
+    defer vg_exe.deinit();
+
+    var prng: std.Random.DefaultPrng = .init(3);
+    const rnd = prng.random();
+    var w0: [2][3]f32 = undefined;
+    var b0: [3]f32 = undefined;
+    var w1: [3][1]f32 = undefined;
+    var b1: [1]f32 = undefined;
+    var xd: [4][2]f32 = undefined;
+    var yd: [4][1]f32 = undefined;
+    for (&w0) |*row| for (row) |*v| { v.* = rnd.float(f32) - 0.5; };
+    for (&b0) |*v| v.* = rnd.float(f32) - 0.5;
+    for (&w1) |*row| for (row) |*v| { v.* = rnd.float(f32) - 0.5; };
+    for (&b1) |*v| v.* = rnd.float(f32) - 0.5;
+    for (&xd) |*row| for (row) |*v| { v.* = rnd.float(f32) - 0.5; };
+    for (&yd) |*row| for (row) |*v| { v.* = rnd.float(f32) - 0.5; };
+
+    var w0b = try bufFrom([2][3]f32, .init(.{ 2, 3 }, .f32), &w0, platform);
+    defer w0b.deinit();
+    var b0b = try bufFrom([3]f32, .init(.{3}, .f32), &b0, platform);
+    defer b0b.deinit();
+    var w1b = try bufFrom([3][1]f32, .init(.{ 3, 1 }, .f32), &w1, platform);
+    defer w1b.deinit();
+    var b1b = try bufFrom([1]f32, .init(.{1}, .f32), &b1, platform);
+    defer b1b.deinit();
+    var xb = try bufFrom([4][2]f32, x_spec.shape(), &xd, platform);
+    defer xb.deinit();
+    var yb = try bufFrom([4][1]f32, y_spec.shape(), &yd, platform);
+    defer yb.deinit();
+
+    var runner = try vg_exe.runner(alloc);
+    defer runner.deinit(alloc);
+    var loss_buf: zml.Buffer = undefined;
+    var gw0: zml.Buffer = undefined;
+    var gb0: zml.Buffer = undefined;
+    var gw1: zml.Buffer = undefined;
+    var gb1: zml.Buffer = undefined;
+    runner.run(io(), .{ .{ .{ .{ w0b, b0b }, .{ w1b, b1b } } }, xb, yb }, .{ &loss_buf, .{ .{ .{ &gw0, &gb0 }, .{ &gw1, &gb1 } } } }, .{ .wait = true });
+    defer loss_buf.deinit();
+    defer gw0.deinit();
+    defer gb0.deinit();
+    defer gw1.deinit();
+    defer gb1.deinit();
+    const gw0v = try gw0.getValue([2][3]f32, io());
+    const gb0v = try gb0.getValue([3]f32, io());
+    const gw1v = try gw1.getValue([3][1]f32, io());
+    const gb1v = try gb1.getValue([1]f32, io());
+
+    var loss_runner = try loss_exe.runner(alloc);
+    defer loss_runner.deinit(alloc);
+    const evalLoss = struct {
+        fn call(r: *zml.Exe.Runner, a: *const [2][3]f32, c: *const [3]f32, d: *const [3][1]f32, e: *const [1]f32, x: zml.Buffer, y: zml.Buffer, plat: *const zml.Platform) f32 {
+            var ab = bufFrom([2][3]f32, .init(.{ 2, 3 }, .f32), a, plat) catch unreachable;
+            defer ab.deinit();
+            var cb = bufFrom([3]f32, .init(.{3}, .f32), c, plat) catch unreachable;
+            defer cb.deinit();
+            var db = bufFrom([3][1]f32, .init(.{ 3, 1 }, .f32), d, plat) catch unreachable;
+            defer db.deinit();
+            var eb = bufFrom([1]f32, .init(.{1}, .f32), e, plat) catch unreachable;
+            defer eb.deinit();
+            var out: zml.Buffer = undefined;
+            r.run(io(), .{ .{ .{ .{ ab, cb }, .{ db, eb } } }, x, y }, .{&out}, .{ .wait = true });
+            defer out.deinit();
+            return out.getValue(f32, io()) catch unreachable;
+        }
+    }.call;
+
+    const eps: f32 = 1e-3;
+    for (0..2) |i| for (0..3) |j| {
+        const orig = w0[i][j];
+        w0[i][j] = orig + eps;
+        const lp = evalLoss(&loss_runner, &w0, &b0, &w1, &b1, xb, yb, platform);
+        w0[i][j] = orig - eps;
+        const lm = evalLoss(&loss_runner, &w0, &b0, &w1, &b1, xb, yb, platform);
+        w0[i][j] = orig;
+        try std.testing.expectApproxEqRel((lp - lm) / (2 * eps), gw0v[i][j], 2e-2);
+    };
+    for (0..3) |j| {
+        const orig = b0[j];
+        b0[j] = orig + eps;
+        const lp = evalLoss(&loss_runner, &w0, &b0, &w1, &b1, xb, yb, platform);
+        b0[j] = orig - eps;
+        const lm = evalLoss(&loss_runner, &w0, &b0, &w1, &b1, xb, yb, platform);
+        b0[j] = orig;
+        try std.testing.expectApproxEqRel((lp - lm) / (2 * eps), gb0v[j], 2e-2);
+    }
+    for (0..3) |i| {
+        const orig = w1[i][0];
+        w1[i][0] = orig + eps;
+        const lp = evalLoss(&loss_runner, &w0, &b0, &w1, &b1, xb, yb, platform);
+        w1[i][0] = orig - eps;
+        const lm = evalLoss(&loss_runner, &w0, &b0, &w1, &b1, xb, yb, platform);
+        w1[i][0] = orig;
+        try std.testing.expectApproxEqRel((lp - lm) / (2 * eps), gw1v[i][0], 2e-2);
+    }
+    {
+        const orig = b1[0];
+        b1[0] = orig + eps;
+        const lp = evalLoss(&loss_runner, &w0, &b0, &w1, &b1, xb, yb, platform);
+        b1[0] = orig - eps;
+        const lm = evalLoss(&loss_runner, &w0, &b0, &w1, &b1, xb, yb, platform);
+        b1[0] = orig;
+        try std.testing.expectApproxEqRel((lp - lm) / (2 * eps), gb1v[0], 2e-2);
+    }
+}
+
+test "adam first step matches hand-computed bias-corrected update" {
+    const platform = zml.testing.env();
+    const step_fn = struct {
+        fn f(x: Tensor, m: Tensor, v: Tensor, step: Tensor) struct { Tensor, Tensor, Tensor, Tensor } {
+            const g = wick.grad(sqLoss).call(.{x});
+            const r = wick.optim.adam(x, g, .{ .m = m, .v = v }, step, .{ .lr = 0.1 });
+            return .{ r.params, r.state.m, r.state.v, r.step };
+        }
+    }.f;
+    const x_spec: zml.Tensor = .init(.{2}, .f32);
+    const m_spec: zml.Tensor = .init(.{2}, .f32);
+    const v_spec: zml.Tensor = .init(.{2}, .f32);
+    const s_spec: zml.Tensor = .init(.{}, .f32);
+    var exe = try wick.jit(step_fn).compile(alloc, io(), platform, .{ x_spec, m_spec, v_spec, s_spec }, .{});
+    defer exe.deinit();
+    const xd = [2]f32{ 2, -3 };
+    const zero = [2]f32{ 0, 0 };
+    var xb = try bufFrom([2]f32, x_spec.shape(), &xd, platform);
+    defer xb.deinit();
+    var mb = try bufFrom([2]f32, m_spec.shape(), &zero, platform);
+    defer mb.deinit();
+    var vb = try bufFrom([2]f32, v_spec.shape(), &zero, platform);
+    defer vb.deinit();
+    var sb = try zml.Buffer.scalar(io(), platform, @as(f32, 0), .f32);
+    defer sb.deinit();
+    var runner = try exe.runner(alloc);
+    defer runner.deinit(alloc);
+    runner.run(io(), .{ xb, mb, vb, sb }, .{ &xb, &mb, &vb, &sb }, .{ .wait = true });
+    // First Adam step: m_hat=g, v_hat=g^2 -> update ~ sign(g); x1 = x0 - lr*sign(x0).
+    const got = try xb.getValue([2]f32, io());
+    try std.testing.expectApproxEqAbs(@as(f32, 1.9), got[0], 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.9), got[1], 1e-3);
+}
+
+test "adam converges on a quadratic (donated state, no recompilation)" {
+    const platform = zml.testing.env();
+    const step_fn = struct {
+        fn f(x: Tensor, m: Tensor, v: Tensor, step: Tensor) struct { Tensor, Tensor, Tensor, Tensor, Tensor } {
+            const g = wick.grad(sqLoss).call(.{x});
+            const r = wick.optim.adam(x, g, .{ .m = m, .v = v }, step, .{ .lr = 0.1 });
+            return .{ r.params, r.state.m, r.state.v, r.step, sqLoss(x) };
+        }
+    }.f;
+    const x_spec: zml.Tensor = .init(.{2}, .f32);
+    const m_spec: zml.Tensor = .init(.{2}, .f32);
+    const v_spec: zml.Tensor = .init(.{2}, .f32);
+    const s_spec: zml.Tensor = .init(.{}, .f32);
+    var exe = try wick.jit(step_fn).compile(alloc, io(), platform, .{ x_spec, m_spec, v_spec, s_spec }, .{});
+    defer exe.deinit();
+    const xd = [2]f32{ 5, -3 };
+    const zero = [2]f32{ 0, 0 };
+    var xb = try bufFrom([2]f32, x_spec.shape(), &xd, platform);
+    var mb = try bufFrom([2]f32, x_spec.shape(), &zero, platform);
+    var vb = try bufFrom([2]f32, x_spec.shape(), &zero, platform);
+    var sb = try zml.Buffer.scalar(io(), platform, @as(f32, 0), .f32);
+    var runner = try exe.runner(alloc);
+    defer runner.deinit(alloc);
+    var first_loss: f32 = 0;
+    var last_loss: f32 = 0;
+    for (0..300) |it| {
+        var loss_buf: zml.Buffer = undefined;
+        runner.run(io(), .{ xb, mb, vb, sb }, .{ &xb, &mb, &vb, &sb, &loss_buf }, .{ .wait = true });
+        const l = try loss_buf.getValue(f32, io());
+        loss_buf.deinit();
+        if (it == 0) first_loss = l;
+        last_loss = l;
+    }
+    const xv = try xb.getValue([2]f32, io());
+    xb.deinit();
+    mb.deinit();
+    vb.deinit();
+    sb.deinit();
+    try std.testing.expect(last_loss < first_loss * 1e-3);
+    try std.testing.expect(@abs(xv[0]) < 0.1);
+    try std.testing.expect(@abs(xv[1]) < 0.1);
+}

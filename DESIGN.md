@@ -1,10 +1,11 @@
 # Wick — Differentiable Programming for Zig on ZML
 
-Status: **Phases 1–5 complete and verified** — full AD op coverage
-(unary/piecewise/activations/reductions/structural), composable transformations
-(`grad`/`valueAndGrad`/`vjp`/`jvp`/`jit` with shape-keyed caching/`vmap`),
-46 passing numerical tests through the real ZML compiler (finite-diff gates,
-no leaks). Next: NN + Adam/AdamW (Phase 6), then INT4 quantization (Phase 7).
+Status: **Phases 1–6 complete and verified** — full AD op coverage, composable
+transformations (`grad`/`valueAndGrad`/`vjp`/`jvp`/`jit` caching/`vmap`), NN
+layers (`Linear`, `MLP`) + bias-corrected Adam/AdamW with donated state, and an
+end-to-end MLP example fitting sin(x) (loss 0.0553 → 0.0001). 51 passing
+numerical tests through the real ZML compiler (finite-diff gates, no leaks).
+Next: INT4 quantization (Phase 7).
 This is the living design document. Decisions are recorded with rationale;
 incorrect assumptions from the original spec are called out explicitly.
 
@@ -222,7 +223,9 @@ already *is* a linear SSA IR; we would just defer emission.
        not dual tracers), `jit` shape-keyed caching, `vmap` (dry-trace +
        batched re-emission). (46 tests green; commits 7805657, 49c81dd,
        def44f2 + Phase-5.4 commit.)
-6. [ ] NN layer + Adam/AdamW; small MLP end-to-end.
+6. [x] NN layer (`Linear`, `MLP(sizes)`) + bias-corrected Adam/AdamW with
+       donated moment state; MLP end-to-end example fits sin(x). (51 tests
+       green; examples/mlp.zig loss 0.0553 → 0.0001.)
 7. [ ] Quantization subsystem (INT4 symmetric blockwise) — separate, no
        AD-layer compromises. (Phase 6.)
 
@@ -284,4 +287,14 @@ already *is* a linear SSA IR; we would just defer emission.
   max/min/softmax axes shift +1 to keep the batch axis; reshape/broadcast
   prepend B. mean re-emits as shifted-axis sum then scale(1/count) and
   reshapes to the target (handles meanAll's rank-0 output). Structural ops
-  (slice/concat/gather) and bmm-under-vmap panic as unsupported — future work.
+  (slice/concat/gather) and bmm-under-vmap panic as unsupported — future work.* **Phase 6 NN/optimizer lessons.** Zig 0.17 removed `std.meta.Tuple`; the
+  builtin `@Tuple(&types)` constructs a tuple type (used for MLP's layer
+  tuple, with `@splat(Linear)` for the homogeneous field types). Optimizer
+  state mirrors the param struct via `zml.meta.MapType(Tensor, Moment).map(P)`,
+  so `grad`/`sgd`/`adam` all recurse it uniformly. **Donated buffers must be
+  returned as outputs:** `adam` calls `reuseBuffer` on param/moment/step
+  inputs; if a donated output is dropped, the input buffer is consumed by PJRT
+  and a later `deinit` segfaults. Multi-output steps must use a `runner`, not
+  `exe.eval` (which asserts a single output). Adam bias correction uses a
+  runtime scalar `step` tensor (`t = step + 1`, `1 - beta^t` via `pow`), so the
+  step threads through the compiled loop without recompilation.

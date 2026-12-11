@@ -16,6 +16,7 @@ pub const vjp = grad_mod.vjp;
 pub const jvp = grad_mod.jvp;
 pub const vmap = @import("vmap.zig").vmap;
 pub const optim = @import("optim.zig");
+pub const nn = @import("nn.zig");
 
 test {
     std.testing.refAllDecls(@This());

@@ -23,3 +23,93 @@ pub fn sgd(params: anytype, grads: @TypeOf(params), comptime lr: f32) @TypeOf(pa
     }
     return out;
 }
+
+// ---- Adam / AdamW (bias-corrected, donated state) ----
+
+const zml = @import("zml");
+
+/// First/second moment estimates for one tensor parameter.
+pub const Moment = struct { m: Tensor, v: Tensor };
+
+/// Optimizer state mirroring a parameter struct, with each `Tensor` leaf
+/// replaced by its `Moment` pair.
+pub fn State(comptime P: type) type {
+    return zml.meta.MapType(Tensor, Moment).map(P);
+}
+
+pub const AdamConfig = struct {
+    lr: f32 = 1e-3,
+    beta1: f32 = 0.9,
+    beta2: f32 = 0.999,
+    eps: f32 = 1e-8,
+    weight_decay: f32 = 0.0,
+    /// true = AdamW (decoupled weight decay); false = Adam (L2 into the grad).
+    decoupled: bool = true,
+};
+
+fn adamLeaf(p: Tensor, g: Tensor, s: Moment, t: Tensor, comptime cfg: AdamConfig) struct { Tensor, Moment } {
+    const dt = p.dtype();
+    var grad = g;
+    if (!cfg.decoupled and cfg.weight_decay != 0) {
+        grad = grad.add(p.scale(cfg.weight_decay));
+    }
+    const one = Tensor.scalar(1, dt);
+    const m = s.m.scale(cfg.beta1).add(grad.scale(1 - cfg.beta1));
+    const v = s.v.scale(cfg.beta2).add(grad.square().scale(1 - cfg.beta2));
+    const bc1 = one.sub(Tensor.scalar(cfg.beta1, dt).pow(t));
+    const bc2 = one.sub(Tensor.scalar(cfg.beta2, dt).pow(t));
+    const m_hat = m.div(bc1);
+    const v_hat = v.div(bc2);
+    const denom = v_hat.sqrt().add(Tensor.scalar(cfg.eps, dt));
+    var upd = m_hat.div(denom);
+    if (cfg.decoupled and cfg.weight_decay != 0) {
+        upd = upd.add(p.scale(cfg.weight_decay));
+    }
+    const new_p = p.sub(upd.scale(cfg.lr)).reuseBuffer(p);
+    return .{ new_p, .{ .m = m.reuseBuffer(s.m), .v = v.reuseBuffer(s.v) } };
+}
+
+fn adamWalk(params: anytype, grads: @TypeOf(params), state: State(@TypeOf(params)), t: Tensor, comptime cfg: AdamConfig) struct { @TypeOf(params), State(@TypeOf(params)) } {
+    const P = @TypeOf(params);
+    const S = State(P);
+    if (P == Tensor) {
+        const r = adamLeaf(params, grads, state, t, cfg);
+        return .{ r[0], r[1] };
+    }
+    var out_p: P = undefined;
+    var out_s: S = undefined;
+    inline for (@typeInfo(P).@"struct".field_names) |fname| {
+        const p = @field(params, fname);
+        const F = @TypeOf(p);
+        if (F == Tensor) {
+            const r = adamLeaf(p, @field(grads, fname), @field(state, fname), t, cfg);
+            @field(out_p, fname) = r[0];
+            @field(out_s, fname) = r[1];
+        } else if (@typeInfo(F) == .@"struct") {
+            const r = adamWalk(p, @field(grads, fname), @field(state, fname), t, cfg);
+            @field(out_p, fname) = r[0];
+            @field(out_s, fname) = r[1];
+        } else {
+            @field(out_p, fname) = p;
+            @field(out_s, fname) = @field(state, fname);
+        }
+    }
+    return .{ out_p, out_s };
+}
+
+/// Adam/AdamW update. `step` is a scalar tensor counting updates already done
+/// (starts at 0); bias correction uses `t = step + 1`. Returns updated params,
+/// updated moment state, and `step + 1`. Parameter and moment input buffers are
+/// donated to their outputs, so training runs without host round-trips.
+pub fn adam(params: anytype, grads: @TypeOf(params), state: State(@TypeOf(params)), step: Tensor, comptime cfg: AdamConfig) struct { params: @TypeOf(params), state: State(@TypeOf(params)), step: Tensor } {
+    const t = step.add(Tensor.scalar(1, step.dtype()));
+    const r = adamWalk(params, grads, state, t, cfg);
+    return .{ .params = r[0], .state = r[1], .step = t.reuseBuffer(step) };
+}
+
+/// AdamW with the given config (decoupled weight decay).
+pub fn adamw(params: anytype, grads: @TypeOf(params), state: State(@TypeOf(params)), step: Tensor, comptime cfg: AdamConfig) @TypeOf(adam(params, grads, state, step, cfg)) {
+    comptime var c = cfg;
+    c.decoupled = true;
+    return adam(params, grads, state, step, c);
+}

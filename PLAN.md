@@ -44,11 +44,17 @@ Trajectory: 4 → 5 → 6 → 7. Phases 1–3 done (see TODO evidence).
 5.5 [x] Commit Phase 5. (46 tests total green)
 
 ## Phase 6 — NN + optimizers
-6.1 Linear layer + init; MLP. Verify: forward shapes; grad finite-diff.
-6.2 Adam/AdamW with bias correction, donated state. Verify: quadratic
-    convergence; comparison vs hand-computed first steps.
-6.3 MLP end-to-end example (synthetic nonlinear regression). Verify: loss↓.
-6.4 Commit Phase 6.
+6.1 [x] Linear layer + He init; MLP(sizes) with comptime layer tuple +
+    activation. Verify: forward shapes/values vs hand loops; MLP grad
+    finite-diff over all params. (2026-12-10: tests 47-49 pass; @Tuple for
+    the layer tuple, std.meta.Tuple is gone in Zig 0.17)
+6.2 [x] Adam/AdamW bias-corrected, donated moment state (optim.State mirrors
+    param struct via zml.meta.MapType Tensor->Moment). Verify: first step ==
+    hand-computed x0-lr*sign(x0); quadratic convergence. (2026-12-10: tests
+    50-51 pass; donated buffers MUST be returned or deinit segfaults)
+6.3 [x] MLP end-to-end example fits sin(x) (1->16->1 tanh, Adam). Verify:
+    loss 0.0553 -> 0.0001 (550x). (2026-12-10: examples/mlp.zig runs green)
+6.4 [x] Commit Phase 6. (51 tests total green)
 
 ## Phase 7 — INT4 quantization
 7.1 Blockwise symmetric quantize/dequantize (packed i4, per-block scale).
