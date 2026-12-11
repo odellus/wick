@@ -38,7 +38,7 @@ pub fn valueAndGrad(comptime f: anytype) type {
             std.debug.assert(value.rank() == 0);
             std.debug.assert(value.dtype().class() == .float);
 
-            const grads = backward(&t, args[0], value);
+            const grads = backward(&t, args[0], value, Tensor.scalar(1, value.dtype()));
             return .{ .value = value, .grads = grads };
         }
     };
@@ -53,6 +53,45 @@ pub fn grad(comptime f: anytype) type {
     return struct {
         pub fn call(args: Args) Arg0 {
             return VG.call(args).grads;
+        }
+    };
+}
+
+/// Reverse-mode VJP: `vjp(f).call(args)` returns `{ value, pullback }` where
+/// `pullback.call(cotangent)` yields the gradient of `dot(value, cotangent)`
+/// w.r.t. `args[0]`. `grad(f)` is `vjp(f)` seeded with 1. `f` must return a
+/// Tensor. The caller owns the pullback and must `deinit` it.
+pub fn vjp(comptime f: anytype) type {
+    const F = @TypeOf(f);
+    const Args = std.meta.ArgsTuple(F);
+    const Ret = @typeInfo(F).@"fn".return_type.?;
+    const Arg0 = Arg0Of(F);
+    comptime {
+        std.debug.assert(Ret == Tensor);
+    }
+    return struct {
+        pub const Pullback = struct {
+            t: Tape,
+            arg0: Arg0,
+            result: Tensor,
+
+            pub fn call(self: *Pullback, cotangent: Tensor) Arg0 {
+                self.t.push();
+                defer Tape.pop();
+                return backward(&self.t, self.arg0, self.result, cotangent);
+            }
+            pub fn deinit(self: *Pullback) void {
+                self.t.deinit();
+            }
+        };
+
+        pub fn call(args: Args) struct { value: Ret, pullback: Pullback } {
+            var t = Tape.init(std.heap.page_allocator);
+            t.push();
+            inline for (args) |arg| registerLeaves(&t, arg);
+            const value = @call(.auto, f, args);
+            Tape.pop();
+            return .{ .value = value, .pullback = .{ .t = t, .arg0 = args[0], .result = value } };
         }
     };
 }
@@ -114,12 +153,12 @@ fn unbroadcast(c: Tensor, target: zml.Shape) Tensor {
     return t;
 }
 
-fn backward(t: *Tape, arg0: anytype, result: Tensor) @TypeOf(arg0) {
+fn backward(t: *Tape, arg0: anytype, result: Tensor, seed: Tensor) @TypeOf(arg0) {
     const alloc = t.allocator();
     var cot: Cotangents = .empty;
     const result_id = t.ref(result);
     std.debug.assert(result_id != tape.EXTERNAL);
-    cot.put(alloc, result_id, Tensor.scalar(1, result.dtype())) catch @panic("OOM");
+    cot.put(alloc, result_id, seed) catch @panic("OOM");
 
     // Snapshot: backward ops append to the same tape but are not re-processed.
     const n = t.nodes.items.len;

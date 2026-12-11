@@ -510,3 +510,61 @@ test "gatherRows grad scatter-add with repeated indices" {
         }
     }
 }
+
+
+// ---- Phase 5.1: vjp / pullback ----
+
+test "vjp pullback seeded with 1 equals grad" {
+    const platform = zml.testing.env();
+    const sq = struct { fn f(x: Tensor) Tensor { return x.square(); } }.f;
+    const pb1 = struct {
+        fn g(x: Tensor) Tensor {
+            var r = wick.vjp(sq).call(.{x});
+            defer r.pullback.deinit();
+            return r.pullback.call(x.onesLike());
+        }
+    }.g;
+    const gf = struct {
+        fn g(x: Tensor) Tensor {
+            const sumsq = struct { fn f(y: Tensor) Tensor { return y.square().sumAll(); } }.f;
+            return wick.grad(sumsq).call(.{x});
+        }
+    }.g;
+    const x_spec: zml.Tensor = .init(.{4}, .f32);
+    var e1 = try wick.jit(pb1).compile(alloc, io(), platform, .{x_spec}, .{});
+    defer e1.deinit();
+    var e2 = try wick.jit(gf).compile(alloc, io(), platform, .{x_spec}, .{});
+    defer e2.deinit();
+    const data = [4]f32{ 0.5, -1.0, 1.5, 2.0 };
+    var xb = try bufFrom([4]f32, x_spec.shape(), &data, platform);
+    defer xb.deinit();
+    var o1 = try e1.eval(alloc, io(), .{xb});
+    defer o1.deinit();
+    var o2 = try e2.eval(alloc, io(), .{xb});
+    defer o2.deinit();
+    const g1 = try o1.getValue([4]f32, io());
+    const g2 = try o2.getValue([4]f32, io());
+    for (g1, g2) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
+}
+
+test "vjp pullback scales by an arbitrary cotangent" {
+    const platform = zml.testing.env();
+    const sq = struct { fn f(x: Tensor) Tensor { return x.square(); } }.f;
+    const vjp_x = struct {
+        fn g(x: Tensor) Tensor {
+            var r = wick.vjp(sq).call(.{x});
+            defer r.pullback.deinit();
+            return r.pullback.call(x); // cotangent = x -> 2x^2
+        }
+    }.g;
+    const x_spec: zml.Tensor = .init(.{4}, .f32);
+    var exe = try wick.jit(vjp_x).compile(alloc, io(), platform, .{x_spec}, .{});
+    defer exe.deinit();
+    const data = [4]f32{ 0.5, -1.0, 1.5, 2.0 };
+    var xb = try bufFrom([4]f32, x_spec.shape(), &data, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const g = try out.getValue([4]f32, io());
+    for (data, g) |x, gi| try std.testing.expectApproxEqAbs(2 * x * x, gi, 1e-4);
+}

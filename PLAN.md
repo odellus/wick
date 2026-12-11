@@ -25,7 +25,8 @@ Trajectory: 4 → 5 → 6 → 7. Phases 1–3 done (see TODO evidence).
 4.6 [x] Commit Phase 4. (31 tests total green)
 
 ## Phase 5 — transformations
-5.1 vjp(f) returning (value, pullback). Verify: pullback(one) == grad.
+5.1 [x] vjp(f) returning (value, pullback). Verify: pullback(one) == grad.
+    (2025-12-10: backward refactored to take seed; tests 32-33 pass)
 5.2 jvp via dual-number tracers (tangents recorded alongside primals).
     Verify: directional derivative vs finite-diff.
 5.3 jit caching keyed by shape signature. Verify: second compile is a hit.
