@@ -162,6 +162,7 @@ fn batchOp(t: *const Tape, node: tape.Node, bmap: *const Map, B: i64) Tensor {
         },
         .convert => |id| return get(bmap, id).convert(y.dtype()),
         .slice, .concat, .gather => @panic("vmap: structural op not yet supported"),
+        .ste_quant => @panic("vmap: ste_quant not yet supported"),
     }
 }
 

@@ -340,6 +340,9 @@ fn backward(t: *Tape, arg0: anytype, result: Tensor, seed: Tensor) @TypeOf(arg0)
                 const a = t.operand(id);
                 accumulate(&cot, alloc, id, c.convert(a.dtype()));
             },
+            .ste_quant => |id| {
+                accumulate(&cot, alloc, id, c); // straight-through estimator
+            },
         }
     }
 
@@ -514,6 +517,7 @@ pub fn jvp(comptime f: anytype) type {
                     .reshape => |id| dT(&t, &tan, id).reshape(node.tensor.dims()),
                     .broadcast => |id| dT(&t, &tan, id).broadcastTo(node.tensor.shape()),
                     .convert => |id| dT(&t, &tan, id).convert(node.tensor.dtype()),
+                    .ste_quant => |id| dT(&t, &tan, id),
                     .slice => |s| dT(&t, &tan, s.a).slice1d(s.ax, s.start, s.len),
                     .concat => |cc| blk: {
                         var buf: [16]Tensor = undefined;

@@ -57,9 +57,14 @@ Trajectory: 4 → 5 → 6 → 7. Phases 1–3 done (see TODO evidence).
 6.4 [x] Commit Phase 6. (51 tests total green)
 
 ## Phase 7 — INT4 quantization
-7.1 Blockwise symmetric quantize/dequantize (packed i4, per-block scale).
-    Verify: roundtrip error bound; matches zml.quantization conventions.
-7.2 Quantized linear forward (dequant-matmul). Verify: matches dequant ref.
-7.3 Grad path (straight-through estimator). Verify: finite-diff of dequant
-    forward vs STE grad sanity; tests green.
-7.4 Commit Phase 7; final DESIGN.md update; goal_done.
+7.1 [x] Blockwise symmetric INT4 quantize/dequantize (src/quant.zig): block
+    along contraction axis, scale=amax/7, round-nearest-even, clamp [-7,7];
+    packed i4 two-per-byte (packI4/unpackI4) + f32 per-block scales. Matches
+    zml.quantization blockwise conventions. Verify: roundtrip error <= scale/2;
+    pack/unpack exact. (2026-12-10: tests 52-53 pass)
+7.2 [x] Quantized linear forward (dequant-matmul). Verify: matches host
+    dequantized reference. (2026-12-10: test 54 pass)
+7.3 [x] STE grad path (tape .ste_quant, identity VJP/JVP). Verify: forward
+    snaps to int4 grid; grad of sum == ones; grad flows through quantized value
+    in a loss. (2026-12-10: tests 55-57 pass)
+7.4 [x] Commit Phase 7; final DESIGN.md update; goal_done. (57 tests green)

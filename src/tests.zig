@@ -1206,3 +1206,185 @@ test "adam converges on a quadratic (donated state, no recompilation)" {
     try std.testing.expect(@abs(xv[0]) < 0.1);
     try std.testing.expect(@abs(xv[1]) < 0.1);
 }
+
+// ---- Phase 7: INT4 blockwise symmetric quantization ----
+
+/// Host reference: blockwise symmetric int4 dequantization along axis 0.
+fn hostDeq(comptime K: usize, comptime N: usize, comptime block: usize, w: *const [K][N]f32, out: *[K][N]f32, scales: *[K / block][N]f32) void {
+    for (0..K / block) |kb| {
+        for (0..N) |n| {
+            var amax: f32 = 0;
+            for (0..block) |i| amax = @max(amax, @abs(w[kb * block + i][n]));
+            const scale = @max(amax, 1e-12) / 7.0;
+            scales[kb][n] = scale;
+            for (0..block) |i| {
+                const q = std.math.clamp(@round(w[kb * block + i][n] / scale), -7, 7);
+                out[kb * block + i][n] = q * scale;
+            }
+        }
+    }
+}
+
+test "quantize/dequantize roundtrip matches host and respects error bound" {
+    const platform = zml.testing.env();
+    const f = struct {
+        fn f(w: Tensor) Tensor {
+            return wick.quant.dequantize(wick.quant.quantize(w, 4), 4);
+        }
+    }.f;
+    const spec: zml.Tensor = .init(.{ 8, 4 }, .f32);
+    var exe = try wick.jit(f).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    var prng: std.Random.DefaultPrng = .init(5);
+    const rnd = prng.random();
+    var wd: [8][4]f32 = undefined;
+    for (&wd) |*row| for (row) |*v| { v.* = (rnd.float(f32) - 0.5) * 6; };
+    var xb = try bufFrom([8][4]f32, spec.shape(), &wd, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const got = try out.getValue([8][4]f32, io());
+    var ref: [8][4]f32 = undefined;
+    var scales: [2][4]f32 = undefined;
+    hostDeq(8, 4, 4, &wd, &ref, &scales);
+    for (0..8) |i| for (0..4) |j| {
+        try std.testing.expectApproxEqAbs(ref[i][j], got[i][j], 1e-4);
+        const bound = 0.5 * scales[i / 4][j] + 1e-4;
+        try std.testing.expect(@abs(wd[i][j] - got[i][j]) <= bound);
+    };
+}
+
+test "pack/unpack int4 roundtrips exactly" {
+    const platform = zml.testing.env();
+    const f = struct {
+        fn f(q: Tensor) Tensor {
+            return wick.quant.unpackI4(wick.quant.packI4(q), 4).convert(.f32);
+        }
+    }.f;
+    const spec: zml.Tensor = .init(.{ 2, 4 }, .i8);
+    var exe = try wick.jit(f).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    const qd = [2][4]i8{ .{ -7, -3, 0, 7 }, .{ -1, 2, 5, -6 } };
+    var qb = try bufFrom([2][4]i8, spec.shape(), &qd, platform);
+    defer qb.deinit();
+    var out = try exe.eval(alloc, io(), .{qb});
+    defer out.deinit();
+    const got = try out.getValue([2][4]f32, io());
+    for (0..2) |i| for (0..4) |j| {
+        try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(qd[i][j])), got[i][j], 1e-5);
+    };
+}
+
+test "quantized linear forward matches dequantized reference" {
+    const platform = zml.testing.env();
+    const f = struct {
+        fn f(x: Tensor, w: Tensor, b: Tensor) Tensor {
+            return wick.quant.quantLinear(x, wick.quant.quantize(w, 4), b, 4);
+        }
+    }.f;
+    const x_spec: zml.Tensor = .init(.{ 3, 8 }, .f32);
+    const w_spec: zml.Tensor = .init(.{ 8, 4 }, .f32);
+    const b_spec: zml.Tensor = .init(.{4}, .f32);
+    var exe = try wick.jit(f).compile(alloc, io(), platform, .{ x_spec, w_spec, b_spec }, .{});
+    defer exe.deinit();
+    var prng: std.Random.DefaultPrng = .init(9);
+    const rnd = prng.random();
+    var xd: [3][8]f32 = undefined;
+    var wd: [8][4]f32 = undefined;
+    var bd: [4]f32 = undefined;
+    for (&xd) |*row| for (row) |*v| { v.* = rnd.float(f32) - 0.5; };
+    for (&wd) |*row| for (row) |*v| { v.* = (rnd.float(f32) - 0.5) * 4; };
+    for (&bd) |*v| v.* = rnd.float(f32) - 0.5;
+    var xb = try bufFrom([3][8]f32, x_spec.shape(), &xd, platform);
+    defer xb.deinit();
+    var wb = try bufFrom([8][4]f32, w_spec.shape(), &wd, platform);
+    defer wb.deinit();
+    var bb = try bufFrom([4]f32, b_spec.shape(), &bd, platform);
+    defer bb.deinit();
+    var out = try exe.eval(alloc, io(), .{ xb, wb, bb });
+    defer out.deinit();
+    const got = try out.getValue([3][4]f32, io());
+    var deq: [8][4]f32 = undefined;
+    var scales: [2][4]f32 = undefined;
+    hostDeq(8, 4, 4, &wd, &deq, &scales);
+    for (0..3) |n| for (0..4) |j| {
+        var want = bd[j];
+        for (0..8) |k| want += xd[n][k] * deq[k][j];
+        try std.testing.expectApproxEqAbs(want, got[n][j], 1e-3);
+    };
+}
+
+test "ste quantize forward snaps to the int4 grid" {
+    const platform = zml.testing.env();
+    const f = struct { fn f(w: Tensor) Tensor { return wick.quant.steQuantize(w, 4); } }.f;
+    const spec: zml.Tensor = .init(.{ 8, 4 }, .f32);
+    var exe = try wick.jit(f).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    var prng: std.Random.DefaultPrng = .init(5);
+    const rnd = prng.random();
+    var wd: [8][4]f32 = undefined;
+    for (&wd) |*row| for (row) |*v| { v.* = (rnd.float(f32) - 0.5) * 6; };
+    var xb = try bufFrom([8][4]f32, spec.shape(), &wd, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const got = try out.getValue([8][4]f32, io());
+    var ref: [8][4]f32 = undefined;
+    var scales: [2][4]f32 = undefined;
+    hostDeq(8, 4, 4, &wd, &ref, &scales);
+    var differs = false;
+    for (0..8) |i| for (0..4) |j| {
+        try std.testing.expectApproxEqAbs(ref[i][j], got[i][j], 1e-4);
+        if (@abs(wd[i][j] - got[i][j]) > 1e-6) differs = true;
+    };
+    try std.testing.expect(differs); // forward really quantized
+}
+
+test "ste quantize gradient is straight-through (ones for sum)" {
+    const platform = zml.testing.env();
+    const f = struct { fn f(w: Tensor) Tensor { return wick.quant.steQuantize(w, 4).sumAll(); } }.f;
+    const gf = struct { fn g(w: Tensor) Tensor { return wick.grad(f).call(.{w}); } }.g;
+    const spec: zml.Tensor = .init(.{ 8, 4 }, .f32);
+    var exe = try wick.jit(gf).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    var prng: std.Random.DefaultPrng = .init(5);
+    const rnd = prng.random();
+    var wd: [8][4]f32 = undefined;
+    for (&wd) |*row| for (row) |*v| { v.* = (rnd.float(f32) - 0.5) * 6; };
+    var xb = try bufFrom([8][4]f32, spec.shape(), &wd, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const got = try out.getValue([8][4]f32, io());
+    for (0..8) |i| for (0..4) |j| try std.testing.expectApproxEqAbs(@as(f32, 1), got[i][j], 1e-5);
+}
+
+test "ste grad flows through the quantized value in a loss" {
+    const platform = zml.testing.env();
+    const loss = struct {
+        fn loss(w: Tensor) Tensor {
+            const q = wick.quant.steQuantize(w, 4);
+            const t = Tensor.scalar(0.5, .f32).broadcastTo(.init(.{ 8, 4 }, .f32));
+            return q.sub(t).square().sumAll();
+        }
+    }.loss;
+    const gf = struct { fn g(w: Tensor) Tensor { return wick.grad(loss).call(.{w}); } }.g;
+    const spec: zml.Tensor = .init(.{ 8, 4 }, .f32);
+    var exe = try wick.jit(gf).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    var prng: std.Random.DefaultPrng = .init(5);
+    const rnd = prng.random();
+    var wd: [8][4]f32 = undefined;
+    for (&wd) |*row| for (row) |*v| { v.* = (rnd.float(f32) - 0.5) * 6; };
+    var xb = try bufFrom([8][4]f32, spec.shape(), &wd, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const got = try out.getValue([8][4]f32, io());
+    var ref: [8][4]f32 = undefined;
+    var scales: [2][4]f32 = undefined;
+    hostDeq(8, 4, 4, &wd, &ref, &scales);
+    for (0..8) |i| for (0..4) |j| {
+        try std.testing.expectApproxEqAbs(2 * (ref[i][j] - 0.5), got[i][j], 1e-3);
+    };
+}

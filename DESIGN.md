@@ -1,11 +1,13 @@
 # Wick — Differentiable Programming for Zig on ZML
 
-Status: **Phases 1–6 complete and verified** — full AD op coverage, composable
-transformations (`grad`/`valueAndGrad`/`vjp`/`jvp`/`jit` caching/`vmap`), NN
-layers (`Linear`, `MLP`) + bias-corrected Adam/AdamW with donated state, and an
-end-to-end MLP example fitting sin(x) (loss 0.0553 → 0.0001). 51 passing
-numerical tests through the real ZML compiler (finite-diff gates, no leaks).
-Next: INT4 quantization (Phase 7).
+Status: **All phases (1–7) complete and verified** — full AD op coverage,
+composable transformations (`grad`/`valueAndGrad`/`vjp`/`jvp`/`jit` caching/
+`vmap`), NN layers (`Linear`, `MLP`) + bias-corrected Adam/AdamW with donated
+state, an end-to-end MLP example fitting sin(x) (loss 0.0553 → 0.0001), and
+INT4 blockwise symmetric quantization (packed i4 + per-block scales,
+dequant-matmul, straight-through grad). 57 passing numerical tests through the
+real ZML compiler (finite-diff gates, no leaks). ZML remained the backend
+throughout — no kernel/compiler/device reimplementation.
 This is the living design document. Decisions are recorded with rationale;
 incorrect assumptions from the original spec are called out explicitly.
 
@@ -226,8 +228,9 @@ already *is* a linear SSA IR; we would just defer emission.
 6. [x] NN layer (`Linear`, `MLP(sizes)`) + bias-corrected Adam/AdamW with
        donated moment state; MLP end-to-end example fits sin(x). (51 tests
        green; examples/mlp.zig loss 0.0553 → 0.0001.)
-7. [ ] Quantization subsystem (INT4 symmetric blockwise) — separate, no
-       AD-layer compromises. (Phase 6.)
+7. [x] Quantization subsystem (INT4 symmetric blockwise, src/quant.zig) —
+       packed i4 + per-block scales, dequant-matmul, STE grad via a dedicated
+       tape op; no AD-layer compromises. (57 tests green.)
 
 ## 5. Log of corrected assumptions
 
@@ -297,4 +300,16 @@ already *is* a linear SSA IR; we would just defer emission.
   and a later `deinit` segfaults. Multi-output steps must use a `runner`, not
   `exe.eval` (which asserts a single output). Adam bias correction uses a
   runtime scalar `step` tensor (`t = step + 1`, `1 - beta^t` via `pow`), so the
-  step threads through the compiled loop without recompilation.
+  step threads through the compiled loop without recompilation.* **Phase 7 quantization lessons.** ZML's native quantization schemes are
+  FP4/FP8 (nvfp4/mxfp8/...); there is no INT4 scheme, so Wick's INT4 follows the
+  same *conventions* (block along the contraction axis, per-block scale =
+  amax/max, symmetric clamp + round-to-nearest, dequant = q*scale) rather than a
+  ZML scheme. Symmetric INT4 uses [-7,7] (not [-8,7]) with scale = amax/7, so
+  the roundtrip error is bounded by half a step (scale/2). Quantized values are
+  held as i8 and packed two-per-byte with nibble AND/mask + shift; unpack
+  sign-extends nibbles >= 8. `packed` is a Zig keyword — not a valid identifier.
+  Runtime i64 dims need `@divExact`, not `/`. The STE is a single tape op
+  (`.ste_quant`) whose forward emits quantize+dequantize via raw zml ops (so it
+  does not pollute the tape) while its VJP/JVP are the identity — gradients pass
+  straight through the non-differentiable rounding. Adding a tape op requires
+  updating every `switch (node.op)`: backward, jvp, and vmap's batchOp.

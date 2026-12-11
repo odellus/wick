@@ -33,8 +33,11 @@ coherent unit with `Session-Id: manipulative-poetic-beaver-of-genius`.
       converges on a quadratic; tests green.
       (2026-12-10: 51 tests pass; examples/mlp.zig fits sin(x), loss
       0.0553 -> 0.0001. Adam state mirrors params via MapType Tensor->Moment.)
-- [ ] Phase 7: INT4 quantization — blockwise symmetric packed i4 + per-block
-      scales, dequant-matmul path, quantized linear layer inference +
-      straight-through or dequant grad path. Criteria: dequant roundtrip error
-      bounded; quantized forward matches dequantized reference; tests green.
-- [ ] Keep DESIGN.md log current; delete scratch files; commit at checkpoints.
+- [x] Phase 7: INT4 quantization — blockwise symmetric packed i4 + per-block
+      scales, dequant-matmul path, quantized linear inference + straight-through
+      grad path. Criteria: dequant roundtrip error bounded; quantized forward
+      matches dequantized reference; tests green.
+      (2026-12-10: 57 tests pass; src/quant.zig. STE via tape .ste_quant with
+      identity VJP/JVP. ZML's native schemes are FP4/FP8; INT4 follows the same
+      blockwise conventions.)
+- [x] Keep DESIGN.md log current; delete scratch files; commit at checkpoints.

@@ -56,6 +56,9 @@ pub const Op = union(enum) {
     /// Explicit broadcast_in_dim to the node's shape.
     broadcast: NodeId,
     convert: NodeId,
+    /// Straight-through quantize+dequantize: forward rounds to an INT4 grid,
+    /// backward/JVP pass the (co)tangent through unchanged (STE).
+    ste_quant: NodeId,
 };
 
 pub const Node = struct {
