@@ -404,3 +404,79 @@ order for the torch parity check.
   `initLayer`, so it is first in the weight dump order for linear layers; the
   torch loader mirrors this exact creation order.
 
+## 7. Trainability & LoRA (sprint 3)
+
+The user directive: Wick was always meant to support LoRA, and the box
+(coast-after-3, Strix Halo, 124 GB RAM) can train it. Sprint 3 makes the full
+Qwen4 architecture trainable and demonstrates LoRA fine-tuning end-to-end.
+
+### Param-tree reflection over containers
+
+`zml.meta.MapType(Tensor, Moment).map(P)` already maps structs, unions, arrays,
+slices and optionals at the **type** level (so `optim.State(Model)` was always
+correct). The gap was the **runtime** recursion, which walked only `.@"struct"`
++ `Tensor`. The full `q4.Model` has `layers: []const Layer` (slice),
+`Layer.mixer: union(enum){linear, full}` (union) and `GatedResidual.inject_w:
+?Tensor` (optional), so three runtime walkers needed the same container cases:
+
+* `grad.zig` — `registerLeaves`, `mapTensors`, `seedTangents`.
+* `optim.zig` — `sgd`, `adamWalk` (state rebuilt via `@unionInit` / `@field` /
+  slice alloc, mirroring the param tree).
+* `wick.zig` jit boundary — `liftWalk`, `lowerWalk`, `liftTo`, `hashWalk` (so
+  containers cross the compile/lift/lower seam and the shape-cache key).
+
+Union case: `switch (v) { inline else => |payload, tag| @unionInit(T,
+@tagName(tag), ...) }`; optional: `if (v) |p|`; slice: `for` + `page_allocator`
+alloc. Verified by a regression test that trains a param struct with
+array+union+optional leaves through `jit`+`valueAndGrad`+`adam` (donated moment
+state): loss drops >1000×, params converge to ~0. **71/71 tests pass.**
+
+### LoRA
+
+`nn.LoraPair{ a: [in, r], b: [r, out] }` with `apply(x) = (x @ a) @ b *
+(alpha / r)`; `nn.LoraLinear(r, alpha)` wraps a **frozen** base plus the
+trainable pair; `nn.initLora` sets `a ~ N(0, 1/in)`, `b = 0` so the initial
+adapter delta is zero (adapted output == base bit-for-bit at step 0).
+
+`q4.Model.hidden(ids) -> [T, H]` is split out from `forward`; `forward =
+dense(hidden, lm_head)` and `dense` is now `pub`, so an adapter can sit at the
+head without touching the backbone.
+
+### Demonstration — `examples/qwen4_lora.zig`
+
+The tiny Qwen4 backbone (embed, layers, final_mix, lm_head) is embedded as
+trace-time **constants** (`tapedConst`, no gradient) and never updated. A LoRA
+adapter on `lm_head` (`a:[16,4]`, `b:[4,32]`, rank 4, alpha 8) is the **only**
+trainable parameter — a buffer input Adam updates with donated moment state.
+The whole step (frozen forward + adapter + stable next-token cross-entropy +
+`valueAndGrad` + Adam) compiles once; 300 iterations run on device with no
+recompilation. Overfits a toy prompt → target next-token sequence.
+
+**Verified on coast-after-3:**
+
+* cross-entropy loss **3.459363 → 0.000010** (~345000× reduction);
+* adapter `grad_norm = 0.0702` at step 0 (non-zero adapter gradients);
+* frozen base logits **bit-identical across all 300 iterations** (the backbone
+  is genuinely frozen — only adapter buffers are donated/updated);
+* adapter `b` moved off its zero init (128/128 entries non-zero).
+
+This is the concrete answer to "can we do LoRA with Wick on the box": yes —
+real architecture, real reverse-mode AD, real Adam, frozen base + trainable
+low-rank adapter, all compiled to StableHLO and run on the box.
+
+### Sprint-3 corrected assumptions
+
+* **Each exe arg leaf needs a DISTINCT spec tensor.** Reusing one `zml.Tensor`
+  spec across multiple leaves panics `Tensor ... has already been used once as
+  an argument` (the compiler tracks specs by id). Give every leaf its own
+  `.init(...)`.
+* **The jit boundary is a separate recursion from grad/optim.** Extending
+  `grad.zig`/`optim.zig` alone is not enough — `liftWalk`/`lowerWalk`/`liftTo`/
+  `hashWalk` in `wick.zig` must also handle the container, or the value never
+  crosses the compile seam.
+* **Zig 0.17 test runner takes no name filter** (rules_zig `test_runner`);
+  run the whole suite via `bazel test`. A runtime `for` over a tuple literal
+  needs `inline for` (comptime field index); pointer-capture `|*b|` over a
+  tuple of values is illegal — iterate a tuple of pointers instead.
+
+

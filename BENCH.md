@@ -114,11 +114,41 @@ IQ3=$(ls ~/.cache/inkling/assets/*/Inkling-2-Mini-UD-IQ3_XXS.gguf)
   --file ~/src/inkspren/ref/long_prompt.txt --max-tokens 128
 ```
 
+## 4. LoRA training — frozen Qwen4 backbone + lm_head adapter (CPU)
+
+`examples/qwen4_lora.zig`: the tiny Qwen4 backbone is frozen (trace constants);
+a rank-4 LoRA adapter on `lm_head` (`a:[16,4]`, `b:[4,32]`, alpha 8) is the only
+trainable parameter. The full step (frozen forward + adapter + stable next-token
+cross-entropy + `valueAndGrad` + Adam with donated moment state) compiles once;
+300 iterations run on device, no recompilation. Toy prompt → target overfit.
+
+| metric | value |
+| --- | --- |
+| cross-entropy loss, iter 0 → 299 | 3.459363 → 0.000010 (~345000×) |
+| adapter grad-norm at step 0 | 0.0702 (non-zero) |
+| frozen base logits | bit-identical across all 300 iters |
+| adapter `b` off zero init | 128 / 128 entries non-zero |
+
+Reproduce:
+
+```sh
+cd ~/src/wick/zml
+./bazel.sh build @wick//examples:qwen4_lora
+./bazel-bin/external/wick+/examples/qwen4_lora
+```
+
+This is a correctness/trainability demonstration (tiny model, CPU), not a
+throughput benchmark: it proves Wick's reverse-mode AD + Adam train a LoRA
+adapter on the real Qwen4 architecture with the base genuinely frozen.
+
 ## Takeaways
 
 * **Correctness:** Wick's Qwen4 matches an independent torch implementation to
   f32 rounding (max|Δ| 6.7e-8) on shared weights — the architecture and AD are
   sound.
+* **Trainable + LoRA:** the full architecture trains (param-tree reflection over
+  slices/unions/optionals); a LoRA adapter on a frozen Qwen4 backbone overfits a
+  toy task (loss 3.46 → 1e-5) with the base bit-identical throughout (§4).
 * **Compiled prefill is fast:** on the same tiny graph Wick's compiled ZML CPU
   execution beats torch eager ~4.2×.
 * **Decode is the gap:** Wick's prefill-only / no-KV-cache design recompiles per
