@@ -313,3 +313,94 @@ already *is* a linear SSA IR; we would just defer emission.
   does not pollute the tape) while its VJP/JVP are the identity — gradients pass
   straight through the non-differentiable rounding. Adding a tape op requires
   updating every `switch (node.op)`: backward, jvp, and vmap's batchOp.
+
+## 6. Qwen4-35B-A3B case study (sprint 2)
+
+A full text-decoder implementation of HF `Qwen/Qwen4-35B-A3B` (`model_type
+qwen4_moe`) lives in `src/models/qwen4.zig`, exercised by a tiny config in
+tests and `examples/qwen4.zig`. It is the largest end-to-end model on the tape
+and stress-tested every transformation. Ground truth: HF `config.json` +
+transformers `modeling_qwen4_moe.py`.
+
+### Architecture → Wick mapping
+
+40 layers = 10 × (3 × GatedDeltaNet → MoE + 1 × QwenSparseAttention → MoE),
+hidden 2048, hyper-connections `hc_count=4` (lowrank 256).
+
+* **GatedDeltaNet** (linear attention): 16 QK / 32 V heads dim 128; depthwise
+  causal conv k=4 (+silu) implemented as a sum of shifted slices (`causalConv1d`);
+  `beta=sigmoid(b)`, `g=-exp(A_log)·softplus(a+dt_bias)`; q/k l2norm, q/√dk;
+  the **gated delta rule in recurrent form** — a trace-time Zig loop over T
+  updating state `S[B,nv,dk,dv]`: `S←S·exp(g_t)`, `delta=(v_t−S·k_t)·beta_t`,
+  `S←S+k_t⊗delta`, `out_t=S·q_t`. RMSNormGated (plain w, sigmoid z gate) then
+  out_proj. The recurrent scan is mathematically identical to the reference's
+  chunked UT-transform form and is fully tape-differentiable (the loop unrolls
+  into SSA); chunking is a perf optimization, deferred.
+* **QSA**: 16 Q / 2 KV heads dim 256; partial RoPE rot=64 theta 1e7
+  (rotate_half, half-split); per-head q/k RMSNorm(1+w); q_proj emits 2× width
+  (query+gate), sigmoid output gate; GQA via `repeatInterleave`.
+* **Indexer**: 4 Q / 1 K heads dim 128; compress ratio 4 (group mean → norm →
+  RoPE at group start); `scores=relu(q·k).sum(heads)/√128`; causal
+  complete-groups-only (`g < (t+1)/4`); top-k budget/4 groups expanded to tokens
+  plus the unfinished-group tail; −1 padding. **Ceil groups**: `G=ceil(T/ratio)`
+  with the trailing incomplete group zero-padded (`padAxis`), matching the
+  reference `prepare_compression_groups`; the causal mask never selects it, so
+  any T works (needed for greedy re-prefill).
+* **MoE**: 256 experts top-8 (softmax, `norm_topk_prob`) + 1 shared expert
+  (512, sigmoid-gated); expert SwiGLU inter 512. **Dense-compute tradeoff**: all
+  experts run on all tokens via `bmm` over the expert axis, combined with a
+  one-hot(topk)·weights routing mask. This is differentiable w.r.t. router
+  probs (the gather/scatter top-k route is not) at **E× compute cost** — the
+  example-friendly equivalent of the reference's per-expert token gather.
+* **GatedResidual hyper-connections**: group-RMSNorm(1+w) over the 4 branches;
+  `mix=sigmoid(up(silu(down/hc)))` mean over branches; `inject=2·sigmoid(W·
+  normed/hc)`; `residual = hyper_input + block⊗inject`. Embeds tiled ×4 at
+  entry; final mixer (no inject) → lm_head 248320.
+* Text-only positions: the three M-RoPE grids coincide, so mrope recomposition
+  is the identity and partial RoPE reduces to standard.
+
+### New tape ops (8.5)
+
+`topk` (last-axis; i32 indices no-grad, values VJP via one-hot scatter-add, JVP
+via mask-gather), `iota` (typed constant), `cmp` (bool, no-grad), `select`
+(grad routed to the chosen branch). Composites `softplus`, `l2norm`,
+`repeatInterleave`. concat limit raised 16→512. Each new op updated **all three**
+`switch(node.op)` sites (backward, jvp, vmap).
+
+### Weight init on the tape
+
+`constantTensor` emits MLIR and must run **inside a trace** (needs
+`Compiler.current()`), so `q4.init` is called within the traced closure.
+`randTensor`/`constTensor`/`A_log` all route through `tapedConst`, which embeds
+the constant **and records a `.constant` tape node** — backward skips constants
+for gradient but can still reference them as operands (an untaped `fromZml`
+weight is `EXTERNAL` and panics `tape.operand` in matmul/bmm backward). An
+optional dump hook (`dumpWeightsTo`/`stopDump`) writes every constant in creation
+order for the torch parity check.
+
+### Verification
+
+* 70/70 tests pass on coast-after-3 (tiny full forward at T=8 and T=10, MoE
+  grad-to-input, plus the op unit tests).
+* **PyTorch parity** (`bench/qwen4_ref.py`, mirrors Wick op-for-op, loads the
+  dumped seed-42 weights): **max|Δ| 6.7e-8**, mean 1.2e-8 on [8,32] logits —
+  f32 rounding. Gate was 1e-3.
+* `BENCH.md`: Wick compiled CPU prefill ≈4.2× torch eager on the same tiny
+  graph; decode is compile-bound (no KV cache); llama.cpp/inkspren engine-level
+  reference numbers on the box.
+
+### Sprint-2 corrected assumptions
+
+* **`bmmNd` must broadcast only b's *leading* dims to a's**, keeping b's own
+  `[k,n]`. Broadcasting b to a's full shape forces b's last dim to a's last dim
+  (k vs n) and panics in the indexer score matmul.
+* **`cmp` requires matching dtypes** (`broadcastShape` asserts it). A bool
+  membership mask must be `.convert(.i32)` before `sumAxis` + integer `cmp`.
+* **Zig 0.17 removed `std.fs.cwd()`.** File IO is `std.Io.Dir.createFile(.cwd(),
+  io, path, .{})` / `file.writePositionalAll(io, bytes, 0)` / `file.close(io)`;
+  the dump hook stores `io` in a file-scope var. `Buffer.getValue(T)` returns T
+  **by value** — `std.mem.asBytes(&result)`, not `asBytes(result)`.
+* **`A_log` is created before the linear-mixer projection literals** in
+  `initLayer`, so it is first in the weight dump order for linear layers; the
+  torch loader mirrors this exact creation order.
+
