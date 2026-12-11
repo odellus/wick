@@ -1573,19 +1573,14 @@ fn tinyQ4() q4.Config {
     };
 }
 
-var q4_test_model: q4.Model = undefined;
-var q4_test_moe: q4.MoE = undefined;
-var q4_test_cfg: q4.Config = undefined;
-
 test "qwen4 tiny full forward produces finite logits" {
     const platform = zml.testing.env();
-    const cfg = tinyQ4();
-    var prng: std.Random.DefaultPrng = .init(42);
-    q4_test_model = q4.init(alloc, cfg, prng.random());
-    defer q4.deinit(q4_test_model, alloc);
     const f = struct {
         fn f(ids: Tensor) Tensor {
-            return q4_test_model.forward(ids);
+            var prng: std.Random.DefaultPrng = .init(42);
+            const m = q4.init(std.heap.page_allocator, tinyQ4(), prng.random());
+            defer q4.deinit(m, std.heap.page_allocator);
+            return m.forward(ids);
         }
     }.f;
     const ids_spec: zml.Tensor = .init(.{8}, .i32);
@@ -1604,21 +1599,20 @@ test "qwen4 tiny full forward produces finite logits" {
 
 test "qwen4 MoE grad flows to input" {
     const platform = zml.testing.env();
-    const cfg = tinyQ4();
-    q4_test_cfg = cfg;
-    var prng: std.Random.DefaultPrng = .init(7);
-    q4_test_moe = q4.initMoE(prng.random(), cfg);
     const loss = struct {
         fn loss(x: Tensor) Tensor {
-            return q4_test_moe.forward(x, q4_test_cfg).square().sumAll();
+            var prng: std.Random.DefaultPrng = .init(7);
+            const moe = q4.initMoE(prng.random(), tinyQ4());
+            return moe.forward(x, tinyQ4()).square().sumAll();
         }
     }.loss;
     const gf = struct { fn g(x: Tensor) Tensor { return wick.grad(loss).call(.{x}); } }.g;
     const spec: zml.Tensor = .init(.{ 1, 8, 16 }, .f32);
     var exe = try wick.jit(gf).compile(alloc, io(), platform, .{spec}, .{});
     defer exe.deinit();
+    var data_prng: std.Random.DefaultPrng = .init(9);
     var xd: [1][8][16]f32 = undefined;
-    for (&xd) |*b| for (b) |*row| for (row) |*v| { v.* = (prng.random().float(f32) - 0.5); };
+    for (&xd) |*b| for (b) |*row| for (row) |*v| { v.* = (data_prng.random().float(f32) - 0.5); };
     var xb = try bufFrom([1][8][16]f32, spec.shape(), &xd, platform);
     defer xb.deinit();
     var out = try exe.eval(alloc, io(), .{xb});

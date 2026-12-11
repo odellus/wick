@@ -92,13 +92,18 @@ fn dense(x: Tensor, w: Tensor) Tensor {
 }
 
 /// Batched matmul over any leading dims: a[..., m, k] @ b[..., k, n].
+/// b's leading dims broadcast to a's; b keeps its own [k, n].
 fn bmmNd(a: Tensor, b: Tensor) Tensor {
     const m = a.dim(a.rank() - 2);
     const k = a.dim(a.rank() - 1);
     const n = b.dim(b.rank() - 1);
+    std.debug.assert(b.rank() <= a.rank() and b.dim(b.rank() - 2) == k);
     const lead: i64 = @intCast(@divExact(a.count(), @as(usize, @intCast(m * k))));
     const af = a.reshape(.{ lead, m, k });
-    const bf = b.broadcastTo(a.shape()).reshape(.{ lead, k, n });
+    var bd = dimsCopy(a);
+    bd[a.rank() - 2] = k;
+    bd[a.rank() - 1] = n;
+    const bf = b.broadcastTo(.init(bd[0..a.rank()], b.dtype())).reshape(.{ lead, k, n });
     const y = af.bmm(bf);
     var d = dimsCopy(a);
     d[a.rank() - 1] = n;
@@ -229,8 +234,8 @@ pub const GatedDeltaNet = struct {
             const ot = S.mul(qt).sumAxis(2).reshape(.{ B, nv, 1, dv });
             outs.append(std.heap.page_allocator, ot) catch @panic("OOM");
         }
-        const core = Tensor.concat(outs.items, 2).transpose(.{ 0, 2, 1, 3 }).reshape(.{ B * T, dv });
-        const zf = z.transpose(.{ 0, 2, 1, 3 }).reshape(.{ B * T, dv });
+        const core = Tensor.concat(outs.items, 2).transpose(.{ 0, 2, 1, 3 }).reshape(.{ B * T * nv, dv });
+        const zf = z.transpose(.{ 0, 2, 1, 3 }).reshape(.{ B * T * nv, dv });
         const normed = rmsNormGated(core, self.norm_w, zf, cfg.rms_norm_eps);
         return dense(normed.reshape(.{ B, T, value_dim }), self.out_proj);
     }
@@ -347,7 +352,7 @@ pub const QSA = struct {
         const S = idx.dim(2);
         const kvpos = Tensor.iota(.init(.{T}, .i32), 0).reshape(.{ 1, 1, 1, T });
         const member = idx.reshape(.{ B, T, S, 1 }).cmp(kvpos, .EQ);
-        const allowed = member.sumAxis(2).reshape(.{ B, T, T }).cmp(Tensor.scalar(0, .i32), .GT);
+        const allowed = member.convert(.i32).sumAxis(2).reshape(.{ B, T, T }).cmp(Tensor.scalar(0, .i32), .GT);
         const zero_f = Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, 1, T, T }, .f32));
         const neginf = Tensor.scalar(-1e9, .f32).broadcastTo(.init(.{ B, 1, T, T }, .f32));
         const mask_add = Tensor.select(allowed.reshape(.{ B, 1, T, T }), zero_f, neginf);
@@ -495,13 +500,21 @@ pub const Model = struct {
 };
 // ---- host-side initialization ----
 
+/// Embed a host constant into the trace AND record it as a tape constant
+/// (no gradient), so backward can reference it as an operand.
+fn tapedConst(sh: zml.Shape, bytes: []const u8) Tensor {
+    const out = Tensor.fromZml(zml.Tensor.constantTensor(sh, bytes));
+    for (tape.active()) |t| t.put(out, .constant);
+    return out;
+}
+
 fn randTensor(rnd: std.Random, dims: []const i64, stddev: f32) Tensor {
     var n: usize = 1;
     for (dims) |d| n *= @intCast(d);
     const buf = std.heap.page_allocator.alloc(f32, n) catch @panic("OOM");
     defer std.heap.page_allocator.free(buf);
     for (buf) |*v| v.* = rnd.floatNorm(f32) * stddev;
-    return Tensor.fromZml(zml.Tensor.constantTensor(.init(dims, .f32), std.mem.sliceAsBytes(buf)));
+    return tapedConst(.init(dims, .f32), std.mem.sliceAsBytes(buf));
 }
 
 fn constTensor(dims: []const i64, val: f32) Tensor {
@@ -510,7 +523,7 @@ fn constTensor(dims: []const i64, val: f32) Tensor {
     const buf = std.heap.page_allocator.alloc(f32, n) catch @panic("OOM");
     defer std.heap.page_allocator.free(buf);
     for (buf) |*v| v.* = val;
-    return Tensor.fromZml(zml.Tensor.constantTensor(.init(dims, .f32), std.mem.sliceAsBytes(buf)));
+    return tapedConst(.init(dims, .f32), std.mem.sliceAsBytes(buf));
 }
 
 fn initGatedResidual(rnd: std.Random, cfg: Config, use_combine: bool) GatedResidual {
@@ -577,7 +590,7 @@ fn initLayer(rnd: std.Random, cfg: Config, layer_idx: usize) Layer {
         var buf: [64]f32 = undefined;
         std.debug.assert(nv <= 64);
         for (buf[0..@intCast(nv)]) |*v| v.* = @log(0.01 + rnd.float(f32) * 15.99);
-        const a_log = Tensor.fromZml(zml.Tensor.constantTensor(.init(.{nv}, .f32), std.mem.asBytes(&buf)));
+        const a_log = tapedConst(.init(.{nv}, .f32), std.mem.sliceAsBytes(buf[0..@intCast(nv)]));
         layer.mixer = .{ .linear = .{
             .in_proj_qkv = randTensor(rnd, &.{ H, conv_dim }, 0.02),
             .in_proj_z = randTensor(rnd, &.{ H, value_dim }, 0.02),
@@ -593,7 +606,9 @@ fn initLayer(rnd: std.Random, cfg: Config, layer_idx: usize) Layer {
     return layer;
 }
 
-/// Random-initialized model. Layers live on `alloc`; free with `deinit`.
+/// Random-initialized model. MUST be called inside a traced function (weights
+/// are embedded as MLIR constants via constantTensor). Layers live on `alloc`;
+/// free with `deinit`. Deterministic for a given prng seed.
 pub fn init(alloc: std.mem.Allocator, cfg: Config, rnd: std.Random) Model {
     const layers = alloc.alloc(Layer, cfg.num_layers) catch @panic("OOM");
     for (layers, 0..) |*l, i| l.* = initLayer(rnd, cfg, i);
