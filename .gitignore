@@ -5,3 +5,7 @@
 
 # Bazel / build artifacts
 /bazel-*
+
+# Python cache
+__pycache__/
+*.pyc
