@@ -178,6 +178,37 @@ pub const Tensor = struct {
         return a.mul(half).mul(one.add(a.mul(inv_sqrt2).erf()));
     }
 
+    /// Numerically stable softplus: log(1+exp(x)) = max(x,0) + log(1+exp(-|x|)).
+    pub fn softplus(a: Tensor) Tensor {
+        const zero = Tensor.scalar(0, a.dtype());
+        const one = Tensor.scalar(1, a.dtype());
+        return a.maximum(zero).add(a.abs().neg().exp().add(one).log());
+    }
+
+    /// L2-normalize along `ax` (keepdims), eps inside the rsqrt.
+    pub fn l2norm(a: Tensor, comptime ax: u3, eps: f64) Tensor {
+        const denom = a.square().sumAxis(ax).add(Tensor.scalar(eps, a.dtype())).rsqrt();
+        return a.mul(denom.broadcastTo(a.shape()));
+    }
+
+    /// Repeat each element along `ax` `reps` times (torch.repeat_interleave).
+    pub fn repeatInterleave(a: Tensor, ax: u3, reps: i64) Tensor {
+        const r = a.rank();
+        var mid: [tape.MAX_RANK]i64 = undefined;
+        for (0..r) |i| mid[i] = a.dim(i);
+        var i: usize = r;
+        while (i > @as(usize, ax) + 1) : (i -= 1) mid[i] = mid[i - 1];
+        mid[ax + 1] = 1;
+        const mid_t = a.reshape(mid[0 .. r + 1]);
+        var bshape = mid;
+        bshape[ax + 1] = reps;
+        const broad = mid_t.broadcastTo(.init(bshape[0 .. r + 1], a.dtype()));
+        var fin: [tape.MAX_RANK]i64 = undefined;
+        for (0..r) |j| fin[j] = a.dim(j);
+        fin[ax] = a.dim(ax) * reps;
+        return broad.reshape(fin[0..r]);
+    }
+
     pub fn square(a: Tensor) Tensor {
         return a.mul(a);
     }
@@ -343,6 +374,44 @@ pub const Tensor = struct {
         std.debug.assert(indices.dtype().class() == .integer);
         const out: Tensor = .{ .z = zml.ops.gather(table.z, &.{0}, &.{indices.z}, .{}) };
         for (tape.active()) |t| t.put(out, .{ .gather = .{ .table = t.ref(table), .indices = t.ref(indices) } });
+        return out;
+    }
+
+    /// Top-k along the LAST axis (descending). Returns values [..., k] and
+    /// i32 indices [..., k]. Gradient flows through values only.
+    pub fn topk(a: Tensor, k: u32) struct { values: Tensor, indices: Tensor } {
+        const res = a.z.topK(-1, k, .{});
+        const indices: Tensor = .{ .z = res.indices };
+        const values: Tensor = .{ .z = res.values };
+        for (tape.active()) |t| t.put(indices, .{ .topk_indices = .{ .a = t.ref(a), .k = k } });
+        for (tape.active()) |t| t.put(values, .{ .topk_values = .{ .a = t.ref(a), .indices = t.ref(indices) } });
+        return .{ .values = values, .indices = indices };
+    }
+
+    /// Constant integer range along `ax` of shape `sh` (no gradient).
+    /// zml iota emits i32/i64; convert to the shape's dtype.
+    pub fn iota(sh: zml.Shape, ax: u3) Tensor {
+        const out: Tensor = .{ .z = zml.Tensor.iota(sh, ax).convert(sh.dtype()) };
+        for (tape.active()) |t| t.put(out, .constant);
+        return out;
+    }
+
+    /// Elementwise comparison -> bool tensor (no gradient). Broadcasts like
+    /// the arithmetic ops (explicit NumPy broadcast).
+    pub fn cmp(a: Tensor, b: Tensor, comptime dir: @typeInfo(@TypeOf(zml.Tensor.cmp)).@"fn".param_types[1].?) Tensor {
+        const sh = broadcastShape(a, b);
+        const ab = a.broadcastTo(sh);
+        const bb = b.broadcastTo(sh);
+        const out: Tensor = .{ .z = ab.z.cmp(dir, bb.z) };
+        for (tape.active()) |t| t.put(out, .{ .cmp = .{ .a = t.ref(a), .b = t.ref(b), .dir = @intFromEnum(dir) } });
+        return out;
+    }
+
+    /// Boolean select: pred ? on_true : on_false. Same shapes; pred is bool
+    /// and carries no gradient.
+    pub fn select(pred: Tensor, on_true: Tensor, on_false: Tensor) Tensor {
+        const out: Tensor = .{ .z = zml.Tensor.select(pred.z, on_true.z, on_false.z) };
+        for (tape.active()) |t| t.put(out, .{ .select = .{ .pred = t.ref(pred), .on_true = t.ref(on_true), .on_false = t.ref(on_false) } });
         return out;
     }
 

@@ -84,6 +84,9 @@ fn batchOp(t: *const Tape, node: tape.Node, bmap: *const Map, B: i64) Tensor {
             return a.bmm(b);
         },
         .bmm => @panic("vmap: bmm under vmap not yet supported"),
+        .topk_indices, .topk_values => @panic("vmap: topk under vmap not yet supported"),
+        .cmp => @panic("vmap: cmp under vmap not yet supported"),
+        .select => @panic("vmap: select under vmap not yet supported"),
         .transpose => |tr| {
             const a = get(bmap, tr.a);
             const aB = isBatched(a, t.operand(tr.a));

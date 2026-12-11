@@ -328,6 +328,33 @@ fn backward(t: *Tape, arg0: anytype, result: Tensor, seed: Tensor) @TypeOf(arg0)
                 const onehot = Tensor.fromZml(idx_b.z.cmp(.EQ, vocab.z).convert(c.dtype()));
                 accumulate(&cot, alloc, g.table, onehot.transpose(.{ 1, 0 }).matmul(c));
             },
+            .topk_indices, .cmp => {},
+            .topk_values => |tk| {
+                // Scatter c[..., k] back to a[..., E] through the selected indices:
+                // ga = sum_k onehot(idx)[..., k, E] * c[..., k].
+                const a = t.operand(tk.a);
+                const indices = t.operand(tk.indices);
+                const r = a.rank();
+                const E = a.dim(r - 1);
+                var d1: [tape.MAX_RANK]i64 = undefined;
+                for (0..r) |j| d1[j] = c.dim(j);
+                d1[r] = 1;
+                var dE = d1;
+                dE[r] = E;
+                const shE = zml.Shape.init(dE[0 .. r + 1], indices.dtype());
+                const idx_b = indices.reshape(d1[0 .. r + 1]).broadcastTo(shE);
+                const vocab = Tensor.iota(shE, @intCast(r));
+                const mask = idx_b.cmp(vocab, .EQ).convert(c.dtype());
+                const c_exp = c.reshape(d1[0 .. r + 1]).broadcastTo(shE);
+                const ga = mask.mul(c_exp).sumAxis(@intCast(r - 1)).reshape(a.dims());
+                accumulate(&cot, alloc, tk.a, ga);
+            },
+            .select => |s| {
+                const pred = t.operand(s.pred);
+                const zero = c.zerosLike();
+                accumulate(&cot, alloc, s.on_true, Tensor.select(pred, c, zero));
+                accumulate(&cot, alloc, s.on_false, Tensor.select(pred, zero, c));
+            },
             .reshape => |id| {
                 const a = t.operand(id);
                 accumulate(&cot, alloc, id, c.reshape(a.dims()));
@@ -514,6 +541,32 @@ pub fn jvp(comptime f: anytype) type {
                         const row = da.mul(y).sumAxis(s.axis).broadcastTo(y.shape());
                         break :blk y.mul(da.sub(row));
                     },
+                    .topk_indices, .cmp => null,
+                    .topk_values => |tk| blk: {
+                        // tangent_out[..., k] = da[..., idx[..., k]] via one-hot mask.
+                        const a = t.operand(tk.a);
+                        const indices = t.operand(tk.indices);
+                        const da = dT(&t, &tan, tk.a);
+                        const r = a.rank();
+                        const E = a.dim(r - 1);
+                        var d1: [tape.MAX_RANK]i64 = undefined;
+                        for (0..r) |j| d1[j] = indices.dim(j);
+                        d1[r] = 1;
+                        var dE = d1;
+                        dE[r] = E;
+                        const shE = zml.Shape.init(dE[0 .. r + 1], indices.dtype());
+                        const idx_b = indices.reshape(d1[0 .. r + 1]).broadcastTo(shE);
+                        const vocab = Tensor.iota(shE, @intCast(r));
+                        const mask = idx_b.cmp(vocab, .EQ).convert(da.dtype());
+                        // da[..., E] -> [..., 1, E] -> broadcast [..., k, E]
+                        var da_dims: [tape.MAX_RANK]i64 = undefined;
+                        for (0..r - 1) |j| da_dims[j] = da.dim(j);
+                        da_dims[r - 1] = 1;
+                        da_dims[r] = E;
+                        const da_exp = da.reshape(da_dims[0 .. r + 1]).broadcastTo(shE);
+                        break :blk mask.mul(da_exp).sumAxis(@intCast(r)).reshape(indices.dims());
+                    },
+                    .select => |s| Tensor.select(t.operand(s.pred), dT(&t, &tan, s.on_true), dT(&t, &tan, s.on_false)),
                     .reshape => |id| dT(&t, &tan, id).reshape(node.tensor.dims()),
                     .broadcast => |id| dT(&t, &tan, id).broadcastTo(node.tensor.shape()),
                     .convert => |id| dT(&t, &tan, id).convert(node.tensor.dtype()),

@@ -52,6 +52,14 @@ pub const Op = union(enum) {
     concat: struct { inputs: []const NodeId, ax: u3 },
     /// Row gather (embedding): table[V,D] indexed by indices[N] -> [N,D].
     gather: struct { table: NodeId, indices: NodeId },
+    /// Top-k along the LAST axis, descending. Indices are i32 (no gradient);
+    /// values carry the gradient, scattered back through `indices`.
+    topk_indices: struct { a: NodeId, k: u32 },
+    topk_values: struct { a: NodeId, indices: NodeId },
+    /// Elementwise comparison -> bool (no gradient). dir: stablehlo direction.
+    cmp: struct { a: NodeId, b: NodeId, dir: u8 },
+    /// pred ? on_true : on_false; pred is bool (no gradient), same shapes.
+    select: struct { pred: NodeId, on_true: NodeId, on_false: NodeId },
     reshape: NodeId,
     /// Explicit broadcast_in_dim to the node's shape.
     broadcast: NodeId,

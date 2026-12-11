@@ -1388,3 +1388,154 @@ test "ste grad flows through the quantized value in a loss" {
         try std.testing.expectApproxEqAbs(2 * (ref[i][j] - 0.5), got[i][j], 1e-3);
     };
 }
+
+// ---- Sprint 2 (8.5): topk / iota / cmp / select + composites ----
+
+test "topk forward values and indices (last axis, descending)" {
+    const platform = zml.testing.env();
+    const fv = struct { fn f(x: Tensor) Tensor { return x.topk(2).values; } }.f;
+    const fi = struct { fn f(x: Tensor) Tensor { return x.topk(2).indices; } }.f;
+    const spec: zml.Tensor = .init(.{ 2, 5 }, .f32);
+    var vexe = try wick.jit(fv).compile(alloc, io(), platform, .{spec}, .{});
+    defer vexe.deinit();
+    var iexe = try wick.jit(fi).compile(alloc, io(), platform, .{spec}, .{});
+    defer iexe.deinit();
+    const xd = [2][5]f32{ .{ 0.1, 0.9, -0.3, 0.5, 0.2 }, .{ 3, 1, 4, 1.5, 2 } };
+    var xb = try bufFrom([2][5]f32, spec.shape(), &xd, platform);
+    defer xb.deinit();
+    var vb = try vexe.eval(alloc, io(), .{xb});
+    defer vb.deinit();
+    const v = try vb.getValue([2][2]f32, io());
+    try std.testing.expectApproxEqAbs(0.9, v[0][0], 1e-6);
+    try std.testing.expectApproxEqAbs(0.5, v[0][1], 1e-6);
+    try std.testing.expectApproxEqAbs(4, v[1][0], 1e-6);
+    try std.testing.expectApproxEqAbs(3, v[1][1], 1e-6);
+    var ib = try iexe.eval(alloc, io(), .{xb});
+    defer ib.deinit();
+    const idx = try ib.getValue([2][2]i32, io());
+    try std.testing.expectEqualSlices(i32, &.{ 1, 3 }, &idx[0]);
+    try std.testing.expectEqualSlices(i32, &.{ 2, 0 }, &idx[1]);
+}
+
+test "topk grad scatters to selected positions" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.topk(2).values.square().sumAll(); } }.f;
+    try checkGrad2(f, 2, 4, &.{ .{ 0.3, -0.7, 1.1, 0.2 }, .{ -0.5, 0.9, 0.6, -1.2 } }, 2e-3);
+}
+
+test "topk jvp picks tangent at selected positions" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.topk(2).values.sumAll(); } }.f;
+    try checkJvp1(f, 5, &.{ 0.1, 0.9, -0.3, 0.5, 0.2 }, &.{ 1, 2, 3, 4, 5 }, 2e-3);
+}
+
+test "cmp forward GT/EQ" {
+    const platform = zml.testing.env();
+    const f = struct {
+        fn f(x: Tensor) Tensor {
+            const zero = Tensor.scalar(0, .f32);
+            return x.cmp(zero, .GT).convert(.f32);
+        }
+    }.f;
+    const spec: zml.Tensor = .init(.{4}, .f32);
+    var exe = try wick.jit(f).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    const xd = [4]f32{ -1, 0, 0.5, 2 };
+    var xb = try bufFrom([4]f32, spec.shape(), &xd, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const got = try out.getValue([4]f32, io());
+    try std.testing.expectEqualSlices(f32, &.{ 0, 0, 1, 1 }, &got);
+}
+
+test "select routes gradient by predicate" {
+    const f = struct {
+        fn f(x: Tensor) Tensor {
+            const zero = Tensor.scalar(0, .f32);
+            return Tensor.select(x.cmp(zero, .GT), x, x.scale(0.5)).sumAll();
+        }
+    }.f;
+    try checkGrad1(f, 4, &.{ -2, -0.5, 0.75, 3 }, 2e-3);
+}
+
+test "select grad with external predicate tensor" {
+    const platform = zml.testing.env();
+    const f = struct {
+        fn f(x: Tensor, y: Tensor) Tensor {
+            const zero = Tensor.scalar(0, .f32);
+            return Tensor.select(y.cmp(zero, .GT), x, x.zerosLike()).sumAll();
+        }
+    }.f;
+    const gf = struct { fn g(x: Tensor, y: Tensor) Tensor { return wick.grad(f).call(.{ x, y }); } }.g;
+    const spec: zml.Tensor = .init(.{4}, .f32);
+    const spec2: zml.Tensor = .init(.{4}, .f32);
+    var exe = try wick.jit(gf).compile(alloc, io(), platform, .{ spec, spec2 }, .{});
+    defer exe.deinit();
+    const xd = [4]f32{ 1, 2, 3, 4 };
+    const yd = [4]f32{ -1, 1, -1, 1 };
+    var xb = try bufFrom([4]f32, spec.shape(), &xd, platform);
+    defer xb.deinit();
+    var yb = try bufFrom([4]f32, spec.shape(), &yd, platform);
+    defer yb.deinit();
+    var out = try exe.eval(alloc, io(), .{ xb, yb });
+    defer out.deinit();
+    const got = try out.getValue([4]f32, io());
+    try std.testing.expectEqualSlices(f32, &.{ 0, 1, 0, 1 }, &got);
+}
+
+test "iota forward" {
+    const platform = zml.testing.env();
+    const f = struct {
+        fn f(x: Tensor) Tensor {
+            return Tensor.iota(.init(.{ 2, 3 }, .f32), 1).add(x);
+        }
+    }.f;
+    const spec: zml.Tensor = .init(.{ 2, 3 }, .f32);
+    var exe = try wick.jit(f).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    const xd = [2][3]f32{ .{ 10, 10, 10 }, .{ 20, 20, 20 } };
+    var xb = try bufFrom([2][3]f32, spec.shape(), &xd, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const got = try out.getValue([2][3]f32, io());
+    try std.testing.expectEqualSlices(f32, &.{ 10, 11, 12 }, &got[0]);
+    try std.testing.expectEqualSlices(f32, &.{ 20, 21, 22 }, &got[1]);
+}
+
+test "softplus grad matches finite differences" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.softplus().sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ -2, -0.5, 0.75, 3 }, 2e-3);
+}
+
+test "l2norm rows have unit norm" {
+    const platform = zml.testing.env();
+    const f = struct { fn f(x: Tensor) Tensor { return x.l2norm(1, 1e-6); } }.f;
+    const spec: zml.Tensor = .init(.{ 2, 3 }, .f32);
+    var exe = try wick.jit(f).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    const xd = [2][3]f32{ .{ 3, 4, 0 }, .{ 1, 2, 2 } };
+    var xb = try bufFrom([2][3]f32, spec.shape(), &xd, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const got = try out.getValue([2][3]f32, io());
+    try std.testing.expectApproxEqAbs(0.6, got[0][0], 1e-5);
+    try std.testing.expectApproxEqAbs(0.8, got[0][1], 1e-5);
+    try std.testing.expectApproxEqAbs(1.0 / 3.0, got[1][0], 1e-5);
+}
+
+test "repeatInterleave forward" {
+    const platform = zml.testing.env();
+    const f = struct { fn f(x: Tensor) Tensor { return x.repeatInterleave(1, 2); } }.f;
+    const spec: zml.Tensor = .init(.{ 2, 3 }, .f32);
+    var exe = try wick.jit(f).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    const xd = [2][3]f32{ .{ 1, 2, 3 }, .{ 4, 5, 6 } };
+    var xb = try bufFrom([2][3]f32, spec.shape(), &xd, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const got = try out.getValue([2][6]f32, io());
+    try std.testing.expectEqualSlices(f32, &.{ 1, 1, 2, 2, 3, 3 }, &got[0]);
+    try std.testing.expectEqualSlices(f32, &.{ 4, 4, 5, 5, 6, 6 }, &got[1]);
+}
