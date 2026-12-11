@@ -157,6 +157,66 @@ fn backward(t: *Tape, arg0: anytype, result: Tensor) @TypeOf(arg0) {
             .neg => |id| {
                 accumulate(&cot, alloc, id, c.neg());
             },
+            .unary => |u| {
+                const a = t.operand(u.a);
+                const y = node.tensor;
+                const g = switch (u.op) {
+                    .exp => c.mul(y),
+                    .log => c.div(a),
+                    .sqrt => c.div(y).scale(0.5),
+                    .rsqrt => c.mul(y).mul(y).mul(y).scale(-0.5),
+                    .sin => c.mul(a.cos()),
+                    .cos => c.mul(a.sin()).neg(),
+                    .tanh => c.mul(y.onesLike().sub(y.square())),
+                    .abs => c.mul(a.sign()),
+                    .sigmoid => c.mul(y).mul(y.onesLike().sub(y)),
+                    .relu => blk: {
+                        // Non-differentiable routing mask (emitted, not taped).
+                        const zero = Tensor.scalar(0, a.dtype());
+                        const mask = a.z.cmp(.GT, zero.z);
+                        break :blk Tensor.fromZml(zml.Tensor.select(mask, c.z, c.zerosLike().z));
+                    },
+                    .sign => a.zerosLike(),
+                    .erf => c.scale(1.1283791670955126).mul(a.square().neg().exp()),
+                };
+                accumulate(&cot, alloc, u.a, g);
+            },
+            .maximum => |ids| {
+                const a = t.operand(ids[0]);
+                const b = t.operand(ids[1]);
+                const ab = a.broadcastTo(c.shape());
+                const bb = b.broadcastTo(c.shape());
+                const mask = ab.z.cmp(.GE, bb.z); // ties -> a
+                const zero = c.zerosLike();
+                const ga = Tensor.fromZml(zml.Tensor.select(mask, c.z, zero.z));
+                const gb = Tensor.fromZml(zml.Tensor.select(mask, zero.z, c.z));
+                accumulate(&cot, alloc, ids[0], unbroadcast(ga, a.shape()));
+                accumulate(&cot, alloc, ids[1], unbroadcast(gb, b.shape()));
+            },
+            .minimum => |ids| {
+                const a = t.operand(ids[0]);
+                const b = t.operand(ids[1]);
+                const ab = a.broadcastTo(c.shape());
+                const bb = b.broadcastTo(c.shape());
+                const mask = ab.z.cmp(.LE, bb.z); // ties -> a
+                const zero = c.zerosLike();
+                const ga = Tensor.fromZml(zml.Tensor.select(mask, c.z, zero.z));
+                const gb = Tensor.fromZml(zml.Tensor.select(mask, zero.z, c.z));
+                accumulate(&cot, alloc, ids[0], unbroadcast(ga, a.shape()));
+                accumulate(&cot, alloc, ids[1], unbroadcast(gb, b.shape()));
+            },
+            .pow => |ids| {
+                const a = t.operand(ids[0]);
+                const b = t.operand(ids[1]);
+                const ab = a.broadcastTo(c.shape());
+                const bb = b.broadcastTo(c.shape());
+                const one = Tensor.scalar(1, a.dtype()).broadcastTo(c.shape());
+                // d/da a^b = b*a^(b-1); d/db a^b = a^b*ln(a)
+                const ga = c.mul(bb).mul(ab.pow(bb.sub(one)));
+                const gb = c.mul(node.tensor).mul(ab.log());
+                accumulate(&cot, alloc, ids[0], unbroadcast(ga, a.shape()));
+                accumulate(&cot, alloc, ids[1], unbroadcast(gb, b.shape()));
+            },
             .matmul => |ids| {
                 const a = t.operand(ids[0]);
                 const b = t.operand(ids[1]);

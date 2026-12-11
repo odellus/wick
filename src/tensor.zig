@@ -78,7 +78,7 @@ pub const Tensor = struct {
         return .init(out_dims[0..r], a.dtype());
     }
 
-    fn binary(a: Tensor, b: Tensor, comptime op: enum { add, sub, mul, div }) Tensor {
+    fn binary(a: Tensor, b: Tensor, comptime op: enum { add, sub, mul, div, maximum, minimum, pow }) Tensor {
         const out_shape = broadcastShape(a, b);
         const ab = a.broadcastTo(out_shape);
         const bb = b.broadcastTo(out_shape);
@@ -87,6 +87,9 @@ pub const Tensor = struct {
             .sub => ab.z.sub(bb.z),
             .mul => ab.z.mul(bb.z),
             .div => ab.z.div(bb.z),
+            .maximum => ab.z.maximum(bb.z),
+            .minimum => ab.z.minimum(bb.z),
+            .pow => ab.z.pow(bb.z),
         };
         const out: Tensor = .{ .z = z };
         for (tape.active()) |t| {
@@ -96,6 +99,9 @@ pub const Tensor = struct {
                 .sub => .{ .sub = ids },
                 .mul => .{ .mul = ids },
                 .div => .{ .div = ids },
+                .maximum => .{ .maximum = ids },
+                .minimum => .{ .minimum = ids },
+                .pow => .{ .pow = ids },
             });
         }
         return out;
@@ -112,6 +118,64 @@ pub const Tensor = struct {
     }
     pub fn div(a: Tensor, b: Tensor) Tensor {
         return binary(a, b, .div);
+    }
+    pub fn maximum(a: Tensor, b: Tensor) Tensor {
+        return binary(a, b, .maximum);
+    }
+    pub fn minimum(a: Tensor, b: Tensor) Tensor {
+        return binary(a, b, .minimum);
+    }
+    pub fn pow(a: Tensor, b: Tensor) Tensor {
+        return binary(a, b, .pow);
+    }
+
+    fn unary(a: Tensor, comptime op: tape.UnaryOp) Tensor {
+        const z = switch (op) {
+            .exp => a.z.exp(),
+            .log => a.z.log(),
+            .sqrt => a.z.sqrt(),
+            .rsqrt => a.z.rsqrt(),
+            .sin => a.z.sin(),
+            .cos => a.z.cos(),
+            .tanh => a.z.tanh(),
+            .abs => a.z.abs(),
+            .sigmoid => a.z.sigmoid(),
+            .relu => a.z.relu(),
+            .sign => a.z.sign(),
+            .erf => zml.Tensor.erf(a.z),
+        };
+        const out: Tensor = .{ .z = z };
+        for (tape.active()) |t| t.put(out, .{ .unary = .{ .op = op, .a = t.ref(a) } });
+        return out;
+    }
+
+    pub fn exp(a: Tensor) Tensor { return unary(a, .exp); }
+    pub fn log(a: Tensor) Tensor { return unary(a, .log); }
+    pub fn sqrt(a: Tensor) Tensor { return unary(a, .sqrt); }
+    pub fn rsqrt(a: Tensor) Tensor { return unary(a, .rsqrt); }
+    pub fn sin(a: Tensor) Tensor { return unary(a, .sin); }
+    pub fn cos(a: Tensor) Tensor { return unary(a, .cos); }
+    pub fn tanh(a: Tensor) Tensor { return unary(a, .tanh); }
+    pub fn abs(a: Tensor) Tensor { return unary(a, .abs); }
+    pub fn sigmoid(a: Tensor) Tensor { return unary(a, .sigmoid); }
+    pub fn relu(a: Tensor) Tensor { return unary(a, .relu); }
+    pub fn sign(a: Tensor) Tensor { return unary(a, .sign); }
+    pub fn erf(a: Tensor) Tensor { return unary(a, .erf); }
+
+    /// Clamp to [lo, hi] (broadcast-compatible bounds).
+    pub fn clamp(a: Tensor, lo: Tensor, hi: Tensor) Tensor {
+        return a.maximum(lo).minimum(hi);
+    }
+    /// SiLU / swish: x * sigmoid(x).
+    pub fn silu(a: Tensor) Tensor {
+        return a.mul(a.sigmoid());
+    }
+    /// Exact GELU: 0.5 * x * (1 + erf(x / sqrt(2))).
+    pub fn gelu(a: Tensor) Tensor {
+        const half = scalar(0.5, a.dtype());
+        const inv_sqrt2 = scalar(0.7071067811865476, a.dtype());
+        const one = scalar(1, a.dtype());
+        return a.mul(half).mul(one.add(a.mul(inv_sqrt2).erf()));
     }
 
     pub fn square(a: Tensor) Tensor {

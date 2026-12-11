@@ -1,0 +1,46 @@
+# PLAN — Wick sprint (ordered)
+
+## **DO NOT ASK USER FOR FEEDBACK — THIS IS THE USER FEEDBACK.**
+## **DO NOT ASK USER FOR NEXT STEPS — THESE ARE THE NEXT STEPS.**
+
+Build/test gate (run from zml root):
+`cd zml && ./bazel.sh build @wick//:wick @wick//examples:linreg && ./bazel.sh test @wick//:test --test_output=errors`
+Trajectory: 4 → 5 → 6 → 7. Phases 1–3 done (see TODO evidence).
+
+## Phase 4 — AD op coverage
+4.1 [x] Unary smooth ops: exp, log, sqrt, rsqrt, sin, cos, tanh (+ VJPs).
+    Verify: finite-diff tests per op. (2025-12-10: tests 7-13 pass)
+4.2 [x] Piecewise/nonsmooth: abs, relu, sigmoid, maximum, minimum, clamp, pow.
+    Verify: finite-diff away from kinks; subgradient convention documented.
+    (2025-12-10: tests 14-16,20-23 pass; max/min ties->a, relu mask a>0, sign'=0)
+4.3 [x] Activations as compositions: gelu, silu, erf (reuse ZML forward formulas,
+    record primitive ops so AD is automatic). Verify: finite-diff.
+    (2025-12-10: tests 17-19 pass; erf primitive, gelu/silu compositions)
+4.4 Reductions: maxAxis/minAxis (keepdims) + VJP (argmax mask); softmax(axis)
+    + VJP. Verify: finite-diff; softmax rows sum to 1.
+4.5 Structural: slice, pad, concat, gather. Verify: finite-diff incl. gather
+    with repeated indices (scatter-add cotangent).
+4.6 Commit Phase 4.
+
+## Phase 5 — transformations
+5.1 vjp(f) returning (value, pullback). Verify: pullback(one) == grad.
+5.2 jvp via dual-number tracers (tangents recorded alongside primals).
+    Verify: directional derivative vs finite-diff.
+5.3 jit caching keyed by shape signature. Verify: second compile is a hit.
+5.4 vmap batched tracers. Verify: vmap(matmul/relu) == looped reference.
+5.5 Commit Phase 5.
+
+## Phase 6 — NN + optimizers
+6.1 Linear layer + init; MLP. Verify: forward shapes; grad finite-diff.
+6.2 Adam/AdamW with bias correction, donated state. Verify: quadratic
+    convergence; comparison vs hand-computed first steps.
+6.3 MLP end-to-end example (synthetic nonlinear regression). Verify: loss↓.
+6.4 Commit Phase 6.
+
+## Phase 7 — INT4 quantization
+7.1 Blockwise symmetric quantize/dequantize (packed i4, per-block scale).
+    Verify: roundtrip error bound; matches zml.quantization conventions.
+7.2 Quantized linear forward (dequant-matmul). Verify: matches dequant ref.
+7.3 Grad path (straight-through estimator). Verify: finite-diff of dequant
+    forward vs STE grad sanity; tests green.
+7.4 Commit Phase 7; final DESIGN.md update; goal_done.

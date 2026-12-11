@@ -238,3 +238,123 @@ test "matmul + broadcast MSE gradients match finite differences" {
         try std.testing.expectApproxEqRel(fd, gbv[j], 2e-2);
     }
 }
+
+
+// ---- Phase 4: expanded AD op coverage ----
+
+fn eval1(exe: *const zml.Exe, pert: anytype, platform: *const zml.Platform) !f32 {
+    const N = pert.len;
+    var b = try bufFrom(@TypeOf(pert.*), .init(.{N}, .f32), pert, platform);
+    defer b.deinit();
+    var out = try exe.eval(alloc, io(), .{b});
+    defer out.deinit();
+    return out.getValue(f32, io());
+}
+
+/// Compile f and grad(f) for a 1-D input; compare analytic gradient to central
+/// finite differences elementwise. f: [N]f32 -> scalar.
+fn checkGrad1(comptime f: anytype, comptime N: usize, data: *const [N]f32, tol: f32) !void {
+    const platform = zml.testing.env();
+    const gf = struct {
+        fn g(x: Tensor) Tensor {
+            return wick.grad(f).call(.{x});
+        }
+    }.g;
+    const x_spec: zml.Tensor = .init(.{N}, .f32);
+    var gexe = try wick.jit(gf).compile(alloc, io(), platform, .{x_spec}, .{});
+    defer gexe.deinit();
+    var fexe = try wick.jit(f).compile(alloc, io(), platform, .{x_spec}, .{});
+    defer fexe.deinit();
+
+    var xb = try bufFrom([N]f32, x_spec.shape(), data, platform);
+    defer xb.deinit();
+    var gb = try gexe.eval(alloc, io(), .{xb});
+    defer gb.deinit();
+    const g = try gb.getValue([N]f32, io());
+
+    const eps: f32 = 1e-3;
+    var pert: [N]f32 = data.*;
+    for (0..N) |i| {
+        const orig = pert[i];
+        pert[i] = orig + eps;
+        const lp = try eval1(&fexe, &pert, platform);
+        pert[i] = orig - eps;
+        const lm = try eval1(&fexe, &pert, platform);
+        pert[i] = orig;
+        const fd = (lp - lm) / (2 * eps);
+        try std.testing.expectApproxEqAbs(fd, g[i], tol);
+    }
+}
+
+test "unary exp grad" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.exp().sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ -1, -0.25, 0.5, 1 }, 2e-3);
+}
+test "unary log grad" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.log().sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ 0.5, 0.75, 1.5, 2 }, 2e-3);
+}
+test "unary sqrt grad" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.sqrt().sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ 0.5, 1, 2, 3 }, 2e-3);
+}
+test "unary rsqrt grad" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.rsqrt().sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ 0.5, 1, 2, 3 }, 2e-3);
+}
+test "unary sin grad" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.sin().sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ -2, -0.5, 0.75, 2 }, 2e-3);
+}
+test "unary cos grad" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.cos().sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ -2, -0.5, 0.75, 2 }, 2e-3);
+}
+test "unary tanh grad" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.tanh().sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ -2, -0.5, 0.75, 2 }, 2e-3);
+}
+test "unary abs grad (away from 0)" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.abs().sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ -2, -0.5, 0.5, 2 }, 2e-3);
+}
+test "unary sigmoid grad" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.sigmoid().sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ -3, -0.5, 0.5, 3 }, 2e-3);
+}
+test "unary relu grad (away from 0)" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.relu().sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ -2, -0.5, 0.5, 2 }, 2e-3);
+}
+test "unary erf grad" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.erf().sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ -2, -0.5, 0.5, 2 }, 2e-3);
+}
+test "silu grad" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.silu().sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ -3, -0.5, 0.5, 3 }, 2e-3);
+}
+test "gelu grad" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.gelu().sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ -3, -0.5, 0.5, 3 }, 2e-3);
+}
+test "maximum routes gradient to larger operand" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.maximum(Tensor.scalar(0.25, .f32)).sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ -1, 0.1, 0.5, 2 }, 2e-3);
+}
+test "minimum routes gradient to smaller operand" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.minimum(Tensor.scalar(0.25, .f32)).sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ -1, 0.1, 0.5, 2 }, 2e-3);
+}
+test "clamp grad" {
+    const f = struct {
+        fn f(x: Tensor) Tensor {
+            return x.clamp(Tensor.scalar(-1, .f32), Tensor.scalar(1, .f32)).sumAll();
+        }
+    }.f;
+    try checkGrad1(f, 5, &.{ -2, -0.5, 0, 0.5, 2 }, 2e-3);
+}
+test "pow(x,x) grad exercises both operand VJPs + accumulation" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.pow(x).sumAll(); } }.f;
+    try checkGrad1(f, 4, &.{ 0.5, 0.9, 1.4, 2 }, 3e-3);
+}

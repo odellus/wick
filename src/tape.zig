@@ -16,6 +16,9 @@ pub const MAX_TAPES = 8;
 
 pub const Axes = struct { buf: [MAX_RANK]u3 = undefined, len: u3 = 0 };
 
+/// Elementwise unary primitives with known VJPs.
+pub const UnaryOp = enum { exp, log, sqrt, rsqrt, sin, cos, tanh, abs, sigmoid, relu, sign, erf };
+
 pub const Op = union(enum) {
     leaf,
     constant,
@@ -24,6 +27,12 @@ pub const Op = union(enum) {
     mul: [2]NodeId,
     div: [2]NodeId,
     neg: NodeId,
+    unary: struct { op: UnaryOp, a: NodeId },
+    /// Elementwise max/min of two (broadcast-compatible) operands.
+    maximum: [2]NodeId,
+    minimum: [2]NodeId,
+    /// Elementwise power a^b.
+    pow: [2]NodeId,
     /// 2-D matmul: a[m,k] @ b[k,n]. (Batched/general dots come later.)
     matmul: [2]NodeId,
     transpose: struct { a: NodeId, perm: Axes },
