@@ -1,0 +1,130 @@
+# BENCH — Wick on coast-after-3 (Strix Halo)
+
+Measured on **coast-after-3**: AMD Ryzen AI MAX+ 395 (Strix Halo, 32 cores),
+Radeon 8060S iGPU (**gfx1151**, RADV Vulkan + ROCm 7.1.1), 124 GB unified RAM.
+All numbers below were produced on this box; commands to reproduce are inline.
+
+## What is being compared (read this first)
+
+Two **different** kinds of comparison are reported, and they must not be
+conflated:
+
+1. **Wick vs PyTorch — same model, same weights (apples-to-apples).**
+   The tiny Qwen4-35B-A3B *architecture* config (4 layers, hidden 16, 8 experts
+   top-2, hc 4; ~0.1 M params) with **identical random seed-42 weights** dumped
+   from Wick and loaded into a torch reference that mirrors Wick op-for-op.
+   This measures **numerical parity** and **CPU** throughput of the two AD
+   frameworks on the same graph. Weights are random — this is a correctness /
+   framework benchmark, **not** trained-model quality.
+
+2. **llama.cpp vs inkspren — production inference engines (engine-level
+   reference, NOT same-model).** These run *real* quantized checkpoints on the
+   GPU. They are **different models and quantizations** from each other and
+   from Wick's tiny Qwen4, so their tok/s are shown as a capability reference
+   for the box, not as a parity claim. Stock llama.cpp cannot load the custom
+   `qwen4exp` / `inkling2` GGUF archs on this box; it is benchmarked on a
+   standard **Qwen2.5-0.5B Q4_K_M** GGUF. inkspren is the native **Inkling-2-Mini
+   IQ3_XXS** engine for gfx1151.
+
+Wick currently executes on the **ZML CPU backend** (ROCm/gfx1151 execution is
+a deferred stretch item). Its Qwen4 is prefill-only with **no KV cache**: greedy
+decode re-prefills the whole sequence and recompiles at each new length, so
+decode throughput is compile-bound (see below).
+
+## 1. Wick vs PyTorch — tiny Qwen4, CPU, shared weights
+
+Parity (T=8 prompt, full logits [8,32]):
+
+| metric            | value      |
+| ----------------- | ---------- |
+| max abs delta     | 6.7e-08    |
+| mean abs delta    | 1.2e-08    |
+| gate              | < 1e-3 ✅  |
+
+Throughput (tiny config, CPU):
+
+| engine        | prefill T=64 (tok/s) | ms/forward | decode, 8-tok re-prefill (tok/s) |
+| ------------- | --------------------:| ----------:| --------------------------------:|
+| Wick (ZML CPU)| 42 393               | 1.51       | 0.63 *(incl. per-step compile)*  |
+| torch (eager) | 10 095               | 6.34       | 165 *(eager, no compile)*        |
+
+* Prefill: Wick compiles the whole graph once (incl. the unrolled recurrent
+  delta-rule scan) and runs it on device; torch eager pays Python-loop overhead
+  per timestep → **Wick ≈ 4.2× faster prefill** on the same tiny graph.
+* Decode: Wick **recompiles at every new sequence length** (12.6 s for 8 steps,
+  ~1.5 s/compile) → 0.63 tok/s. torch eager re-prefills with no compile →
+  165 tok/s. This is the cost of the current prefill-only / no-KV-cache design,
+  **not** a kernel-speed deficit; a fixed-length compiled decode or KV cache
+  would remove the per-step compile.
+
+Reproduce:
+
+```sh
+cd ~/src/wick/zml
+./bazel.sh build @wick//examples:qwen4_dump @wick//examples:qwen4_bench
+./bazel-bin/external/wick+/examples/qwen4_dump      # writes /tmp/q4w (weights+logits)
+./bazel-bin/external/wick+/examples/qwen4_bench     # Wick prefill/decode tok/s
+export LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib
+cd ~/src/wick
+~/src/pytorch-test/.venv/bin/python bench/qwen4_ref.py    # parity (max|delta|)
+cd bench && ~/src/pytorch-test/.venv/bin/python bench_tiny.py  # torch tok/s
+```
+
+## 2. llama.cpp — Qwen2.5-0.5B-Instruct Q4_K_M (build aa3b7a90b / 6992)
+
+`llama-bench -p 512 -n 128`, mean ± std over repeats:
+
+| backend        | ngl | pp512 (tok/s)     | tg128 (tok/s)   |
+| -------------- | ---:| -----------------:| ---------------:|
+| Vulkan (8060S) |  99 | 12 146 ± 456      | 347.1 ± 0.3     |
+| CPU            |   0 |  5 876 ± 34       | 221.2 ± 1.8     |
+
+Reproduce:
+
+```sh
+# model (491 MB) fetched once:
+curl -sL -o ~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+  https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+~/src/llama.cpp/build/bin/llama-bench -m ~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf -p 512 -n 128 -ngl 99 -r 3
+~/src/llama.cpp/build/bin/llama-bench -m ~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf -p 512 -n 128 -ngl 0  -r 2
+```
+
+## 3. inkspren — Inkling-2-Mini UD-IQ3_XXS (native ROCm gfx1151)
+
+11.2 GB packed IQ3 weights resident (no staging); input embedding in RAM.
+Greedy prefill + decode, `--max-tokens 128`:
+
+| prompt length | prefill (tok/s) | decode 128 (tok/s) | ROCm load |
+| -------------:| ---------------:| ------------------:| ---------:|
+| 27 tok        | 113.4           | 37.21              | 4.81 s (cold) |
+| 2394 tok      | 1051.8          | 36.26              | 1.53 s (warm) |
+
+* Short-prompt prefill is overhead-bound; at 2394 tokens prefill reaches
+  ~1052 tok/s. Decode is steady ~36–37 tok/s. KV cache 36 MiB (short) /
+  240 MiB (long) dense; activation scratch 131 MiB; fast profile, persistent
+  width 256 tokens.
+
+Reproduce:
+
+```sh
+IQ3=$(ls ~/.cache/inkling/assets/*/Inkling-2-Mini-UD-IQ3_XXS.gguf)
+~/src/inkspren/target/release/inkspren bench --model "$IQ3" \
+  --prompt 'The quick brown fox jumps over the lazy dog.' --max-tokens 128
+~/src/inkspren/target/release/inkspren bench --model "$IQ3" \
+  --file ~/src/inkspren/ref/long_prompt.txt --max-tokens 128
+```
+
+## Takeaways
+
+* **Correctness:** Wick's Qwen4 matches an independent torch implementation to
+  f32 rounding (max|Δ| 6.7e-8) on shared weights — the architecture and AD are
+  sound.
+* **Compiled prefill is fast:** on the same tiny graph Wick's compiled ZML CPU
+  execution beats torch eager ~4.2×.
+* **Decode is the gap:** Wick's prefill-only / no-KV-cache design recompiles per
+  length (0.63 tok/s). KV-cache + fixed-length decode is the clear next step
+  (deferred item in TODO.md).
+* **Production engines on this box:** llama.cpp Vulkan drives a standard 0.5B
+  GGUF at ~12 k pp / 347 tg tok/s; inkspren's native gfx1151 IQ3 path drives the
+  ~3B Inkling-2-Mini at ~1 k pp / 37 tg tok/s. Wick is not yet in this regime
+  (tiny model, CPU, no cache) — these are reference points, not parity targets.

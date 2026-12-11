@@ -34,6 +34,17 @@ zig_binary(
 )
 
 zig_binary(
+    name = "qwen4_bench",
+    main = "qwen4_bench.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:wick",
+        "@zml//bazel",
+        "@zml//zml",
+    ],
+)
+
+zig_binary(
     name = "linreg",
     main = "linreg.zig",
     visibility = ["//visibility:public"],
