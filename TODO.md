@@ -1,43 +1,26 @@
-# TODO — Wick sprint
+# TODO — Wick sprint 2: Qwen4-35B-A3B + remote workflow + comparisons
 
 ## **DO NOT ASK USER FOR FEEDBACK — THIS IS THE USER FEEDBACK.**
 ## **DO NOT ASK USER FOR NEXT STEPS — THESE ARE THE NEXT STEPS.**
 
-Mission: JAX-inspired differentiable programming for Zig on ZML. ZML stays the
-backend. Work autonomously through all phases; verify numerically; commit each
-coherent unit with `Session-Id: manipulative-poetic-beaver-of-genius`.
+Sprint 1 (core Wick: tape/grad/vjp/jvp/vmap/jit/nn/optim/quant, 57 tests) is COMPLETE — see git history (fa4abda..0d7e9a3). This file is the new sprint.
 
-- [x] Phase 1: investigate ZML/JAX/Candle (DESIGN.md §1)
-- [x] Phase 2: architecture — trace-time tape + symbolic re-emission (DESIGN.md §2)
-- [x] Phase 3: vertical slice — linreg trains, loss 5.58→2.1e-4, 6 tests pass
-      incl. finite-diff (2025-12-10, commits wick 15130da / zml 0016fb15)
-- [x] Phase 4: expand AD ops. Unary: exp, log, sqrt, rsqrt, sin, cos, tanh,
-      abs, sigmoid, relu, gelu, silu, erf, sign. Binary/piecewise: maximum,
-      minimum, pow, clamp. Reductions: maxAxis/minAxis (keepdims), softmax(axis).
-      Structural: slice1d, padAxis, concat, gatherRows (embedding).
-      Criteria: per-op finite-difference gradient tests through the real ZML
-      compiler; broadcast/edge cases; `bazel test @wick//:test` green.
-      (2025-12-10: 31 tests pass; commits 3ed6dee + Phase-4 structural commit)
-      Note: gather VJP uses one-hot^T@c scatter-add (O(N*V)); a dedicated
-      scatter kernel is a future optimization. pad is single-axis (padAxis).
-- [x] Phase 5: transformations — vjp (pullback closure), jvp (forward tape
-      walk), jit shape-keyed caching, vmap (dry-trace + batched re-emission).
-      Criteria: jvp vs finite-diff directional derivatives; vjp matches grad;
-      vmap of matmul/relu matches looped reference; cache hit avoids recompile.
-      (2026-12-10: 46 tests pass; commits 7805657, 49c81dd, def44f2 + vmap commit.
-      vmap covers elementwise/matmul/reductions/softmax/reshape/broadcast;
-      structural ops under vmap panic as unsupported — future work.)
-- [x] Phase 6: NN + optimizers — Linear layer + He init, MLP(sizes), Adam/AdamW
-      (bias-corrected, donated moment state), end-to-end MLP regression.
-      Criteria: MLP loss decreases; Adam matches hand-computed first step and
-      converges on a quadratic; tests green.
-      (2026-12-10: 51 tests pass; examples/mlp.zig fits sin(x), loss
-      0.0553 -> 0.0001. Adam state mirrors params via MapType Tensor->Moment.)
-- [x] Phase 7: INT4 quantization — blockwise symmetric packed i4 + per-block
-      scales, dequant-matmul path, quantized linear inference + straight-through
-      grad path. Criteria: dequant roundtrip error bounded; quantized forward
-      matches dequantized reference; tests green.
-      (2026-12-10: 57 tests pass; src/quant.zig. STE via tape .ste_quant with
-      identity VJP/JVP. ZML's native schemes are FP4/FP8; INT4 follows the same
-      blockwise conventions.)
-- [x] Keep DESIGN.md log current; delete scratch files; commit at checkpoints.
+## Scope capture (unordered)
+
+- [ ] 8.1 Create GitHub repo `odellus/wick` with `gh` CLI; push existing Wick history. Verify: `gh repo view odellus/wick` shows the repo; `git ls-remote origin` matches local HEAD.
+- [ ] 8.2 Update crow-cli on coast-after-3 (thomas-wood@192.168.1.175): `git pull --ff-only` in remote `~/.agents/crow/src/crow-cli`, reinstall bootloader if needed. Verify: remote `crow --version` >= local, remote checkout at origin/main HEAD.
+- [ ] 8.3 Redefine remote helpers `rproc/rstart/redit/rwrite/rfile/rgrep/rglob` in the kernel using the NEW `proc.run`/`proc.start` facade (old ones used `proc(mode,...)`). Verify: rproc echo round-trip; rwrite+redit+rfile round-trip on a remote scratch file (diff shows the edit); rgrep finds a planted token.
+- [ ] 8.4 Set up Wick on coast-after-3: install bazelisk (no sudo), transfer wick repo + zml backend (git bundle for zml shim commit 0016fb15), build `@wick//:wick` and run `@wick//:test` on remote CPU. Verify: 57 tests pass remotely.
+- [ ] 8.5 New tape ops needed by Qwen4: `topk` (values+indices, VJP scatter), `iota`, `cmp`/`select` (mask ops, VJP routes grad), `scatterAdd` (VJP of gather/topk), composite `softplus`, `l2norm`, `repeatInterleave`. Verify: unit tests incl. grad checks vs finite differences; all `switch(node.op)` sites updated (backward/jvp/vmap).
+- [ ] 8.6 Implement Qwen4-35B-A3B text architecture in `src/models/qwen4.zig`: config struct matching HF `Qwen/Qwen4-35B-A3B` config.json (40 layers, 3×GatedDeltaNet+1×QSA pattern, hidden 2048, 256 experts top-8 + 1 shared, hc_count 4 hyper-connections, indexer budget 2048/ratio 4). Components: group-RMSNorm(1+w), RMSNormGated, causal depthwise conv1d(k=4)+silu, gated delta rule (recurrent scan form, qk-l2norm), QSA attention (partial RoPE 64/256, theta 1e7, q/k norm, sigmoid output gate, GQA 16/2), QSA indexer (compress-4 mean→norm→rope, relu-sum scores, causal top-k groups + tail), dense-compute MoE (one-hot routing, norm_topk_prob), GatedResidual hyper-connections (mix/inject), decoder layer, final mixer, lm_head. Verify: tiny-config forward runs; per-component tests vs hand-computed values.
+- [ ] 8.7 `examples/qwen4.zig`: tiny-config model forward + greedy next-token demo; full-size config expressible. Verify: bazel build + run green locally.
+- [ ] 8.8 PyTorch reference parity: torch script implementing the same math (from transformers modeling_qwen4_moe.py reference), shared random weights (npy/safetensors), compare Wick vs torch logits on tiny config. Verify: max abs diff < 1e-3 (f32) on remote or local torch.
+- [ ] 8.9 Side-by-side comparisons on coast-after-3: Wick vs PyTorch (same Qwen4 tiny/small config: parity + tok/s), llama.cpp (its supported GGUF model on the box), inkspren (Inkling-2-Mini IQ3 native engine). Write `BENCH.md` with the numbers + methodology. Verify: BENCH.md contains measured tables, commands to reproduce.
+- [ ] 8.10 Keep DESIGN.md current (Qwen4 section: architecture mapping, new ops, dense-MoE tradeoff, recurrent-vs-chunked delta rule). Commit each coherent unit with Session-Id trailer.
+
+## Explicitly deferred (with reasons)
+
+- Vision encoder tower, MTP head, n-gram/PLE embeddings (20B-param bigram/trigram table): auxiliary modules outside the core LM decoder architecture; n-gram table is infeasible for an example (10M×2048 embeddings). The text decoder IS the Qwen4 architecture deliverable. Revisit if user asks.
+- KV-cache / incremental decode for QSA indexer (compression-tail state machinery): prefill-only forward + re-prefill greedy loop covers the example; cache is an optimization, not architecture.
+- Chunked delta-rule form (UT-transform): recurrent scan is mathematically identical (reference implements both) and fully tape-differentiable; chunked form is a perf optimization.
+- ROCm execution of Wick on gfx1151: ZML ROCm platform support for gfx1151 unverified; remote Wick runs CPU first. Stretch item under 8.9 if time permits.

@@ -1,70 +1,23 @@
-# PLAN — Wick sprint (ordered)
+# PLAN — Wick sprint 2: Qwen4-35B-A3B + remote workflow + comparisons
 
 ## **DO NOT ASK USER FOR FEEDBACK — THIS IS THE USER FEEDBACK.**
 ## **DO NOT ASK USER FOR NEXT STEPS — THESE ARE THE NEXT STEPS.**
 
-Build/test gate (run from zml root):
-`cd zml && ./bazel.sh build @wick//:wick @wick//examples:linreg && ./bazel.sh test @wick//:test --test_output=errors`
-Trajectory: 4 → 5 → 6 → 7. Phases 1–3 done (see TODO evidence).
+Build/test gate (local): `cd zml && ./bazel.sh build @wick//:wick @wick//examples:linreg @wick//examples:mlp && ./bazel.sh test @wick//:test --test_output=errors`
+Remote: coast-after-3 = thomas-wood@192.168.1.175 (AMD gfx1151, 124GB, ROCm 7.1.1, no sudo ever; PATH needs $HOME/.local/bin:$HOME/.cargo/bin).
+Current trajectory: 8.1 → 8.2 → 8.3 → 8.4 → 8.5 → 8.6 → 8.7 → 8.8 → 8.9 (8.10 continuous).
 
-## Phase 4 — AD op coverage
-4.1 [x] Unary smooth ops: exp, log, sqrt, rsqrt, sin, cos, tanh (+ VJPs).
-    Verify: finite-diff tests per op. (2025-12-10: tests 7-13 pass)
-4.2 [x] Piecewise/nonsmooth: abs, relu, sigmoid, maximum, minimum, clamp, pow.
-    Verify: finite-diff away from kinks; subgradient convention documented.
-    (2025-12-10: tests 14-16,20-23 pass; max/min ties->a, relu mask a>0, sign'=0)
-4.3 [x] Activations as compositions: gelu, silu, erf (reuse ZML forward formulas,
-    record primitive ops so AD is automatic). Verify: finite-diff.
-    (2025-12-10: tests 17-19 pass; erf primitive, gelu/silu compositions)
-4.4 [x] Reductions: maxAxis/minAxis (keepdims) + VJP (argmax mask, tie-split);
-    softmax(axis) + closed-form VJP y*(c-sum(c*y)). Verify: finite-diff; softmax
-    rows sum to 1. (2025-12-10: tests 24-27 pass)
-4.5 [x] Structural: slice1d, padAxis (concat-of-zeros), concat, gatherRows.
-    VJPs: slice<->pad, concat->slice pieces, gather->one-hot^T@c scatter-add.
-    Verify: finite-diff incl. gather repeated indices. (2025-12-10: tests 28-31)
-4.6 [x] Commit Phase 4. (31 tests total green)
+Reference ground truth: HF `Qwen/Qwen4-35B-A3B` config.json + transformers `modeling_qwen4_moe.py` (saved /tmp/modeling_qwen4_moe.py; re-fetch from transformers main if lost). Key facts: 40 layers = 10×(3×GatedDeltaNet→MoE + 1×QSA→MoE); hidden 2048; GDN 16 QK heads/32 V heads dim 128, conv k=4, beta=sigmoid(b), g=-exp(A_log)·softplus(a+dt_bias), qk-l2norm, q/√128, RMSNormGated(sigmoid z); QSA 16 Q/2 KV heads dim 256, partial RoPE 64 theta 1e7, q/k per-head RMSNorm(1+w), sigmoid output gate from doubled q_proj; indexer 4Q/1K heads dim 128, compress ratio 4 (mean→norm→rope at group start), scores=relu(qk).sum(heads)/√128, budget 2048 tokens=512 groups causal-complete-only + tail; MoE 256 experts top-8 softmax-normalized + shared expert 512 sigmoid-gated, expert SwiGLU inter 512; hyper-connections hc_count=4 lowrank 256: group-RMSNorm → mix=sigmoid(up(silu(down/4))) mean over branches, inject=2·sigmoid(W·normed/4), residual = hyper_input + block_out⊗inject; embeds repeated ×4 at entry, final mixer (no inject) → lm_head 248320.
 
-## Phase 5 — transformations
-5.1 [x] vjp(f) returning (value, pullback). Verify: pullback(one) == grad.
-    (2025-12-10: backward refactored to take seed; tests 32-33 pass)
-5.2 [x] jvp via forward walk of the Wengert tape (per-op JVP rules), not
-    dual tracers — reuses tape, no tensor-op changes. Verify: directional
-    derivative vs finite-diff. (2025-12-10: tests 34-36 pass; distinct arg
-    specs required — same zml.Tensor id cannot be two arguments)
-5.3 [x] jit caching keyed by shape signature (jit(f).cached -> borrowed
-    *const Exe; per-instantiation threadlocal cache; page_allocator so cached
-    exes are not leak-tracked). Verify: second compile is a hit.
-    (2025-12-10: test 37 pass, no leaks)
-5.4 [x] vmap via dry-trace + batched re-emission (src/vmap.zig): trace f on
-    example-0 slices into a scratch tape, walk forward re-emitting batched ops
-    (elementwise direct, matmul->bmm, reduction axes +1, reshape/broadcast
-    prepend B). Re-emitted ops record into outer tapes -> grad(vmap(f)) works.
-    Verify: vmap(relu/matmul/sumAll/softmax) == looped reference; grad through
-    vmap == 2x. (2026-12-10: tests 41-46 pass; bmm primitive + VJP/JVP added)
-5.5 [x] Commit Phase 5. (46 tests total green)
+## Phase 8 — sprint 2
 
-## Phase 6 — NN + optimizers
-6.1 [x] Linear layer + He init; MLP(sizes) with comptime layer tuple +
-    activation. Verify: forward shapes/values vs hand loops; MLP grad
-    finite-diff over all params. (2026-12-10: tests 47-49 pass; @Tuple for
-    the layer tuple, std.meta.Tuple is gone in Zig 0.17)
-6.2 [x] Adam/AdamW bias-corrected, donated moment state (optim.State mirrors
-    param struct via zml.meta.MapType Tensor->Moment). Verify: first step ==
-    hand-computed x0-lr*sign(x0); quadratic convergence. (2026-12-10: tests
-    50-51 pass; donated buffers MUST be returned or deinit segfaults)
-6.3 [x] MLP end-to-end example fits sin(x) (1->16->1 tanh, Adam). Verify:
-    loss 0.0553 -> 0.0001 (550x). (2026-12-10: examples/mlp.zig runs green)
-6.4 [x] Commit Phase 6. (51 tests total green)
-
-## Phase 7 — INT4 quantization
-7.1 [x] Blockwise symmetric INT4 quantize/dequantize (src/quant.zig): block
-    along contraction axis, scale=amax/7, round-nearest-even, clamp [-7,7];
-    packed i4 two-per-byte (packI4/unpackI4) + f32 per-block scales. Matches
-    zml.quantization blockwise conventions. Verify: roundtrip error <= scale/2;
-    pack/unpack exact. (2026-12-10: tests 52-53 pass)
-7.2 [x] Quantized linear forward (dequant-matmul). Verify: matches host
-    dequantized reference. (2026-12-10: test 54 pass)
-7.3 [x] STE grad path (tape .ste_quant, identity VJP/JVP). Verify: forward
-    snaps to int4 grid; grad of sum == ones; grad flows through quantized value
-    in a loss. (2026-12-10: tests 55-57 pass)
-7.4 [x] Commit Phase 7; final DESIGN.md update; goal_done. (57 tests green)
+- [ ] 8.1 `gh repo create odellus/wick --public --source . --push` (verify auth first: done, odellus keyring). Verify: gh repo view + ls-remote HEAD match.
+- [ ] 8.2 Update remote crow-cli: rproc-style ssh (plain proc.run until helpers exist) → `cd ~/.agents/crow/src/crow-cli && git pull --ff-only origin main`; check `uv tool install crow-cli --from ... --reinstall` need. Verify: remote version/commit printed, >= local 1.135.07306.
+- [ ] 8.3 Redefine helpers in kernel with NEW facade: `rproc(cmd,timeout)` → `proc.run(ssh ... shlex.quote(cmd))`; `rstart` → `proc.start`; `redit/rwrite/rfile/rgrep/rglob` → base64 JSON payload to remote crow python runner importing crow_cli.tools (VERIFY remote tool API shape after 8.2: facade fs.read vs callable fs(**a); adapt runner). Verify: echo round-trip; scratch-file write→edit→read shows diff; rgrep hits planted token. Delete scratch file after.
+- [ ] 8.4 Remote Wick: install bazelisk binary to ~/.local/bin (no sudo); `git bundle` zml (has local shim commit 0016fb15) + scp, clone on remote; clone wick from GitHub (after 8.1); remote `./bazel.sh test @wick//:test`. Verify: 57 tests pass on coast-after-3 CPU. Long bazel fetch → proc.start + poll.
+- [ ] 8.5 New ops (src/tape.zig + tensor.zig + grad.zig + vmap.zig): topk(values,indices; VJP=scatterAdd into zeros), iota (constant), cmp(.EQ/.GE/.LE/.GT/.LT/.NE → bool tensor, no grad), select(pred,t,f; VJP routes via select), scatterAdd (VJP=gather), softplus/l2norm/repeatInterleave composites. Tests: finite-difference grad checks for topk-weighted sum and select; vmap panics documented for new ops where unsupported. Verify: full test suite green, no leaks.
+- [ ] 8.6 src/models/qwen4.zig per reference facts above. Dense-compute MoE (all experts via bmm, one-hot(topk)·weights combine — differentiable, E× cost tradeoff documented). Recurrent delta-rule scan (trace-time Zig loop over T). Prefill-only, batch 1, no padding. Tiny config for tests (e.g. 4 layers [lin,lin,lin,full], hidden 64, 8 experts top-2, hc 4, indexer budget 16/ratio 4, vocab 32). Verify: component tests (RMSNorm variants, conv1d, delta-rule vs hand recurrence on T=8, indexer selection on known scores, MoE routing sums, hyper-connection shapes) + full tiny forward finite output; grad flows (loss.backward smoke).
+- [ ] 8.7 examples/qwen4.zig + BUILD entry: tiny forward + greedy next-token (re-prefill loop), prints logits/tokens; full 35B config struct literal present (compile-time). Verify: bazel run green locally.
+- [ ] 8.8 Parity vs PyTorch: bench/qwen4_ref.py (torch, mirrors reference math; loads same npy weights Wick example dumps), run on remote torch (ROCm venv ~/src/pytorch-test/.venv or CPU fallback). Compare logits tiny config. Verify: max|Δ| < 1e-3 f32; record in BENCH.md.
+- [ ] 8.9 BENCH.md side-by-side on coast-after-3: (a) Wick vs torch Qwen4-tiny/small prefill tok/s + parity; (b) llama.cpp bench on available GGUF (locate model files on box; qwen3-next PR checkout exists); (c) inkspren bench (Inkling-2-Mini IQ3, `inkspren bench` or run --max-tokens timing). Methodology + reproduce commands + measured tables. Verify: numbers actually measured, not estimated.
+- [ ] 8.10 DESIGN.md Qwen4 section + commits per unit (Session-Id: manipulative-poetic-beaver-of-genius trailer). Verify: git log shows coherent commits; DESIGN.md matches implemented reality.
