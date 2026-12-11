@@ -1539,3 +1539,95 @@ test "repeatInterleave forward" {
     try std.testing.expectEqualSlices(f32, &.{ 1, 1, 2, 2, 3, 3 }, &got[0]);
     try std.testing.expectEqualSlices(f32, &.{ 4, 4, 5, 5, 6, 6 }, &got[1]);
 }
+
+// ---- Sprint 2 (8.6): Qwen4-35B-A3B architecture ----
+
+const q4 = wick.models.qwen4;
+
+fn tinyQ4() q4.Config {
+    return .{
+        .vocab_size = 32,
+        .hidden_size = 16,
+        .num_layers = 4,
+        .full_attention_interval = 4,
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 4,
+        .linear_key_head_dim = 8,
+        .linear_value_head_dim = 8,
+        .linear_conv_kernel_dim = 4,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 8,
+        .partial_rotary_factor = 0.5,
+        .indexer_n_heads = 2,
+        .indexer_kv_heads = 1,
+        .indexer_head_dim = 8,
+        .indexer_budget = 8,
+        .indexer_compress_ratio = 4,
+        .num_experts = 8,
+        .num_experts_per_tok = 2,
+        .moe_intermediate_size = 8,
+        .shared_expert_intermediate_size = 8,
+        .hc_count = 4,
+        .hc_lowrank = 8,
+    };
+}
+
+var q4_test_model: q4.Model = undefined;
+var q4_test_moe: q4.MoE = undefined;
+var q4_test_cfg: q4.Config = undefined;
+
+test "qwen4 tiny full forward produces finite logits" {
+    const platform = zml.testing.env();
+    const cfg = tinyQ4();
+    var prng: std.Random.DefaultPrng = .init(42);
+    q4_test_model = q4.init(alloc, cfg, prng.random());
+    defer q4.deinit(q4_test_model, alloc);
+    const f = struct {
+        fn f(ids: Tensor) Tensor {
+            return q4_test_model.forward(ids);
+        }
+    }.f;
+    const ids_spec: zml.Tensor = .init(.{8}, .i32);
+    var exe = try wick.jit(f).compile(alloc, io(), platform, .{ids_spec}, .{});
+    defer exe.deinit();
+    const ids = [8]i32{ 1, 5, 3, 29, 0, 17, 8, 2 };
+    var ib = try bufFrom([8]i32, ids_spec.shape(), &ids, platform);
+    defer ib.deinit();
+    var out = try exe.eval(alloc, io(), .{ib});
+    defer out.deinit();
+    const logits = try out.getValue([8][32]f32, io());
+    for (logits) |row| for (row) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+    };
+}
+
+test "qwen4 MoE grad flows to input" {
+    const platform = zml.testing.env();
+    const cfg = tinyQ4();
+    q4_test_cfg = cfg;
+    var prng: std.Random.DefaultPrng = .init(7);
+    q4_test_moe = q4.initMoE(prng.random(), cfg);
+    const loss = struct {
+        fn loss(x: Tensor) Tensor {
+            return q4_test_moe.forward(x, q4_test_cfg).square().sumAll();
+        }
+    }.loss;
+    const gf = struct { fn g(x: Tensor) Tensor { return wick.grad(loss).call(.{x}); } }.g;
+    const spec: zml.Tensor = .init(.{ 1, 8, 16 }, .f32);
+    var exe = try wick.jit(gf).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    var xd: [1][8][16]f32 = undefined;
+    for (&xd) |*b| for (b) |*row| for (row) |*v| { v.* = (prng.random().float(f32) - 0.5); };
+    var xb = try bufFrom([1][8][16]f32, spec.shape(), &xd, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const g = try out.getValue([1][8][16]f32, io());
+    var nonzero: usize = 0;
+    for (g) |b| for (b) |row| for (row) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+        if (v != 0) nonzero += 1;
+    };
+    try std.testing.expect(nonzero > 0);
+}

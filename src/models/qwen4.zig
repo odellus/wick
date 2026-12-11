@@ -1,0 +1,611 @@
+//! Qwen4-35B-A3B text architecture (HF `Qwen/Qwen4-35B-A3B`, model_type
+//! `qwen4_moe`) implemented in Wick on ZML.
+//!
+//! Architecture (from config.json + transformers modeling_qwen4_moe.py):
+//!   40 layers = 10 x (3 x GatedDeltaNet -> MoE + 1 x QwenSparseAttention -> MoE)
+//!   hidden 2048; hyper-connections hc_count=4 (gated residual branches);
+//!   GatedDeltaNet: 16 QK / 32 V heads dim 128, depthwise causal conv k=4,
+//!     beta=sigmoid(b), g=-exp(A_log)*softplus(a+dt_bias), qk-l2norm,
+//!     gated delta rule recurrence, RMSNormGated(sigmoid z);
+//!   QSA: 16 Q / 2 KV heads dim 256, partial RoPE 64 (theta 1e7), per-head
+//!     q/k RMSNorm(1+w), sigmoid output gate, indexer (4Q/1K heads dim 128,
+//!     compress-4 mean->norm->rope, relu-sum scores, causal top-k groups+tail);
+//!   MoE: 256 experts top-8 (softmax, normalized) + 1 shared expert (512),
+//!     expert SwiGLU intermediate 512.
+//!
+//! Implementation choices (documented tradeoffs):
+//!   * Prefill-only, no padding, no KV cache. Greedy decode re-prefills.
+//!   * Gated delta rule in RECURRENT form (mathematically identical to the
+//!     chunked UT-transform reference; fully tape-differentiable).
+//!   * MoE computes ALL experts densely (bmm over the expert axis) and
+//!     combines with a one-hot routing mask: differentiable w.r.t. router
+//!     probs, at E x compute cost. The real model gathers top-k tokens per
+//!     expert; dense compute is the example-friendly equivalent.
+//!   * Text-only positions: all three M-RoPE grids coincide, so the mrope
+//!     recomposition is the identity and partial RoPE reduces to standard.
+//!   * Vision tower, MTP head and n-gram/PLE embeddings are out of scope
+//!     (auxiliary modules; the n-gram table alone is 20B parameters).
+const std = @import("std");
+const zml = @import("zml");
+const Tensor = @import("../tensor.zig").Tensor;
+const tape = @import("../tape.zig");
+
+const MAX_RANK = tape.MAX_RANK;
+
+pub const Config = struct {
+    vocab_size: i64 = 248320,
+    hidden_size: i64 = 2048,
+    num_layers: usize = 40,
+    full_attention_interval: usize = 4,
+    // Gated DeltaNet
+    linear_num_key_heads: i64 = 16,
+    linear_num_value_heads: i64 = 32,
+    linear_key_head_dim: i64 = 128,
+    linear_value_head_dim: i64 = 128,
+    linear_conv_kernel_dim: i64 = 4,
+    // Qwen Sparse Attention
+    num_attention_heads: i64 = 16,
+    num_key_value_heads: i64 = 2,
+    head_dim: i64 = 256,
+    rope_theta: f64 = 1e7,
+    partial_rotary_factor: f64 = 0.25,
+    indexer_n_heads: i64 = 4,
+    indexer_kv_heads: i64 = 1,
+    indexer_head_dim: i64 = 128,
+    indexer_budget: i64 = 2048,
+    indexer_compress_ratio: i64 = 4,
+    // MoE
+    num_experts: i64 = 256,
+    num_experts_per_tok: i64 = 8,
+    moe_intermediate_size: i64 = 512,
+    shared_expert_intermediate_size: i64 = 512,
+    norm_topk_prob: bool = true,
+    // hyper-connections
+    hc_count: i64 = 4,
+    hc_lowrank: i64 = 256,
+    rms_norm_eps: f64 = 1e-6,
+
+    pub fn isFullAttention(self: Config, layer_idx: usize) bool {
+        return (layer_idx + 1) % self.full_attention_interval == 0;
+    }
+    pub fn rotaryDim(self: Config) i64 {
+        return @intFromFloat(@as(f64, @floatFromInt(self.head_dim)) * self.partial_rotary_factor);
+    }
+};
+
+// ---- small tensor helpers ----
+
+fn dimsCopy(t: Tensor) [MAX_RANK]i64 {
+    var d: [MAX_RANK]i64 = undefined;
+    for (0..t.rank()) |i| d[i] = t.dim(i);
+    return d;
+}
+
+/// x[..., In] @ w[In, Out] -> [..., Out] (flatten leading dims).
+fn dense(x: Tensor, w: Tensor) Tensor {
+    const in = x.dim(x.rank() - 1);
+    const n: i64 = @intCast(@divExact(x.count(), @as(usize, @intCast(in))));
+    const y = x.reshape(.{ n, in }).matmul(w);
+    var d = dimsCopy(x);
+    d[x.rank() - 1] = w.dim(1);
+    return y.reshape(d[0..x.rank()]);
+}
+
+/// Batched matmul over any leading dims: a[..., m, k] @ b[..., k, n].
+fn bmmNd(a: Tensor, b: Tensor) Tensor {
+    const m = a.dim(a.rank() - 2);
+    const k = a.dim(a.rank() - 1);
+    const n = b.dim(b.rank() - 1);
+    const lead: i64 = @intCast(@divExact(a.count(), @as(usize, @intCast(m * k))));
+    const af = a.reshape(.{ lead, m, k });
+    const bf = b.broadcastTo(a.shape()).reshape(.{ lead, k, n });
+    const y = af.bmm(bf);
+    var d = dimsCopy(a);
+    d[a.rank() - 1] = n;
+    return y.reshape(d[0..a.rank()]);
+}
+
+/// RMSNorm over the last axis with (1+w) gain (Qwen4 convention).
+fn rmsNorm(x: Tensor, w: Tensor, eps: f64) Tensor {
+    const d = x.dim(x.rank() - 1);
+    const ms = x.square().sumAxis(@intCast(x.rank() - 1)).scale(1.0 / @as(f64, @floatFromInt(d)));
+    const normed = x.mul(ms.add(Tensor.scalar(eps, x.dtype())).rsqrt());
+    return normed.mul(w.onesLike().add(w).broadcastTo(x.shape()));
+}
+
+/// RMSNorm then gate (DeltaNet output norm; weight is plain w, gate sigmoid).
+fn rmsNormGated(x: Tensor, w: Tensor, gate: Tensor, eps: f64) Tensor {
+    const d = x.dim(x.rank() - 1);
+    const ms = x.square().sumAxis(@intCast(x.rank() - 1)).scale(1.0 / @as(f64, @floatFromInt(d)));
+    const normed = x.mul(ms.add(Tensor.scalar(eps, x.dtype())).rsqrt());
+    return normed.mul(w.broadcastTo(x.shape())).mul(gate.sigmoid());
+}
+
+/// Partial RoPE on the last axis. cos/sin must already broadcast to x's shape
+/// with last dim = rot. rotate_half convention (half-split).
+fn rope(x: Tensor, cos: Tensor, sin: Tensor, rot: i64) Tensor {
+    const ax: u3 = @intCast(x.rank() - 1);
+    const hd = x.dim(ax);
+    const xr = x.slice1d(ax, 0, rot);
+    const half = @divExact(rot, 2);
+    const x1 = xr.slice1d(ax, 0, half);
+    const x2 = xr.slice1d(ax, half, half);
+    const rh = Tensor.concat(&.{ x2.neg(), x1 }, ax);
+    const rotated = xr.mul(cos).add(rh.mul(sin));
+    if (rot == hd) return rotated;
+    return Tensor.concat(&.{ rotated, x.slice1d(ax, rot, hd - rot) }, ax);
+}
+
+/// Depthwise causal conv1d (kernel K, left pad K-1) + silu. x[B,T,C], w[C,K].
+fn causalConv1d(x: Tensor, w: Tensor, K: i64) Tensor {
+    const T = x.dim(1);
+    const C = x.dim(2);
+    const padded = x.padAxis(1, K - 1, 0);
+    var acc: ?Tensor = null;
+    for (0..@intCast(K)) |j| {
+        const win = padded.slice1d(1, @intCast(j), T);
+        const wj = w.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, C });
+        const term = win.mul(wj);
+        acc = if (acc) |a| a.add(term) else term;
+    }
+    return acc.?.silu();
+}
+
+/// Tile x[B,T,H] hc times along a new branch axis -> [B,T,hc*H] (torch.repeat).
+fn tileHC(x: Tensor, hc: i64) Tensor {
+    const B = x.dim(0);
+    const T = x.dim(1);
+    const H = x.dim(2);
+    return x.reshape(.{ B, T, 1, H }).broadcastTo(.init(.{ B, T, hc, H }, x.dtype())).reshape(.{ B, T, hc * H });
+}
+
+/// cos/sin tables [T, rot] for text positions (mrope grids coincide).
+fn ropeTables(T: i64, cfg: Config) struct { cos: Tensor, sin: Tensor } {
+    const rot = cfg.rotaryDim();
+    const half = @divExact(rot, 2);
+    const i = Tensor.iota(.init(.{half}, .f32), 0);
+    const inv = i.scale(2.0 / @as(f64, @floatFromInt(rot))).mul(Tensor.scalar(-@log(cfg.rope_theta), .f32)).exp();
+    const pos = Tensor.iota(.init(.{T}, .f32), 0);
+    const freqs = pos.reshape(.{ T, 1 }).mul(inv.reshape(.{ 1, half }));
+    const c = freqs.cos();
+    const s = freqs.sin();
+    return .{ .cos = Tensor.concat(&.{ c, c }, 1), .sin = Tensor.concat(&.{ s, s }, 1) };
+}
+
+// ---- Gated DeltaNet (linear attention) ----
+
+pub const GatedDeltaNet = struct {
+    in_proj_qkv: Tensor, // [H, 2*key_dim+value_dim]
+    in_proj_z: Tensor, // [H, value_dim]
+    in_proj_b: Tensor, // [H, nv]
+    in_proj_a: Tensor, // [H, nv]
+    conv_w: Tensor, // [conv_dim, K]
+    dt_bias: Tensor, // [nv]
+    A_log: Tensor, // [nv]
+    norm_w: Tensor, // [dv]
+    out_proj: Tensor, // [value_dim, H]
+
+    pub fn forward(self: GatedDeltaNet, x: Tensor, cfg: Config) Tensor {
+        const B = x.dim(0);
+        const T = x.dim(1);
+        const nk = cfg.linear_num_key_heads;
+        const nv = cfg.linear_num_value_heads;
+        const dk = cfg.linear_key_head_dim;
+        const dv = cfg.linear_value_head_dim;
+        const key_dim = nk * dk;
+        const value_dim = nv * dv;
+
+        var qkv = dense(x, self.in_proj_qkv);
+        qkv = causalConv1d(qkv, self.conv_w, cfg.linear_conv_kernel_dim);
+        const q = qkv.slice1d(2, 0, key_dim).reshape(.{ B, T, nk, dk });
+        const k = qkv.slice1d(2, key_dim, key_dim).reshape(.{ B, T, nk, dk });
+        const v = qkv.slice1d(2, 2 * key_dim, value_dim).reshape(.{ B, T, nv, dv });
+        const z = dense(x, self.in_proj_z).reshape(.{ B, T, nv, dv });
+        const beta = dense(x, self.in_proj_b).sigmoid();
+        const a = dense(x, self.in_proj_a);
+        const g = a.add(self.dt_bias).softplus().mul(self.A_log.exp()).neg();
+
+        const reps = @divExact(nv, nk);
+        const qh = q.repeatInterleave(2, reps).l2norm(3, 1e-6).scale(1.0 / @sqrt(@as(f64, @floatFromInt(dk))));
+        const kh = k.repeatInterleave(2, reps).l2norm(3, 1e-6);
+
+        // Recurrent gated delta rule. State S[B,nv,dk,dv]:
+        //   S <- S*exp(g_t); delta = (v_t - S^T k_t)*beta_t;
+        //   S <- S + k_t (x) delta; out_t = S^T q_t.
+        var S = Tensor.scalar(0, x.dtype()).broadcastTo(.init(.{ B, nv, dk, dv }, x.dtype()));
+        var outs: std.ArrayList(Tensor) = .empty;
+        defer outs.deinit(std.heap.page_allocator);
+        for (0..@intCast(T)) |t| {
+            const ti: i64 = @intCast(t);
+            const qt = qh.slice1d(1, ti, 1).reshape(.{ B, nv, dk, 1 });
+            const kt = kh.slice1d(1, ti, 1).reshape(.{ B, nv, dk, 1 });
+            const vt = v.slice1d(1, ti, 1).reshape(.{ B, nv, dv });
+            const bt = beta.slice1d(1, ti, 1).reshape(.{ B, nv, 1 });
+            const decay = g.slice1d(1, ti, 1).reshape(.{ B, nv }).exp().reshape(.{ B, nv, 1, 1 });
+            S = S.mul(decay);
+            const kv_mem = S.mul(kt).sumAxis(2).reshape(.{ B, nv, dv });
+            const delta = vt.sub(kv_mem).mul(bt);
+            S = S.add(kt.mul(delta.reshape(.{ B, nv, 1, dv })));
+            const ot = S.mul(qt).sumAxis(2).reshape(.{ B, nv, 1, dv });
+            outs.append(std.heap.page_allocator, ot) catch @panic("OOM");
+        }
+        const core = Tensor.concat(outs.items, 2).transpose(.{ 0, 2, 1, 3 }).reshape(.{ B * T, dv });
+        const zf = z.transpose(.{ 0, 2, 1, 3 }).reshape(.{ B * T, dv });
+        const normed = rmsNormGated(core, self.norm_w, zf, cfg.rms_norm_eps);
+        return dense(normed.reshape(.{ B, T, value_dim }), self.out_proj);
+    }
+};
+
+// ---- Qwen Sparse Attention ----
+
+pub const Indexer = struct {
+    qk_proj: Tensor, // [H, (nq+nkv)*idh]
+    q_norm_w: Tensor, // [idh]
+    k_norm_w: Tensor, // [idh]
+
+    /// Returns selected KV token indices [B, T, budget+ratio-1] (i32, -1 pad).
+    pub fn forward(self: Indexer, x: Tensor, cos: Tensor, sin: Tensor, cfg: Config) Tensor {
+        const B = x.dim(0);
+        const T = x.dim(1);
+        const nq = cfg.indexer_n_heads;
+        const idh = cfg.indexer_head_dim;
+        const ratio = cfg.indexer_compress_ratio;
+        const budget = cfg.indexer_budget;
+        const rot = cfg.rotaryDim();
+        const eps = cfg.rms_norm_eps;
+        const G = @divExact(T, ratio);
+
+        const qk = dense(x, self.qk_proj);
+        const q = qk.slice1d(2, 0, nq * idh).reshape(.{ B, T, nq, idh });
+        const k = qk.slice1d(2, nq * idh, idh).reshape(.{ B, T, idh });
+        const qn = rmsNorm(q, self.q_norm_w, eps);
+        const qr = rope(qn, cos.reshape(.{ 1, T, 1, rot }), sin.reshape(.{ 1, T, 1, rot }), rot);
+
+        // Compress keys: mean over groups of `ratio`, norm, rope at group start.
+        const kg = k.reshape(.{ B, G, ratio, idh }).sumAxis(2).scale(1.0 / @as(f64, @floatFromInt(ratio))).reshape(.{ B, G, idh });
+        const kgn = rmsNorm(kg, self.k_norm_w, eps);
+        const starts = Tensor.iota(.init(.{G}, .i32), 0).mul(Tensor.scalar(ratio, .i32));
+        const cos_g = cos.gatherRows(starts).reshape(.{ 1, G, 1, rot });
+        const sin_g = sin.gatherRows(starts).reshape(.{ 1, G, 1, rot });
+        const kgr = rope(kgn.reshape(.{ B, G, 1, idh }), cos_g, sin_g, rot).reshape(.{ B, G, idh });
+
+        // scores = relu(q k^T).sum(heads) / sqrt(idh)
+        const qt = qr.transpose(.{ 0, 2, 1, 3 }); // [B,nq,T,idh]
+        const kt = kgr.transpose(.{ 0, 2, 1 }).reshape(.{ B, 1, idh, G }).broadcastTo(.init(.{ B, nq, idh, G }, x.dtype()));
+        const sc = bmmNd(qt, kt).relu().sumAxis(1).reshape(.{ B, T, G }).scale(1.0 / @sqrt(@as(f64, @floatFromInt(idh))));
+
+        // Causal: query t sees only complete groups g < (t+1)/ratio.
+        const one_i = Tensor.scalar(1, .i32);
+        const pos = Tensor.iota(.init(.{T}, .i32), 0);
+        const complete = pos.add(one_i).div(Tensor.scalar(ratio, .i32)); // [T]
+        const gidx = Tensor.iota(.init(.{G}, .i32), 0);
+        const allowed = gidx.reshape(.{ 1, 1, G }).cmp(complete.reshape(.{ 1, T, 1 }), .LT).broadcastTo(sc.shape());
+        const sc_masked = Tensor.select(allowed, sc, Tensor.scalar(-1e30, .f32).broadcastTo(sc.shape()));
+
+        const kG: u32 = @intCast(@min(@divExact(budget, ratio), G));
+        const tk = sc_masked.topk(kG);
+        const valid = tk.values.cmp(Tensor.scalar(-1e29, .f32), .GT);
+        const minus1 = Tensor.scalar(-1, .i32);
+        const gsel = Tensor.select(valid, tk.indices, minus1.broadcastTo(tk.indices.shape()));
+
+        // Expand groups to token indices; invalid selections stay -1.
+        const off = Tensor.iota(.init(.{ratio}, .i32), 0);
+        const tok4 = gsel.reshape(.{ B, T, kG, 1 }).mul(Tensor.scalar(ratio, .i32)).add(off.reshape(.{ 1, 1, 1, ratio }));
+        const v4 = valid.reshape(.{ B, T, kG, 1 }).broadcastTo(tok4.shape());
+        const tok = Tensor.select(v4, tok4, minus1.broadcastTo(tok4.shape())).reshape(.{ B, T, kG * ratio });
+        var pieces: [2]Tensor = undefined;
+        var np: usize = 0;
+        pieces[np] = tok;
+        np += 1;
+        if (kG * ratio < budget) {
+            pieces[np] = minus1.broadcastTo(.init(.{ B, T, budget - kG * ratio }, .i32));
+            np += 1;
+        }
+        const budgeted = if (np == 2) Tensor.concat(pieces[0..2], 2) else pieces[0];
+
+        // Tail: up to ratio-1 tokens of the unfinished current group.
+        const start = complete.mul(Tensor.scalar(ratio, .i32)).reshape(.{ 1, T, 1 });
+        const toff = Tensor.iota(.init(.{ ratio - 1 }, .i32), 0).reshape(.{ 1, 1, ratio - 1 });
+        const tail = start.add(toff);
+        const tvalid = tail.cmp(pos.add(one_i).reshape(.{ 1, T, 1 }), .LT);
+        const tail_sel = Tensor.select(tvalid, tail, minus1.broadcastTo(tail.shape())).broadcastTo(.init(.{ B, T, ratio - 1 }, .i32));
+        return Tensor.concat(&.{ budgeted, tail_sel }, 2);
+    }
+};
+
+pub const QSA = struct {
+    q_proj: Tensor, // [H, heads*2*hd] (query+gate per head)
+    k_proj: Tensor, // [H, kv*hd]
+    v_proj: Tensor, // [H, kv*hd]
+    o_proj: Tensor, // [heads*hd, H]
+    q_norm_w: Tensor, // [hd]
+    k_norm_w: Tensor, // [hd]
+    indexer: Indexer,
+
+    pub fn forward(self: QSA, x: Tensor, cos: Tensor, sin: Tensor, cfg: Config) Tensor {
+        const B = x.dim(0);
+        const T = x.dim(1);
+        const heads = cfg.num_attention_heads;
+        const kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+        const rot = cfg.rotaryDim();
+        const eps = cfg.rms_norm_eps;
+
+        const qg = dense(x, self.q_proj).reshape(.{ B, T, heads, 2 * hd });
+        const q = qg.slice1d(3, 0, hd);
+        const gate = qg.slice1d(3, hd, hd).reshape(.{ B, T, heads * hd });
+        const qn = rmsNorm(q, self.q_norm_w, eps).transpose(.{ 0, 2, 1, 3 });
+        const kn = rmsNorm(dense(x, self.k_proj).reshape(.{ B, T, kv, hd }), self.k_norm_w, eps).transpose(.{ 0, 2, 1, 3 });
+        const vv = dense(x, self.v_proj).reshape(.{ B, T, kv, hd }).transpose(.{ 0, 2, 1, 3 });
+        const cos4 = cos.reshape(.{ 1, 1, T, rot });
+        const sin4 = sin.reshape(.{ 1, 1, T, rot });
+        const qr = rope(qn, cos4, sin4, rot);
+        const kr = rope(kn, cos4, sin4, rot);
+
+        // Sparse mask from indexer selections: allowed[b,t,j] = j in idx[b,t].
+        const idx = self.indexer.forward(x, cos, sin, cfg);
+        const S = idx.dim(2);
+        const kvpos = Tensor.iota(.init(.{T}, .i32), 0).reshape(.{ 1, 1, 1, T });
+        const member = idx.reshape(.{ B, T, S, 1 }).cmp(kvpos, .EQ);
+        const allowed = member.sumAxis(2).reshape(.{ B, T, T }).cmp(Tensor.scalar(0, .i32), .GT);
+        const zero_f = Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, 1, T, T }, .f32));
+        const neginf = Tensor.scalar(-1e9, .f32).broadcastTo(.init(.{ B, 1, T, T }, .f32));
+        const mask_add = Tensor.select(allowed.reshape(.{ B, 1, T, T }), zero_f, neginf);
+
+        const rep = @divExact(heads, kv);
+        const kr2 = kr.repeatInterleave(1, rep);
+        const vv2 = vv.repeatInterleave(1, rep);
+        const att = bmmNd(qr, kr2.transpose(.{ 0, 1, 3, 2 })).scale(1.0 / @sqrt(@as(f64, @floatFromInt(hd)))).add(mask_add).softmax(3);
+        const out = bmmNd(att, vv2).transpose(.{ 0, 2, 1, 3 }).reshape(.{ B, T, heads * hd });
+        return dense(out.mul(gate.sigmoid()), self.o_proj);
+    }
+};
+
+// ---- Mixture of Experts ----
+
+pub const MoE = struct {
+    router_w: Tensor, // [H, E]
+    gate_up: Tensor, // [E, H, 2I]
+    down: Tensor, // [E, I, H]
+    shared_gate: Tensor, // [H, I_shared]
+    shared_up: Tensor,
+    shared_down: Tensor, // [I_shared, H]
+    shared_gate_w: Tensor, // [H, 1]
+
+    pub fn forward(self: MoE, x: Tensor, cfg: Config) Tensor {
+        const B = x.dim(0);
+        const T = x.dim(1);
+        const H = cfg.hidden_size;
+        const E = cfg.num_experts;
+        const I = cfg.moe_intermediate_size;
+        const k: u32 = @intCast(cfg.num_experts_per_tok);
+        const N = B * T;
+        const flat = x.reshape(.{ N, H });
+
+        const probs = flat.matmul(self.router_w).softmax(1);
+        const tk = probs.topk(k);
+        var w = tk.values;
+        if (cfg.norm_topk_prob) w = w.div(w.sumAxis(1).broadcastTo(w.shape()));
+        const eiota = Tensor.iota(.init(.{E}, .i32), 0).reshape(.{ 1, 1, E });
+        const mask = tk.indices.reshape(.{ N, k, 1 }).cmp(eiota, .EQ).convert(x.dtype());
+        const route = mask.mul(w.reshape(.{ N, k, 1 })).sumAxis(1).reshape(.{ N, E });
+
+        // Dense expert compute: all experts on all tokens, then route.
+        const xe = flat.reshape(.{ 1, N, H }).broadcastTo(.init(.{ E, N, H }, x.dtype()));
+        const gu = xe.bmm(self.gate_up); // [E,N,2I]
+        const act = gu.slice1d(2, 0, I).silu().mul(gu.slice1d(2, I, I));
+        const eo = act.bmm(self.down); // [E,N,H]
+        const routed = eo.mul(route.transpose(.{ 1, 0 }).reshape(.{ E, N, 1 })).sumAxis(0).reshape(.{ N, H });
+
+        const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
+        const sho = dense(sh, self.shared_down);
+        const sg = dense(flat, self.shared_gate_w).sigmoid();
+        return routed.add(sho.mul(sg)).reshape(.{ B, T, H });
+    }
+};
+
+// ---- Gated residual hyper-connections ----
+
+pub const GatedResidual = struct {
+    norm_w: Tensor, // [hc*H]
+    mix_down: Tensor, // [hc*H, lowrank]
+    mix_up: Tensor, // [lowrank, hc*H]
+    inject_w: ?Tensor, // [hc*H, hc] (null for the final mixer)
+
+    /// Group-RMSNorm over branches, gated low-rank input mix -> [B,T,H].
+    pub fn mix(self: GatedResidual, hyper: Tensor, cfg: Config) Tensor {
+        const B = hyper.dim(0);
+        const T = hyper.dim(1);
+        const hc = cfg.hc_count;
+        const H = cfg.hidden_size;
+        const h4 = hyper.reshape(.{ B, T, hc, H });
+        const normed = rmsNorm(h4, self.norm_w.reshape(.{ hc, H }), cfg.rms_norm_eps).reshape(.{ B, T, hc * H });
+        const m = dense(dense(normed, self.mix_down).scale(1.0 / @as(f64, @floatFromInt(hc))).silu(), self.mix_up).sigmoid();
+        return m.reshape(.{ B, T, hc, H }).mul(normed.reshape(.{ B, T, hc, H })).sumAxis(2).scale(1.0 / @as(f64, @floatFromInt(hc))).reshape(.{ B, T, H });
+    }
+
+    pub const Mixed = struct { mixed: Tensor, hyper: Tensor, inject: Tensor };
+
+    pub fn forward(self: GatedResidual, hyper: Tensor, cfg: Config) Mixed {
+        const B = hyper.dim(0);
+        const T = hyper.dim(1);
+        const hc = cfg.hc_count;
+        const H = cfg.hidden_size;
+        const h4 = hyper.reshape(.{ B, T, hc, H });
+        const normed = rmsNorm(h4, self.norm_w.reshape(.{ hc, H }), cfg.rms_norm_eps).reshape(.{ B, T, hc * H });
+        const m = dense(dense(normed, self.mix_down).scale(1.0 / @as(f64, @floatFromInt(hc))).silu(), self.mix_up).sigmoid();
+        const mixed = m.reshape(.{ B, T, hc, H }).mul(normed.reshape(.{ B, T, hc, H })).sumAxis(2).scale(1.0 / @as(f64, @floatFromInt(hc))).reshape(.{ B, T, H });
+        const inj = dense(normed, self.inject_w.?).scale(1.0 / @as(f64, @floatFromInt(hc))).sigmoid().scale(2);
+        return .{ .mixed = mixed, .hyper = hyper, .inject = inj };
+    }
+};
+
+/// hyper + block (x) inject, flattened back to [B,T,hc*H].
+fn inject(hyper: Tensor, block: Tensor, inj: Tensor, cfg: Config) Tensor {
+    const B = hyper.dim(0);
+    const T = hyper.dim(1);
+    const hc = cfg.hc_count;
+    const H = cfg.hidden_size;
+    const b4 = block.reshape(.{ B, T, 1, H });
+    const inj4 = inj.reshape(.{ B, T, hc, 1 });
+    return hyper.add(b4.mul(inj4).reshape(.{ B, T, hc * H }));
+}
+
+// ---- Decoder layer + model ----
+
+pub const Layer = struct {
+    mixer: union(enum) { linear: GatedDeltaNet, full: QSA },
+    moe: MoE,
+    attn_hc: GatedResidual,
+    mlp_hc: GatedResidual,
+
+    pub fn forward(self: Layer, hyper: Tensor, cos: Tensor, sin: Tensor, cfg: Config) Tensor {
+        const a = self.attn_hc.forward(hyper, cfg);
+        const block = switch (self.mixer) {
+            .linear => |gdn| gdn.forward(a.mixed, cfg),
+            .full => |qsa| qsa.forward(a.mixed, cos, sin, cfg),
+        };
+        const h = inject(a.hyper, block, a.inject, cfg);
+        const m = self.mlp_hc.forward(h, cfg);
+        const mo = self.moe.forward(m.mixed, cfg);
+        return inject(m.hyper, mo, m.inject, cfg);
+    }
+};
+
+pub const Model = struct {
+    cfg: Config,
+    embed: Tensor, // [V, H]
+    layers: []const Layer,
+    final_mix: GatedResidual,
+    lm_head: Tensor, // [H, V]
+
+    /// ids[T] (i32) -> logits[T, V]. Prefill, batch 1, no padding.
+    pub fn forward(self: Model, ids: Tensor) Tensor {
+        const T = ids.dim(0);
+        const H = self.cfg.hidden_size;
+        const emb = self.embed.gatherRows(ids).reshape(.{ 1, T, H });
+        var hyper = tileHC(emb, self.cfg.hc_count);
+        const tables = ropeTables(T, self.cfg);
+        for (self.layers) |layer| {
+            hyper = layer.forward(hyper, tables.cos, tables.sin, self.cfg);
+        }
+        const h = self.final_mix.mix(hyper, self.cfg);
+        return dense(h.reshape(.{ T, H }), self.lm_head);
+    }
+};
+// ---- host-side initialization ----
+
+fn randTensor(rnd: std.Random, dims: []const i64, stddev: f32) Tensor {
+    var n: usize = 1;
+    for (dims) |d| n *= @intCast(d);
+    const buf = std.heap.page_allocator.alloc(f32, n) catch @panic("OOM");
+    defer std.heap.page_allocator.free(buf);
+    for (buf) |*v| v.* = rnd.floatNorm(f32) * stddev;
+    return Tensor.fromZml(zml.Tensor.constantTensor(.init(dims, .f32), std.mem.sliceAsBytes(buf)));
+}
+
+fn constTensor(dims: []const i64, val: f32) Tensor {
+    var n: usize = 1;
+    for (dims) |d| n *= @intCast(d);
+    const buf = std.heap.page_allocator.alloc(f32, n) catch @panic("OOM");
+    defer std.heap.page_allocator.free(buf);
+    for (buf) |*v| v.* = val;
+    return Tensor.fromZml(zml.Tensor.constantTensor(.init(dims, .f32), std.mem.sliceAsBytes(buf)));
+}
+
+fn initGatedResidual(rnd: std.Random, cfg: Config, use_combine: bool) GatedResidual {
+    const hcH = cfg.hc_count * cfg.hidden_size;
+    return .{
+        .norm_w = constTensor(&.{hcH}, 0),
+        .mix_down = randTensor(rnd, &.{ hcH, cfg.hc_lowrank }, 0.02),
+        .mix_up = randTensor(rnd, &.{ cfg.hc_lowrank, hcH }, 0.02),
+        .inject_w = if (use_combine) randTensor(rnd, &.{ hcH, cfg.hc_count }, 0.02) else null,
+    };
+}
+
+pub fn initMoE(rnd: std.Random, cfg: Config) MoE {
+    const H = cfg.hidden_size;
+    const E = cfg.num_experts;
+    const I = cfg.moe_intermediate_size;
+    const Is = cfg.shared_expert_intermediate_size;
+    return .{
+        .router_w = randTensor(rnd, &.{ H, E }, 0.02),
+        .gate_up = randTensor(rnd, &.{ E, H, 2 * I }, 0.02),
+        .down = randTensor(rnd, &.{ E, I, H }, 0.02),
+        .shared_gate = randTensor(rnd, &.{ H, Is }, 0.02),
+        .shared_up = randTensor(rnd, &.{ H, Is }, 0.02),
+        .shared_down = randTensor(rnd, &.{ Is, H }, 0.02),
+        .shared_gate_w = randTensor(rnd, &.{ H, 1 }, 0.02),
+    };
+}
+
+fn initLayer(rnd: std.Random, cfg: Config, layer_idx: usize) Layer {
+    const H = cfg.hidden_size;
+    var layer: Layer = .{
+        .mixer = undefined,
+        .moe = initMoE(rnd, cfg),
+        .attn_hc = initGatedResidual(rnd, cfg, true),
+        .mlp_hc = initGatedResidual(rnd, cfg, true),
+    };
+    if (cfg.isFullAttention(layer_idx)) {
+        const heads = cfg.num_attention_heads;
+        const kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+        const idh = cfg.indexer_head_dim;
+        layer.mixer = .{ .full = .{
+            .q_proj = randTensor(rnd, &.{ H, heads * 2 * hd }, 0.02),
+            .k_proj = randTensor(rnd, &.{ H, kv * hd }, 0.02),
+            .v_proj = randTensor(rnd, &.{ H, kv * hd }, 0.02),
+            .o_proj = randTensor(rnd, &.{ heads * hd, H }, 0.02),
+            .q_norm_w = constTensor(&.{hd}, 0),
+            .k_norm_w = constTensor(&.{hd}, 0),
+            .indexer = .{
+                .qk_proj = randTensor(rnd, &.{ H, (cfg.indexer_n_heads + cfg.indexer_kv_heads) * idh }, 0.02),
+                .q_norm_w = constTensor(&.{idh}, 0),
+                .k_norm_w = constTensor(&.{idh}, 0),
+            },
+        } };
+    } else {
+        const nk = cfg.linear_num_key_heads;
+        const nv = cfg.linear_num_value_heads;
+        const dk = cfg.linear_key_head_dim;
+        const dv = cfg.linear_value_head_dim;
+        const key_dim = nk * dk;
+        const value_dim = nv * dv;
+        const conv_dim = 2 * key_dim + value_dim;
+        // A_log = log(uniform(0.01, 16)), host-side.
+        var buf: [64]f32 = undefined;
+        std.debug.assert(nv <= 64);
+        for (buf[0..@intCast(nv)]) |*v| v.* = @log(0.01 + rnd.float(f32) * 15.99);
+        const a_log = Tensor.fromZml(zml.Tensor.constantTensor(.init(.{nv}, .f32), std.mem.asBytes(&buf)));
+        layer.mixer = .{ .linear = .{
+            .in_proj_qkv = randTensor(rnd, &.{ H, conv_dim }, 0.02),
+            .in_proj_z = randTensor(rnd, &.{ H, value_dim }, 0.02),
+            .in_proj_b = randTensor(rnd, &.{ H, nv }, 0.02),
+            .in_proj_a = randTensor(rnd, &.{ H, nv }, 0.02),
+            .conv_w = randTensor(rnd, &.{ conv_dim, cfg.linear_conv_kernel_dim }, 0.5),
+            .dt_bias = constTensor(&.{nv}, 1),
+            .A_log = a_log,
+            .norm_w = constTensor(&.{dv}, 1),
+            .out_proj = randTensor(rnd, &.{ value_dim, H }, 0.02),
+        } };
+    }
+    return layer;
+}
+
+/// Random-initialized model. Layers live on `alloc`; free with `deinit`.
+pub fn init(alloc: std.mem.Allocator, cfg: Config, rnd: std.Random) Model {
+    const layers = alloc.alloc(Layer, cfg.num_layers) catch @panic("OOM");
+    for (layers, 0..) |*l, i| l.* = initLayer(rnd, cfg, i);
+    return .{
+        .cfg = cfg,
+        .embed = randTensor(rnd, &.{ cfg.vocab_size, cfg.hidden_size }, 0.02),
+        .layers = layers,
+        .final_mix = initGatedResidual(rnd, cfg, false),
+        .lm_head = randTensor(rnd, &.{ cfg.hidden_size, cfg.vocab_size }, 0.02),
+    };
+}
+
+pub fn deinit(m: Model, alloc: std.mem.Allocator) void {
+    alloc.free(m.layers);
+}

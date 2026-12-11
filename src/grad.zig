@@ -573,7 +573,7 @@ pub fn jvp(comptime f: anytype) type {
                     .ste_quant => |id| dT(&t, &tan, id),
                     .slice => |s| dT(&t, &tan, s.a).slice1d(s.ax, s.start, s.len),
                     .concat => |cc| blk: {
-                        var buf: [16]Tensor = undefined;
+                        var buf: [512]Tensor = undefined;
                         for (cc.inputs, 0..) |id, k| buf[k] = dT(&t, &tan, id);
                         break :blk Tensor.concat(buf[0..cc.inputs.len], cc.ax);
                     },

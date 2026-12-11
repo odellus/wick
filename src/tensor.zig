@@ -339,8 +339,8 @@ pub const Tensor = struct {
 
     /// Concatenate tensors along an axis (all other dims must match).
     pub fn concat(tensors: []const Tensor, ax: u3) Tensor {
-        std.debug.assert(tensors.len > 0 and tensors.len <= 16);
-        var zbuf: [16]zml.Tensor = undefined;
+        std.debug.assert(tensors.len > 0 and tensors.len <= 512);
+        var zbuf: [512]zml.Tensor = undefined;
         for (tensors, 0..) |t, i| zbuf[i] = t.z;
         const out: Tensor = .{ .z = zml.Tensor.concatenate(zbuf[0..tensors.len], ax) };
         for (tape.active()) |t| {
