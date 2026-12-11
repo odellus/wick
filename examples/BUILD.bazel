@@ -45,6 +45,17 @@ zig_binary(
 )
 
 zig_binary(
+    name = "gpu_check",
+    main = "gpu_check.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:wick",
+        "@zml//bazel",
+        "@zml//zml",
+    ],
+)
+
+zig_binary(
     name = "qwen4_lora",
     main = "qwen4_lora.zig",
     visibility = ["//visibility:public"],

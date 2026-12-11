@@ -141,6 +141,34 @@ This is a correctness/trainability demonstration (tiny model, CPU), not a
 throughput benchmark: it proves Wick's reverse-mode AD + Adam train a LoRA
 adapter on the real Qwen4 architecture with the base genuinely frozen.
 
+## 5. GPU execution proof — Wick on ROCm gfx1151 (sprint 10.1)
+
+`examples/gpu_check.zig`, built `--@zml//platforms:rocm=true` (ROCm) vs default
+(CPU). `Platform.auto` loads `libzml_rocm.so` → `PhysicalMesh(platform=rocm,
+num_devices=1)` on the Radeon 8060S (gfx1151, RDNA3.5 Strix Halo, unified memory).
+
+| metric | ROCm GPU | CPU | note |
+| --- | --- | --- | --- |
+| qwen4-tiny logits max&#124;GPU−CPU&#124; | **1.04e-7** | — | f32 rounding; numerically correct |
+| matmul 1024³ GFLOP/s | **820.2** | 368.2 | **2.2×** GPU on compute-bound |
+| matmul 1024³ ms/mm | 2.618 | 5.832 | |
+| qwen4-tiny forward T=8 ms | 1.34 | **0.35** | tiny graph is **launch-bound**: CPU wins |
+
+**Finding (drives the sprint):** the GPU wins on large compute (2.2× on a 1024³
+matmul) but the *tiny* qwen4 graph is kernel-launch-bound, so CPU is faster there.
+Beating llama.cpp on Qwen4-35B-A3B therefore requires (a) the real 35B weights
+(large matmuls where the GPU wins), (b) op fusion / whole-step graphs to cut
+per-kernel launch overhead (inkspren captures a whole decode step in one HIP
+graph), and (c) efficient recurrent-state + sparse-KV decode. Reproduce:
+
+```sh
+cd ~/src/wick/zml
+./bazel.sh build @wick//examples:gpu_check --@zml//platforms:rocm=true
+./bazel-bin/external/wick+/examples/gpu_check   # platform target = rocm
+./bazel.sh build @wick//examples:gpu_check       # default = cpu
+./bazel-bin/external/wick+/examples/gpu_check   # platform target = cpu
+```
+
 ## Takeaways
 
 * **Correctness:** Wick's Qwen4 matches an independent torch implementation to
