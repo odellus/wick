@@ -106,6 +106,14 @@ fn registerLeaves(t: *Tape, v: anytype) void {
         .@"struct" => |s| inline for (s.field_names) |fname| {
             registerLeaves(t, @field(v, fname));
         },
+        .array => for (v) |elem| registerLeaves(t, elem),
+        .@"union" => switch (v) {
+            inline else => |payload| registerLeaves(t, payload),
+        },
+        .optional => if (v) |payload| registerLeaves(t, payload),
+        .pointer => |p| if (p.size == .slice) {
+            for (v) |elem| registerLeaves(t, elem);
+        },
         else => {},
     }
 }
@@ -121,6 +129,26 @@ fn mapTensors(v: anytype, ctx: anytype, comptime f: fn (@TypeOf(ctx), Tensor) Te
                 @field(out, fname) = mapTensors(@field(v, fname), ctx, f);
             }
             return out;
+        },
+        .array => {
+            var out: T = undefined;
+            for (v, 0..) |elem, i| out[i] = mapTensors(elem, ctx, f);
+            return out;
+        },
+        .@"union" => return switch (v) {
+            inline else => |payload, tag| @unionInit(T, @tagName(tag), mapTensors(payload, ctx, f)),
+        },
+        .optional => {
+            if (v) |payload| return mapTensors(payload, ctx, f);
+            return null;
+        },
+        .pointer => |p| {
+            if (p.size == .slice) {
+                const out = std.heap.page_allocator.alloc(p.child, v.len) catch @panic("OOM");
+                for (v, 0..) |elem, i| out[i] = mapTensors(elem, ctx, f);
+                return out;
+            }
+            return v;
         },
         else => return v,
     }
@@ -404,6 +432,16 @@ fn seedTangents(t: *Tape, p: anytype, d: anytype, tan: *TanMap) void {
     switch (@typeInfo(T)) {
         .@"struct" => |s| inline for (s.field_names) |fname| {
             seedTangents(t, @field(p, fname), @field(d, fname), tan);
+        },
+        .array => for (p, d) |pe, de| seedTangents(t, pe, de, tan),
+        .@"union" => switch (p) {
+            inline else => |payload, tag| seedTangents(t, payload, @field(d, @tagName(tag)), tan),
+        },
+        .optional => if (p) |pp| {
+            if (d) |dd| seedTangents(t, pp, dd, tan);
+        },
+        .pointer => |ptr| if (ptr.size == .slice) {
+            for (p, d) |pe, de| seedTangents(t, pe, de, tan);
         },
         else => {},
     }

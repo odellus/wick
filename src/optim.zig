@@ -1,4 +1,5 @@
 //! Optimizers as pure tensor functions, compilable into the training step.
+const std = @import("std");
 const Tensor = @import("tensor.zig").Tensor;
 
 /// SGD: params - lr * grads, donating each parameter's input buffer to its
@@ -8,20 +9,36 @@ pub fn sgd(params: anytype, grads: @TypeOf(params), comptime lr: f32) @TypeOf(pa
     if (P == Tensor) {
         return params.sub(grads.scale(lr)).reuseBuffer(params);
     }
-    var out: P = undefined;
-    inline for (@typeInfo(P).@"struct".field_names) |fname| {
-        const p = @field(params, fname);
-        const g = @field(grads, fname);
-        const F = @TypeOf(p);
-        if (F == Tensor) {
-            @field(out, fname) = p.sub(g.scale(lr)).reuseBuffer(p);
-        } else if (@typeInfo(F) == .@"struct") {
-            @field(out, fname) = sgd(p, g, lr);
-        } else {
-            @field(out, fname) = p;
-        }
+    switch (@typeInfo(P)) {
+        .@"struct" => |si| {
+            var out: P = undefined;
+            inline for (si.field_names) |fname| {
+                @field(out, fname) = sgd(@field(params, fname), @field(grads, fname), lr);
+            }
+            return out;
+        },
+        .array => {
+            var out: P = undefined;
+            for (params, grads, 0..) |p, g, i| out[i] = sgd(p, g, lr);
+            return out;
+        },
+        .@"union" => return switch (params) {
+            inline else => |p, tag| @unionInit(P, @tagName(tag), sgd(p, @field(grads, @tagName(tag)), lr)),
+        },
+        .optional => {
+            if (params) |p| return sgd(p, grads.?, lr);
+            return null;
+        },
+        .pointer => |pi| {
+            if (pi.size == .slice) {
+                const out = std.heap.page_allocator.alloc(pi.child, params.len) catch @panic("OOM");
+                for (params, grads, 0..) |p, g, i| out[i] = sgd(p, g, lr);
+                return out;
+            }
+            return params;
+        },
+        else => return params,
     }
-    return out;
 }
 
 // ---- Adam / AdamW (bias-corrected, donated state) ----
@@ -76,25 +93,55 @@ fn adamWalk(params: anytype, grads: @TypeOf(params), state: State(@TypeOf(params
         const r = adamLeaf(params, grads, state, t, cfg);
         return .{ r[0], r[1] };
     }
-    var out_p: P = undefined;
-    var out_s: S = undefined;
-    inline for (@typeInfo(P).@"struct".field_names) |fname| {
-        const p = @field(params, fname);
-        const F = @TypeOf(p);
-        if (F == Tensor) {
-            const r = adamLeaf(p, @field(grads, fname), @field(state, fname), t, cfg);
-            @field(out_p, fname) = r[0];
-            @field(out_s, fname) = r[1];
-        } else if (@typeInfo(F) == .@"struct") {
-            const r = adamWalk(p, @field(grads, fname), @field(state, fname), t, cfg);
-            @field(out_p, fname) = r[0];
-            @field(out_s, fname) = r[1];
-        } else {
-            @field(out_p, fname) = p;
-            @field(out_s, fname) = @field(state, fname);
-        }
+    switch (@typeInfo(P)) {
+        .@"struct" => |si| {
+            var out_p: P = undefined;
+            var out_s: S = undefined;
+            inline for (si.field_names) |fname| {
+                const r = adamWalk(@field(params, fname), @field(grads, fname), @field(state, fname), t, cfg);
+                @field(out_p, fname) = r[0];
+                @field(out_s, fname) = r[1];
+            }
+            return .{ out_p, out_s };
+        },
+        .array => {
+            var out_p: P = undefined;
+            var out_s: S = undefined;
+            for (params, grads, state, 0..) |p, g, s, i| {
+                const r = adamWalk(p, g, s, t, cfg);
+                out_p[i] = r[0];
+                out_s[i] = r[1];
+            }
+            return .{ out_p, out_s };
+        },
+        .@"union" => return switch (params) {
+            inline else => |p, tag| blk: {
+                const r = adamWalk(p, @field(grads, @tagName(tag)), @field(state, @tagName(tag)), t, cfg);
+                break :blk .{ @unionInit(P, @tagName(tag), r[0]), @unionInit(S, @tagName(tag), r[1]) };
+            },
+        },
+        .optional => {
+            if (params) |p| {
+                const r = adamWalk(p, grads.?, state.?, t, cfg);
+                return .{ r[0], r[1] };
+            }
+            return .{ null, null };
+        },
+        .pointer => |pi| {
+            if (pi.size == .slice) {
+                const out_p = std.heap.page_allocator.alloc(pi.child, params.len) catch @panic("OOM");
+                const out_s = std.heap.page_allocator.alloc(@typeInfo(S).pointer.child, params.len) catch @panic("OOM");
+                for (params, grads, state, 0..) |p, g, s, i| {
+                    const r = adamWalk(p, g, s, t, cfg);
+                    out_p[i] = r[0];
+                    out_s[i] = r[1];
+                }
+                return .{ out_p, out_s };
+            }
+            return .{ params, state };
+        },
+        else => return .{ params, state },
     }
-    return .{ out_p, out_s };
 }
 
 /// Adam/AdamW update. `step` is a scalar tensor counting updates already done

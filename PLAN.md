@@ -21,3 +21,10 @@ Reference ground truth: HF `Qwen/Qwen4-35B-A3B` config.json + transformers `mode
 - [x] 8.8 (max|delta|=6.7e-8 remote; d6010e8) Parity vs PyTorch: bench/qwen4_ref.py (torch, mirrors reference math; loads same npy weights Wick example dumps), run on remote torch (ROCm venv ~/src/pytorch-test/.venv or CPU fallback). Compare logits tiny config. Verify: max|Δ| < 1e-3 f32; record in BENCH.md.
 - [x] 8.9 (BENCH.md measured on coast-after-3; 77ad31b) BENCH.md side-by-side on coast-after-3: (a) Wick vs torch Qwen4-tiny/small prefill tok/s + parity; (b) llama.cpp bench on available GGUF (locate model files on box; qwen3-next PR checkout exists); (c) inkspren bench (Inkling-2-Mini IQ3, `inkspren bench` or run --max-tokens timing). Methodology + reproduce commands + measured tables. Verify: numbers actually measured, not estimated.
 - [x] 8.10 (DESIGN.md §6 written) DESIGN.md Qwen4 section + commits per unit (Session-Id: manipulative-poetic-beaver-of-genius trailer). Verify: git log shows coherent commits; DESIGN.md matches implemented reality.
+
+
+## Phase 9 — LoRA + trainability (sprint 3)
+
+- [x] 8.11 Reflection: added .array/.@"union"/.optional/.pointer(slice) cases to registerLeaves/mapTensors/seedTangents (grad.zig), sgd/adamWalk (optim.zig), and liftWalk/lowerWalk/liftTo/hashWalk (wick.zig jit boundary). Union via `switch(v){ inline else => |payload,tag| @unionInit(...) }`; optional via `if(v)|p|`; slice alloc via page_allocator. Verified: container-leaf training test (array+union+optional) through jit+valueAndGrad+adam, loss >1000x down, params->0. 71/71 pass remote.
+- [ ] 8.12 nn.LoRA: LoraPair{A:[in,r],B:[r,out]}, apply(x)=(x@A)@B*(alpha/r); LoraLinear{base frozen, pair}. q4.Model: add pub fn hidden(ids)->[T,H]; forward=dense(hidden,lm_head). examples/qwen4_lora.zig: frozen backbone constants + LoRA lm_head adapters as trainable buffer inputs, Adam toy overfit, assert loss↓ + base unchanged + adapter grads nonzero. Verify remote.
+- [ ] 8.13 DESIGN.md §7 LoRA + trainability; BENCH.md LoRA note; commits.

@@ -24,3 +24,10 @@ Sprint 1 (core Wick: tape/grad/vjp/jvp/vmap/jit/nn/optim/quant, 57 tests) is COM
 - KV-cache / incremental decode for QSA indexer (compression-tail state machinery): prefill-only forward + re-prefill greedy loop covers the example; cache is an optimization, not architecture.
 - Chunked delta-rule form (UT-transform): recurrent scan is mathematically identical (reference implements both) and fully tape-differentiable; chunked form is a perf optimization.
 - ROCm execution of Wick on gfx1151: ZML ROCm platform support for gfx1151 unverified; remote Wick runs CPU first. Stretch item under 8.9 if time permits.
+
+
+## Sprint 3 — LoRA + trainability (user directive: Wick was always meant to support LoRA)
+
+- [x] 8.11 Extend param-tree reflection to arrays/unions/optionals/slices — matching zml.meta.MapType. Done in grad.zig (registerLeaves/mapTensors/seedTangents), optim.zig (sgd/adamWalk), AND wick.zig jit boundary (liftWalk/lowerWalk/liftTo/hashWalk). Verified: new test trains a param struct with array+union+optional leaves end-to-end through jit+valueAndGrad+adam (donated state); loss drops >1000x, params converge to ~0. 71/71 tests pass on coast-after-3. (Full-backbone LoRA training proof follows in 8.12.)
+- [ ] 8.12 LoRA in Wick: nn.LoRA (frozen base + trainable low-rank A/B, scale=alpha/r); q4.Model.hidden split so lm_head can be adapted. Demo examples/qwen4_lora.zig: frozen tiny Qwen4 backbone + LoRA on lm_head, Adam overfit a toy prompt->target, loss decreases, base bit-identical, adapter grads nonzero. Verify on coast-after-3 (124GB RAM box).
+- [ ] 8.13 DESIGN.md LoRA section + BENCH note; commits with Session-Id trailer.

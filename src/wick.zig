@@ -48,6 +48,26 @@ fn liftWalk(v: anytype) Lifted(@TypeOf(v)) {
             }
             return out;
         },
+        .array => {
+            var out: Lifted(T) = undefined;
+            for (v, 0..) |elem, i| out[i] = liftWalk(elem);
+            return out;
+        },
+        .@"union" => return switch (v) {
+            inline else => |payload, tag| @unionInit(Lifted(T), @tagName(tag), liftWalk(payload)),
+        },
+        .optional => {
+            if (v) |payload| return liftWalk(payload);
+            return null;
+        },
+        .pointer => |p| {
+            if (p.size == .slice) {
+                const out = std.heap.page_allocator.alloc(@typeInfo(Lifted(T)).pointer.child, v.len) catch @panic("OOM");
+                for (v, 0..) |elem, i| out[i] = liftWalk(elem);
+                return out;
+            }
+            return v;
+        },
         else => return v,
     }
 }
@@ -62,6 +82,26 @@ fn lowerWalk(v: anytype) Lowered(@TypeOf(v)) {
                 @field(out, fname) = lowerWalk(@field(v, fname));
             }
             return out;
+        },
+        .array => {
+            var out: Lowered(T) = undefined;
+            for (v, 0..) |elem, i| out[i] = lowerWalk(elem);
+            return out;
+        },
+        .@"union" => return switch (v) {
+            inline else => |payload, tag| @unionInit(Lowered(T), @tagName(tag), lowerWalk(payload)),
+        },
+        .optional => {
+            if (v) |payload| return lowerWalk(payload);
+            return null;
+        },
+        .pointer => |p| {
+            if (p.size == .slice) {
+                const out = std.heap.page_allocator.alloc(@typeInfo(Lowered(T)).pointer.child, v.len) catch @panic("OOM");
+                for (v, 0..) |elem, i| out[i] = lowerWalk(elem);
+                return out;
+            }
+            return v;
         },
         else => return v,
     }
@@ -83,6 +123,26 @@ fn liftTo(comptime Target: type, v: anytype) Target {
                 @field(out, fname) = liftTo(FType, @field(v, fname));
             }
             return out;
+        },
+        .array => |a| {
+            var out: Target = undefined;
+            for (v, 0..) |elem, i| out[i] = liftTo(a.child, elem);
+            return out;
+        },
+        .@"union" => return switch (v) {
+            inline else => |payload, tag| @unionInit(Target, @tagName(tag), liftTo(@FieldType(Target, @tagName(tag)), payload)),
+        },
+        .optional => |o| {
+            if (v) |payload| return liftTo(o.child, payload);
+            return null;
+        },
+        .pointer => |p| {
+            if (p.size == .slice) {
+                const out = std.heap.page_allocator.alloc(p.child, v.len) catch @panic("OOM");
+                for (v, 0..) |elem, i| out[i] = liftTo(p.child, elem);
+                return out;
+            }
+            return v;
         },
         else => return v,
     }
@@ -138,6 +198,14 @@ pub fn jit(comptime f: anytype) type {
             switch (@typeInfo(T)) {
                 .@"struct" => |s| inline for (s.field_names) |fname| {
                     hashWalk(h, @field(v, fname));
+                },
+                .array => for (v) |elem| hashWalk(h, elem),
+                .@"union" => switch (v) {
+                    inline else => |payload| hashWalk(h, payload),
+                },
+                .optional => if (v) |payload| hashWalk(h, payload),
+                .pointer => |p| if (p.size == .slice) {
+                    for (v) |elem| hashWalk(h, elem);
                 },
                 else => {},
             }

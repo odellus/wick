@@ -1649,3 +1649,86 @@ test "qwen4 MoE grad flows to input" {
     };
     try std.testing.expect(nonzero > 0);
 }
+
+// ---- Sprint 3: param-tree reflection over arrays / unions / optionals ----
+
+test "adam trains params with array/union/optional leaves (reflection)" {
+    const platform = zml.testing.env();
+    const P = struct {
+        arr: [2]Tensor,
+        sel: union(enum) { x: Tensor, y: Tensor },
+        opt: ?Tensor,
+    };
+    const S = wick.optim.State(P);
+    const lossFn = struct {
+        fn f(p: P) Tensor {
+            var acc = p.arr[0].square().sumAll().add(p.arr[1].square().sumAll());
+            acc = acc.add(switch (p.sel) {
+                inline else => |t| t.square().sumAll(),
+            });
+            if (p.opt) |t| acc = acc.add(t.square().sumAll());
+            return acc;
+        }
+    }.f;
+    const step_fn = struct {
+        fn f(p: P, s: S, step: Tensor) struct { P, S, Tensor, Tensor } {
+            const r = wick.valueAndGrad(lossFn).call(.{p});
+            const a = wick.optim.adam(p, r.grads, s, step, .{ .lr = 0.1 });
+            return .{ a.params, a.state, a.step, r.value };
+        }
+    }.f;
+    const sp = struct { fn s() zml.Tensor { return .init(.{3}, .f32); } }.s;
+    const ss: zml.Tensor = .init(.{}, .f32);
+    const sh: zml.Shape = .init(.{3}, .f32);
+    const p_spec: wick.Lowered(P) = .{
+        .arr = .{ sp(), sp() },
+        .sel = .{ .x = sp() },
+        .opt = sp(),
+    };
+    const s_spec: wick.Lowered(S) = .{
+        .arr = .{ .{ .m = sp(), .v = sp() }, .{ .m = sp(), .v = sp() } },
+        .sel = .{ .x = .{ .m = sp(), .v = sp() } },
+        .opt = .{ .m = sp(), .v = sp() },
+    };
+    var exe = try wick.jit(step_fn).compile(alloc, io(), platform, .{ p_spec, s_spec, ss }, .{});
+    defer exe.deinit();
+    const d = [3]f32{ 2, -1, 3 };
+    const z = [3]f32{ 0, 0, 0 };
+    var a0 = try bufFrom([3]f32, sh, &d, platform);
+    var a1 = try bufFrom([3]f32, sh, &d, platform);
+    var sx = try bufFrom([3]f32, sh, &d, platform);
+    var op = try bufFrom([3]f32, sh, &d, platform);
+    var ma0 = try bufFrom([3]f32, sh, &z, platform);
+    var va0 = try bufFrom([3]f32, sh, &z, platform);
+    var ma1 = try bufFrom([3]f32, sh, &z, platform);
+    var va1 = try bufFrom([3]f32, sh, &z, platform);
+    var msx = try bufFrom([3]f32, sh, &z, platform);
+    var vsx = try bufFrom([3]f32, sh, &z, platform);
+    var mop = try bufFrom([3]f32, sh, &z, platform);
+    var vop = try bufFrom([3]f32, sh, &z, platform);
+    var sb = try zml.Buffer.scalar(io(), platform, @as(f32, 0), .f32);
+    var runner = try exe.runner(alloc);
+    defer runner.deinit(alloc);
+    var first_loss: f32 = 0;
+    var last_loss: f32 = 0;
+    for (0..200) |it| {
+        var loss_buf: zml.Buffer = undefined;
+        runner.run(
+            io(),
+            .{ .{ .{ a0, a1 }, .{ .x = sx }, op }, .{ .{ .{ ma0, va0 }, .{ ma1, va1 } }, .{ .x = .{ .m = msx, .v = vsx } }, .{ .m = mop, .v = vop } }, sb },
+            .{ .{ .{ &a0, &a1 }, .{ .x = &sx }, &op }, .{ .{ .{ &ma0, &va0 }, .{ &ma1, &va1 } }, .{ .x = .{ .m = &msx, .v = &vsx } }, .{ .m = &mop, .v = &vop } }, &sb, &loss_buf },
+            .{ .wait = true },
+        );
+        const l = try loss_buf.getValue(f32, io());
+        loss_buf.deinit();
+        if (it == 0) first_loss = l;
+        last_loss = l;
+    }
+    const av = try a0.getValue([3]f32, io());
+    const ov = try op.getValue([3]f32, io());
+    inline for (.{ &a0, &a1, &sx, &op, &ma0, &va0, &ma1, &va1, &msx, &vsx, &mop, &vop, &sb }) |b| b.deinit();
+    try std.testing.expect(last_loss < first_loss * 1e-3);
+    for (av) |v| try std.testing.expect(@abs(v) < 0.1);
+    for (ov) |v| try std.testing.expect(@abs(v) < 0.1);
+}
+
