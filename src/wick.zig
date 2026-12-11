@@ -13,6 +13,7 @@ const grad_mod = @import("grad.zig");
 pub const grad = grad_mod.grad;
 pub const valueAndGrad = grad_mod.valueAndGrad;
 pub const vjp = grad_mod.vjp;
+pub const jvp = grad_mod.jvp;
 pub const optim = @import("optim.zig");
 
 test {

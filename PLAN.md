@@ -27,8 +27,10 @@ Trajectory: 4 → 5 → 6 → 7. Phases 1–3 done (see TODO evidence).
 ## Phase 5 — transformations
 5.1 [x] vjp(f) returning (value, pullback). Verify: pullback(one) == grad.
     (2025-12-10: backward refactored to take seed; tests 32-33 pass)
-5.2 jvp via dual-number tracers (tangents recorded alongside primals).
-    Verify: directional derivative vs finite-diff.
+5.2 [x] jvp via forward walk of the Wengert tape (per-op JVP rules), not
+    dual tracers — reuses tape, no tensor-op changes. Verify: directional
+    derivative vs finite-diff. (2025-12-10: tests 34-36 pass; distinct arg
+    specs required — same zml.Tensor id cannot be two arguments)
 5.3 jit caching keyed by shape signature. Verify: second compile is a hit.
 5.4 vmap batched tracers. Verify: vmap(matmul/relu) == looped reference.
 5.5 Commit Phase 5.

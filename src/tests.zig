@@ -568,3 +568,73 @@ test "vjp pullback scales by an arbitrary cotangent" {
     const g = try out.getValue([4]f32, io());
     for (data, g) |x, gi| try std.testing.expectApproxEqAbs(2 * x * x, gi, 1e-4);
 }
+
+
+// ---- Phase 5.2: jvp (forward mode) ----
+
+fn checkJvp1(comptime f: anytype, comptime N: usize, xd: *const [N]f32, td: *const [N]f32, tol: f32) !void {
+    const platform = zml.testing.env();
+    const jf = struct {
+        fn g(x: Tensor, t: Tensor) Tensor {
+            return wick.jvp(f).call(.{x}, .{t}).tangent;
+        }
+    }.g;
+    const x_spec: zml.Tensor = .init(.{N}, .f32);
+    const t_spec: zml.Tensor = .init(.{N}, .f32);
+    var jexe = try wick.jit(jf).compile(alloc, io(), platform, .{ x_spec, t_spec }, .{});
+    defer jexe.deinit();
+    var fexe = try wick.jit(f).compile(alloc, io(), platform, .{x_spec}, .{});
+    defer fexe.deinit();
+    var xb = try bufFrom([N]f32, x_spec.shape(), xd, platform);
+    defer xb.deinit();
+    var tb = try bufFrom([N]f32, x_spec.shape(), td, platform);
+    defer tb.deinit();
+    var out = try jexe.eval(alloc, io(), .{ xb, tb });
+    defer out.deinit();
+    const tangent = try out.getValue(f32, io());
+    const eps: f32 = 1e-3;
+    var pert: [N]f32 = undefined;
+    for (0..N) |i| pert[i] = xd[i] + eps * td[i];
+    const lp = try eval1(&fexe, &pert, platform);
+    for (0..N) |i| pert[i] = xd[i] - eps * td[i];
+    const lm = try eval1(&fexe, &pert, platform);
+    const fd = (lp - lm) / (2 * eps);
+    try std.testing.expectApproxEqAbs(fd, tangent, tol);
+}
+
+test "jvp directional derivative of sum(x^3)" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.mul(x).mul(x).sumAll(); } }.f;
+    try checkJvp1(f, 4, &.{ 0.5, -1, 1.5, 2 }, &.{ 1, 0.5, -1, 2 }, 2e-3);
+}
+test "jvp of matmul + broadcast loss direction" {
+    const f = struct {
+        fn f(x: Tensor) Tensor {
+            const w = Tensor.scalar(2, .f32);
+            return x.mul(w).add(x.square()).sumAll();
+        }
+    }.f;
+    try checkJvp1(f, 3, &.{ 0.5, -1, 1.5 }, &.{ 1, -1, 0.5 }, 2e-3);
+}
+test "jvp vector output scales elementwise" {
+    const platform = zml.testing.env();
+    const f = struct { fn f(x: Tensor) Tensor { return x.square(); } }.f;
+    const jf = struct {
+        fn g(x: Tensor, t: Tensor) Tensor {
+            return wick.jvp(f).call(.{x}, .{t}).tangent;
+        }
+    }.g;
+    const x_spec: zml.Tensor = .init(.{4}, .f32);
+    const t_spec: zml.Tensor = .init(.{4}, .f32);
+    var exe = try wick.jit(jf).compile(alloc, io(), platform, .{ x_spec, t_spec }, .{});
+    defer exe.deinit();
+    const xd = [4]f32{ 0.5, -1, 1.5, 2 };
+    const td = [4]f32{ 1, 2, -1, 0.5 };
+    var xb = try bufFrom([4]f32, x_spec.shape(), &xd, platform);
+    defer xb.deinit();
+    var tb = try bufFrom([4]f32, x_spec.shape(), &td, platform);
+    defer tb.deinit();
+    var out = try exe.eval(alloc, io(), .{ xb, tb });
+    defer out.deinit();
+    const tan = try out.getValue([4]f32, io());
+    for (xd, td, tan) |x, t, g| try std.testing.expectApproxEqAbs(2 * x * t, g, 1e-4);
+}

@@ -346,3 +346,174 @@ fn backward(t: *Tape, arg0: anytype, result: Tensor, seed: Tensor) @TypeOf(arg0)
     };
     return mapTensors(arg0, Collect{ .t = t, .cot = &cot }, Collect.leaf);
 }
+
+
+// ---- Forward-mode AD (jvp) ----
+
+const TanMap = std.AutoArrayHashMapUnmanaged(NodeId, Tensor);
+
+fn dT(t: *Tape, tan: *TanMap, id: NodeId) Tensor {
+    if (tan.get(id)) |d| return d;
+    return t.operand(id).zerosLike();
+}
+
+fn seedTangents(t: *Tape, p: anytype, d: anytype, tan: *TanMap) void {
+    const T = @TypeOf(p);
+    if (T == Tensor) {
+        const id = t.ref(p);
+        if (id != tape.EXTERNAL) tan.put(t.allocator(), id, d) catch @panic("OOM");
+        return;
+    }
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| inline for (s.field_names) |fname| {
+            seedTangents(t, @field(p, fname), @field(d, fname), tan);
+        },
+        else => {},
+    }
+}
+
+/// Forward-mode JVP: `jvp(f).call(primals, tangents)` returns
+/// `{ value = f(primals), tangent = J_f(primals) . tangents }`. Reuses the
+/// Wengert tape with a forward walk applying per-op JVP rules. `f` returns a
+/// Tensor; `tangents` mirrors the structure of `primals`.
+pub fn jvp(comptime f: anytype) type {
+    const F = @TypeOf(f);
+    const Args = std.meta.ArgsTuple(F);
+    const Ret = @typeInfo(F).@"fn".return_type.?;
+    comptime {
+        std.debug.assert(Ret == Tensor);
+    }
+    return struct {
+        pub fn call(primals: Args, tangents: Args) struct { value: Ret, tangent: Ret } {
+            var t = Tape.init(std.heap.page_allocator);
+            defer t.deinit();
+            t.push();
+            defer Tape.pop();
+            inline for (primals) |p| registerLeaves(&t, p);
+            const value = @call(.auto, f, primals);
+
+            const alloc = t.allocator();
+            var tan: TanMap = .empty;
+            seedTangents(&t, primals, tangents, &tan);
+
+            const n = t.nodes.items.len;
+            for (0..n) |i| {
+                const node = t.nodes.items[i];
+                const d: ?Tensor = switch (node.op) {
+                    .leaf, .constant => null,
+                    .add => |ids| blk: {
+                        const sh = node.tensor.shape();
+                        break :blk dT(&t, &tan, ids[0]).broadcastTo(sh).add(dT(&t, &tan, ids[1]).broadcastTo(sh));
+                    },
+                    .sub => |ids| blk: {
+                        const sh = node.tensor.shape();
+                        break :blk dT(&t, &tan, ids[0]).broadcastTo(sh).sub(dT(&t, &tan, ids[1]).broadcastTo(sh));
+                    },
+                    .mul => |ids| blk: {
+                        const sh = node.tensor.shape();
+                        const a = t.operand(ids[0]).broadcastTo(sh);
+                        const b = t.operand(ids[1]).broadcastTo(sh);
+                        break :blk dT(&t, &tan, ids[0]).broadcastTo(sh).mul(b).add(a.mul(dT(&t, &tan, ids[1]).broadcastTo(sh)));
+                    },
+                    .div => |ids| blk: {
+                        const sh = node.tensor.shape();
+                        const a = t.operand(ids[0]).broadcastTo(sh);
+                        const b = t.operand(ids[1]).broadcastTo(sh);
+                        const da = dT(&t, &tan, ids[0]).broadcastTo(sh);
+                        const db = dT(&t, &tan, ids[1]).broadcastTo(sh);
+                        break :blk da.div(b).sub(a.mul(db).div(b.square()));
+                    },
+                    .neg => |id| dT(&t, &tan, id).neg(),
+                    .unary => |u| blk: {
+                        const a = t.operand(u.a);
+                        const y = node.tensor;
+                        const da = dT(&t, &tan, u.a);
+                        break :blk switch (u.op) {
+                            .exp => y.mul(da),
+                            .log => da.div(a),
+                            .sqrt => da.div(y).scale(0.5),
+                            .rsqrt => da.mul(y).mul(y).mul(y).scale(-0.5),
+                            .sin => a.cos().mul(da),
+                            .cos => a.sin().mul(da).neg(),
+                            .tanh => y.onesLike().sub(y.square()).mul(da),
+                            .abs => a.sign().mul(da),
+                            .sigmoid => y.mul(y.onesLike().sub(y)).mul(da),
+                            .relu => r: {
+                                const zero = Tensor.scalar(0, a.dtype());
+                                const mask = a.z.cmp(.GT, zero.z);
+                                break :r Tensor.fromZml(zml.Tensor.select(mask, da.z, da.zerosLike().z));
+                            },
+                            .sign => a.zerosLike(),
+                            .erf => a.square().neg().exp().mul(da).scale(1.1283791670955126),
+                        };
+                    },
+                    .maximum => |ids| blk: {
+                        const sh = node.tensor.shape();
+                        const a = t.operand(ids[0]).broadcastTo(sh);
+                        const b = t.operand(ids[1]).broadcastTo(sh);
+                        const mask = a.z.cmp(.GE, b.z);
+                        break :blk Tensor.fromZml(zml.Tensor.select(mask, dT(&t, &tan, ids[0]).broadcastTo(sh).z, dT(&t, &tan, ids[1]).broadcastTo(sh).z));
+                    },
+                    .minimum => |ids| blk: {
+                        const sh = node.tensor.shape();
+                        const a = t.operand(ids[0]).broadcastTo(sh);
+                        const b = t.operand(ids[1]).broadcastTo(sh);
+                        const mask = a.z.cmp(.LE, b.z);
+                        break :blk Tensor.fromZml(zml.Tensor.select(mask, dT(&t, &tan, ids[0]).broadcastTo(sh).z, dT(&t, &tan, ids[1]).broadcastTo(sh).z));
+                    },
+                    .pow => |ids| blk: {
+                        const sh = node.tensor.shape();
+                        const a = t.operand(ids[0]).broadcastTo(sh);
+                        const b = t.operand(ids[1]).broadcastTo(sh);
+                        const one = Tensor.scalar(1, a.dtype()).broadcastTo(sh);
+                        const da = dT(&t, &tan, ids[0]).broadcastTo(sh);
+                        const db = dT(&t, &tan, ids[1]).broadcastTo(sh);
+                        break :blk b.mul(a.pow(b.sub(one))).mul(da).add(node.tensor.mul(a.log()).mul(db));
+                    },
+                    .matmul => |ids| blk: {
+                        const a = t.operand(ids[0]);
+                        const b = t.operand(ids[1]);
+                        break :blk dT(&t, &tan, ids[0]).matmul(b).add(a.matmul(dT(&t, &tan, ids[1])));
+                    },
+                    .transpose => |tr| dT(&t, &tan, tr.a).transpose(tr.perm.buf[0..tr.perm.len]),
+                    .sum => |s| blk: {
+                        var d = dT(&t, &tan, s.a);
+                        for (s.axes.buf[0..s.axes.len]) |ax| d = d.sumAxis(@intCast(ax));
+                        break :blk d;
+                    },
+                    .mean => |m| blk: {
+                        var d = dT(&t, &tan, m.a);
+                        for (m.axes.buf[0..m.axes.len]) |ax| d = d.sumAxis(@intCast(ax));
+                        break :blk d.scale(1.0 / @as(f64, @floatFromInt(m.count)));
+                    },
+                    .max, .min => |s| blk: {
+                        const a = t.operand(s.a);
+                        const y = node.tensor.broadcastTo(a.shape());
+                        const mask = Tensor.fromZml(a.z.cmp(.EQ, y.z).convert(a.dtype()));
+                        const cnt = mask.sumAxis(s.axes.buf[0]).broadcastTo(a.shape());
+                        break :blk dT(&t, &tan, s.a).mul(mask).div(cnt);
+                    },
+                    .softmax => |s| blk: {
+                        const y = node.tensor;
+                        const da = dT(&t, &tan, s.a);
+                        const row = da.mul(y).sumAxis(s.axis).broadcastTo(y.shape());
+                        break :blk y.mul(da.sub(row));
+                    },
+                    .reshape => |id| dT(&t, &tan, id).reshape(node.tensor.dims()),
+                    .broadcast => |id| dT(&t, &tan, id).broadcastTo(node.tensor.shape()),
+                    .convert => |id| dT(&t, &tan, id).convert(node.tensor.dtype()),
+                    .slice => |s| dT(&t, &tan, s.a).slice1d(s.ax, s.start, s.len),
+                    .concat => |cc| blk: {
+                        var buf: [16]Tensor = undefined;
+                        for (cc.inputs, 0..) |id, k| buf[k] = dT(&t, &tan, id);
+                        break :blk Tensor.concat(buf[0..cc.inputs.len], cc.ax);
+                    },
+                    .gather => |g| Tensor.gatherRows(dT(&t, &tan, g.table), t.operand(g.indices)),
+                };
+                if (d) |dd| tan.put(alloc, @intCast(i), dd) catch @panic("OOM");
+            }
+            const out_tan = tan.get(t.ref(value)) orelse value.zerosLike();
+            return .{ .value = value, .tangent = out_tan };
+        }
+    };
+}
