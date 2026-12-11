@@ -28,3 +28,16 @@ Reference ground truth: HF `Qwen/Qwen4-35B-A3B` config.json + transformers `mode
 - [x] 8.11 Reflection: added .array/.@"union"/.optional/.pointer(slice) cases to registerLeaves/mapTensors/seedTangents (grad.zig), sgd/adamWalk (optim.zig), and liftWalk/lowerWalk/liftTo/hashWalk (wick.zig jit boundary). Union via `switch(v){ inline else => |payload,tag| @unionInit(...) }`; optional via `if(v)|p|`; slice alloc via page_allocator. Verified: container-leaf training test (array+union+optional) through jit+valueAndGrad+adam, loss >1000x down, params->0. 71/71 pass remote.
 - [x] 8.12 nn.LoraPair{a,b}.apply(x)=(x@A)@B*(alpha/r); nn.LoraLinear(r,alpha){base frozen,pair}; nn.initLora (B=0 init). q4.Model.hidden(ids)->[T,H]; forward=dense(hidden,lm_head); dense pub. examples/qwen4_lora.zig: frozen backbone constants + LoRA lm_head adapter buffer inputs, Adam toy overfit, stable cross-entropy. Verified remote: loss 3.459->1e-5, base bit-identical 300 iters, adapter grad nonzero + b off zero. 71/71 pass.
 - [x] 8.13 DESIGN.md §7 (Trainability & LoRA) + BENCH.md §4 (LoRA training) + takeaway; commits with Session-Id trailer; push remote / pull local.
+
+## Phase 10 — Wick-native qwen4 inference server on ROCm (sprint 4)
+
+Current trajectory: 10.1 → 10.2 → 10.3 → 10.4 → 10.5 → 10.6. 10.1 is the GATING foundation (GPU execution); if ROCm won't load on gfx1151, diagnose before anything else.
+
+ROCm build flag: `--@zml//platforms:rocm=true` (platforms/BUILD.bazel bool_flag; Platform.auto prefers rocm>cuda>cpu). ROCm platform loads a PJRT plugin (platforms/rocm). gfx1151 = RDNA3.5 Strix Halo, unofficial ROCm; rocminfo shows agents gfx1151 + gfx11-generic. torch 2.8+rocm works on the box (LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib). Templates: ~/src/inkspren (docs/rocm-architecture.md, rocm-optimization-notes.md) + chrispatil/qwen4-35b-a3b-metal-kernel-tuning.
+
+- [ ] 10.1 GPU proof: add a ROCm-enabled build path for a Wick example/test; build with --@zml//platforms:rocm=true; run a Wick matmul/MLP on gfx1151; verify vs CPU (max|Δ|<1e-3) + time GPU vs CPU. Diagnose plugin load (HSA_OVERRIDE_GFX_VERSION / gfx11-generic) if needed. Verify: Wick op runs on GPU, correct + timed; record in BENCH.
+- [ ] 10.2 qwen4 decode: GatedDeltaNet recurrent state (O(1)) + QSA bounded KV (top-2048); fixed-length decode step (no per-length recompile); greedy continuation logits == re-prefill reference. Verify: decode tok/s >> re-prefill; linear state constant in T; logits parity.
+- [ ] 10.3 INT4 weights for 35B: reuse quant.zig; load real Qwen4-35B-A3B (HF/unsloth GGUF) or scale tiny->full; dequant parity within bound; fits 124GB. Verify: quantized forward matches dequant ref; resident.
+- [ ] 10.4 Kernel tuning: matmul/WMMA tiling, fusion, MoE grouping, INT8 KV (inkspren-guided). Measure prefill/decode vs llama.cpp(qwen4 UD-Q4_K_XL)+inkspren. Verify: measured numbers, honest comparison; push decode past llama.cpp.
+- [ ] 10.5 OpenAI server: std.http.Server /v1/chat/completions (SSE stream+non-stream), /v1/models, chat template, tokenizer. Verify: curl :8000 end-to-end on box.
+- [ ] 10.6 BENCH.md + DESIGN.md server section + commits (Session-Id); push remote/pull local. Verify: docs match measured reality.
