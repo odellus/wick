@@ -638,3 +638,27 @@ test "jvp vector output scales elementwise" {
     const tan = try out.getValue([4]f32, io());
     for (xd, td, tan) |x, t, g| try std.testing.expectApproxEqAbs(2 * x * t, g, 1e-4);
 }
+
+
+// ---- Phase 5.3: jit shape-keyed caching ----
+
+test "jit cached hits on same shape, misses on different shape" {
+    const platform = zml.testing.env();
+    const f = struct { fn f(x: Tensor) Tensor { return x.square().sumAll(); } }.f;
+    const J = wick.jit(f);
+    const spec: zml.Tensor = .init(.{4}, .f32);
+    const e1 = try J.cached(alloc, io(), platform, .{spec}, .{});
+    const spec2: zml.Tensor = .init(.{4}, .f32);
+    const e2 = try J.cached(alloc, io(), platform, .{spec2}, .{});
+    try std.testing.expect(e1 == e2); // hit: same shape signature
+    const spec3: zml.Tensor = .init(.{5}, .f32);
+    const e3 = try J.cached(alloc, io(), platform, .{spec3}, .{});
+    try std.testing.expect(e1 != e3); // miss: different shape
+    const data = [4]f32{ 1, 2, 3, 4 };
+    var xb = try bufFrom([4]f32, spec.shape(), &data, platform);
+    defer xb.deinit();
+    var out = try e1.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const v = try out.getValue(f32, io());
+    try std.testing.expectApproxEqAbs(@as(f32, 30), v, 1e-4);
+}

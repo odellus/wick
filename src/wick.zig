@@ -115,5 +115,57 @@ pub fn jit(comptime f: anytype) type {
             const ret = @call(.auto, f, wargs);
             return lower(ret);
         }
+
+        const CacheEntry = struct { key: u64, exe: *zml.Exe };
+        threadlocal var cache: std.ArrayListUnmanaged(CacheEntry) = .empty;
+
+        fn hashWalk(h: *std.hash.Wyhash, v: anytype) void {
+            const T = @TypeOf(v);
+            if (T == zml.Tensor) {
+                const dt: u8 = @intFromEnum(v.dtype());
+                const rk: u8 = v.rank();
+                h.update(&.{dt});
+                h.update(&.{rk});
+                for (v.dims()) |d| h.update(std.mem.asBytes(&d));
+                return;
+            }
+            switch (@typeInfo(T)) {
+                .@"struct" => |s| inline for (s.field_names) |fname| {
+                    hashWalk(h, @field(v, fname));
+                },
+                else => {},
+            }
+        }
+
+        fn sigHash(args: ZArgs) u64 {
+            var h = std.hash.Wyhash.init(0);
+            hashWalk(&h, args);
+            return h.final();
+        }
+
+        /// Shape-keyed caching compile. Returns a BORROWED executable owned by
+        /// the cache (do not `deinit` it); a second call with the same shape
+        /// signature is a cache hit and does not recompile.
+        pub fn cached(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            platform: *const zml.Platform,
+            args: ZArgs,
+            opts: zml.Compiler.Options,
+        ) !*const zml.Exe {
+            _ = allocator;
+            const key = sigHash(args);
+            for (cache.items) |entry| {
+                if (entry.key == key) return entry.exe;
+            }
+            // Cached executables live for the program; use page_allocator so
+            // they are independent of (and not leak-tracked by) the caller's
+            // allocator.
+            const exe = try platform.compileFn(std.heap.page_allocator, io, wrapper, .{args}, opts);
+            const slot = try std.heap.page_allocator.create(zml.Exe);
+            slot.* = exe;
+            try cache.append(std.heap.page_allocator, .{ .key = key, .exe = slot });
+            return slot;
+        }
     };
 }

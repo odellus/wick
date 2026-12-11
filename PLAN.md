@@ -31,7 +31,10 @@ Trajectory: 4 → 5 → 6 → 7. Phases 1–3 done (see TODO evidence).
     dual tracers — reuses tape, no tensor-op changes. Verify: directional
     derivative vs finite-diff. (2025-12-10: tests 34-36 pass; distinct arg
     specs required — same zml.Tensor id cannot be two arguments)
-5.3 jit caching keyed by shape signature. Verify: second compile is a hit.
+5.3 [x] jit caching keyed by shape signature (jit(f).cached -> borrowed
+    *const Exe; per-instantiation threadlocal cache; page_allocator so cached
+    exes are not leak-tracked). Verify: second compile is a hit.
+    (2025-12-10: test 37 pass, no leaks)
 5.4 vmap batched tracers. Verify: vmap(matmul/relu) == looped reference.
 5.5 Commit Phase 5.
 
