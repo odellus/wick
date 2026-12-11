@@ -503,9 +503,56 @@ pub const Model = struct {
 };
 // ---- host-side initialization ----
 
+// Optional weight dump (bench/qwen4_ref.py parity). Every embedded constant
+// passes through tapedConst, so a single hook captures all weights in
+// creation order: dir/NNNN.bin (raw f32 LE) + dir/manifest.txt ("idx {dims}").
+var dump_io: ?std.Io = null;
+var dump_dir: ?[]const u8 = null;
+var dump_counter: usize = 0;
+var dump_manifest: std.ArrayList(u8) = .empty;
+
+pub fn dumpWeightsTo(dir: []const u8, io: std.Io) void {
+    std.Io.Dir.cwd().createDirPath(io, dir) catch @panic("dump mkdir");
+    dump_manifest.clearRetainingCapacity();
+    dump_io = io;
+    dump_dir = dir;
+    dump_counter = 0;
+}
+
+pub fn stopDump() void {
+    if (dump_dir) |dir| {
+        var pb: [256]u8 = undefined;
+        const mp = std.fmt.bufPrint(&pb, "{s}/manifest.txt", .{dir}) catch @panic("path");
+        const mf = std.Io.Dir.createFile(.cwd(), dump_io.?, mp, .{}) catch @panic("dump manifest");
+        defer mf.close(dump_io.?);
+        mf.writePositionalAll(dump_io.?, dump_manifest.items, 0) catch @panic("dump manifest write");
+    }
+    dump_dir = null;
+    dump_io = null;
+}
+
+pub fn dumpCount() usize {
+    return dump_counter;
+}
+
+fn dumpConst(sh: zml.Shape, bytes: []const u8) void {
+    const dir = dump_dir orelse return;
+    const io = dump_io.?;
+    var pb: [256]u8 = undefined;
+    const bp = std.fmt.bufPrint(&pb, "{s}/{d:0>4}.bin", .{ dir, dump_counter }) catch @panic("path");
+    const bf = std.Io.Dir.createFile(.cwd(), io, bp, .{}) catch @panic("dump bin");
+    defer bf.close(io);
+    bf.writePositionalAll(io, bytes, 0) catch @panic("dump write");
+    var lb: [128]u8 = undefined;
+    const line = std.fmt.bufPrint(&lb, "{d} {any}\n", .{ dump_counter, sh.dims() }) catch @panic("fmt");
+    dump_manifest.appendSlice(std.heap.page_allocator, line) catch @panic("OOM");
+    dump_counter += 1;
+}
+
 /// Embed a host constant into the trace AND record it as a tape constant
 /// (no gradient), so backward can reference it as an operand.
 fn tapedConst(sh: zml.Shape, bytes: []const u8) Tensor {
+    dumpConst(sh, bytes);
     const out = Tensor.fromZml(zml.Tensor.constantTensor(sh, bytes));
     for (tape.active()) |t| t.put(out, .constant);
     return out;
