@@ -36,8 +36,10 @@ pub const Op = union(enum) {
     minimum: [2]NodeId,
     /// Elementwise power a^b.
     pow: [2]NodeId,
-    /// 2-D matmul: a[m,k] @ b[k,n]. (Batched/general dots come later.)
+    /// 2-D matmul: a[m,k] @ b[k,n].
     matmul: [2]NodeId,
+    /// Batched matmul: a[B,m,k] @ b[B,k,n] -> [B,m,n].
+    bmm: [2]NodeId,
     transpose: struct { a: NodeId, perm: Axes },
     /// Reduction over `axes`, keepdims (reduced axes become size 1).
     sum: struct { a: NodeId, axes: Axes },

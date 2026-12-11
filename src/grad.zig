@@ -263,6 +263,13 @@ fn backward(t: *Tape, arg0: anytype, result: Tensor, seed: Tensor) @TypeOf(arg0)
                 accumulate(&cot, alloc, ids[0], c.matmul(b.transpose(.{ 1, 0 })));
                 accumulate(&cot, alloc, ids[1], a.transpose(.{ 1, 0 }).matmul(c));
             },
+            .bmm => |ids| {
+                const a = t.operand(ids[0]);
+                const b = t.operand(ids[1]);
+                // c[B,m,n]; ga = c @ b^T ; gb = a^T @ c (batch preserved)
+                accumulate(&cot, alloc, ids[0], c.bmm(b.transpose(.{ 0, 2, 1 })));
+                accumulate(&cot, alloc, ids[1], a.transpose(.{ 0, 2, 1 }).bmm(c));
+            },
             .transpose => |tr| {
                 const a = t.operand(tr.a);
                 var inv: [tape.MAX_RANK]u3 = undefined;
@@ -474,6 +481,11 @@ pub fn jvp(comptime f: anytype) type {
                         const a = t.operand(ids[0]);
                         const b = t.operand(ids[1]);
                         break :blk dT(&t, &tan, ids[0]).matmul(b).add(a.matmul(dT(&t, &tan, ids[1])));
+                    },
+                    .bmm => |ids| blk: {
+                        const a = t.operand(ids[0]);
+                        const b = t.operand(ids[1]);
+                        break :blk dT(&t, &tan, ids[0]).bmm(b).add(a.bmm(dT(&t, &tan, ids[1])));
                     },
                     .transpose => |tr| dT(&t, &tan, tr.a).transpose(tr.perm.buf[0..tr.perm.len]),
                     .sum => |s| blk: {

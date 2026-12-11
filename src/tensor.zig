@@ -202,6 +202,15 @@ pub const Tensor = struct {
         return out;
     }
 
+    /// Batched matmul: a[B,m,k] @ b[B,k,n] -> [B,m,n].
+    pub fn bmm(a: Tensor, b: Tensor) Tensor {
+        std.debug.assert(a.rank() == 3 and b.rank() == 3);
+        std.debug.assert(a.dim(0) == b.dim(0) and a.dim(2) == b.dim(1));
+        const out: Tensor = .{ .z = a.z.dotGeneral(b.z, &.{.{ 2, 1 }}, &.{.{ 0, 0 }}) };
+        for (tape.active()) |t| t.put(out, .{ .bmm = .{ t.ref(a), t.ref(b) } });
+        return out;
+    }
+
     fn toAxes(perm: anytype) tape.Axes {
         const T = @TypeOf(perm);
         var axes: tape.Axes = .{};

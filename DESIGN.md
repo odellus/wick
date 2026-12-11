@@ -1,8 +1,10 @@
 # Wick — Differentiable Programming for Zig on ZML
 
-Status: **vertical slice complete and verified** — compiled linear-regression
-training (loss 5.58 → 2.1e-4, weights recovered) plus 6 passing numerical tests
-including a finite-difference gradient check. Phases 1–3 done; expanding AD next.
+Status: **Phases 1–5 complete and verified** — full AD op coverage
+(unary/piecewise/activations/reductions/structural), composable transformations
+(`grad`/`valueAndGrad`/`vjp`/`jvp`/`jit` with shape-keyed caching/`vmap`),
+46 passing numerical tests through the real ZML compiler (finite-diff gates,
+no leaks). Next: NN + Adam/AdamW (Phase 6), then INT4 quantization (Phase 7).
 This is the living design document. Decisions are recorded with rationale;
 incorrect assumptions from the original spec are called out explicitly.
 
@@ -145,9 +147,11 @@ Why not a separate functional IR (full jaxpr analog)? It is the cleaner
 long-term design for `vmap` (IR rewriting) and checkpointing, but it doubles
 every op's plumbing (shape rule + emitter + VJP) and re-implements shape
 inference ZML already does. The tape design gets higher-order AD for free
-and delegates all shape/dtype work to ZML. `vmap` will be implemented
-functorch-style as batched tracers re-tracing `f` with per-op batching
-rules — no IR required. If we later hit a wall (e.g. rematerialization
+and delegates all shape/dtype work to ZML. `vmap` is implemented
+functorch-style (src/vmap.zig): dry-trace `f` on example-0 slices into a
+scratch tape, then walk it forward re-emitting batched ops seeded with the
+real batched inputs — no IR required. Re-emitted ops record into outer
+tapes, so `grad(vmap(f))` composes by construction. If we later hit a wall (e.g. rematerialization
 needs graph surgery), introducing an IR is an additive refactor: the tape
 already *is* a linear SSA IR; we would just defer emission.
 
@@ -211,11 +215,13 @@ already *is* a linear SSA IR; we would just defer emission.
        linear-regression training loop (donated param buffers, zero host
        round-trips); loss 5.58 → 2.1e-4, weights/bias recovered;
        finite-difference gradient check passes. (Phase 3 gate met.)
-4. [ ] Expand AD coverage (Phase 4 list) + edge-case tests (shared params,
+4. [x] Expand AD coverage (Phase 4 list) + edge-case tests (shared params,
        multiple consumers, disconnected nodes, nested composition,
-       grad-of-grad).
-5. [ ] `valueAndGrad`/`vjp` polish, `jvp` (forward mode, dual tracers),
-       `jit` caching, then `vmap` (batched tracers). (Phase 5.)
+       grad-of-grad). (31 tests green; commits 3ed6dee, 0ba26fc.)
+5. [x] `valueAndGrad`/`vjp` (pullback owns tape), `jvp` (forward tape walk,
+       not dual tracers), `jit` shape-keyed caching, `vmap` (dry-trace +
+       batched re-emission). (46 tests green; commits 7805657, 49c81dd,
+       def44f2 + Phase-5.4 commit.)
 6. [ ] NN layer + Adam/AdamW; small MLP end-to-end.
 7. [ ] Quantization subsystem (INT4 symmetric blockwise) — separate, no
        AD-layer compromises. (Phase 6.)
@@ -249,3 +255,33 @@ already *is* a linear SSA IR; we would just defer emission.
   struct types; a locally-declared `P` is not interchangeable with
   `Lowered(P)`. Executable specs must be typed `wick.Lowered(P)` (as linreg
   does) or `@call`/`compileFn` reject them.
+* **Phase 4/5 op-coverage lessons.** `zml.Tensor.sum/max/min` are keepdims;
+  `unbroadcast` must `sumAxis(0)` then `reshape(dims[1..])` to squeeze.
+  `cmp` takes uppercase Direction and only auto-broadcasts scalars. Zig union
+  multi-case capture (`.max, .min => |s|`) needs identical payload types, so
+  max/min share a named `tape.AxisReduce`. gather VJP is one-hot^T@c
+  scatter-add (O(N*V); a dedicated scatter kernel is future work).
+* **jvp is a forward tape walk, not dual tracers.** Because the tape is a
+  linear SSA record, forward-mode just walks it in order applying per-op JVP
+  rules — no tensor-op changes, no second tracer type. Reverse and forward
+  share the same tape and op inventory.
+* **Each executable argument needs a DISTINCT spec tensor.** Passing the same
+  `zml.Tensor` as two arguments panics "already been used once as an argument"
+  (duplicate SSA id). jvp tests use separate `x_spec`/`t_spec`.
+* **Cached executables must dodge the testing allocator.** `jit(f).cached`
+  compiles with `std.heap.page_allocator`, not the tracking allocator: cached
+  exes live for the program and are never freed, so the testing allocator's
+  leak check would otherwise fail every test that touches the cache.
+* **vmap dry-trace leaves are created BEFORE pushing the scratch tape.** The
+  example-0 `slice1d(0,0,1).reshape(...)` leaves have real MLIR values (so ops
+  don't panic) but are recorded only by outer tapes, where they are dead code
+  (DCE'd). The scratch tape records `f`'s structure; re-emission then produces
+  the live batched ops. Dead dry-trace nodes in outer tapes are harmless
+  because `backward` skips any node without a cotangent (`orelse continue`).
+* **vmap batching rules.** Elementwise ops apply directly (batch preserved);
+  constants stay unbatched and rely on Wick's explicit NumPy broadcast;
+  matmul -> bmm (broadcasting an unbatched operand over B first); sum/mean/
+  max/min/softmax axes shift +1 to keep the batch axis; reshape/broadcast
+  prepend B. mean re-emits as shifted-axis sum then scale(1/count) and
+  reshapes to the target (handles meanAll's rank-0 output). Structural ops
+  (slice/concat/gather) and bmm-under-vmap panic as unsupported — future work.

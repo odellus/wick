@@ -20,10 +20,13 @@ coherent unit with `Session-Id: manipulative-poetic-beaver-of-genius`.
       (2025-12-10: 31 tests pass; commits 3ed6dee + Phase-4 structural commit)
       Note: gather VJP uses one-hot^T@c scatter-add (O(N*V)); a dedicated
       scatter kernel is a future optimization. pad is single-axis (padAxis).
-- [ ] Phase 5: transformations — vjp (pullback closure), jvp (forward-mode
-      dual tracers), jit shape-keyed caching, vmap (batched tracers).
+- [x] Phase 5: transformations — vjp (pullback closure), jvp (forward tape
+      walk), jit shape-keyed caching, vmap (dry-trace + batched re-emission).
       Criteria: jvp vs finite-diff directional derivatives; vjp matches grad;
       vmap of matmul/relu matches looped reference; cache hit avoids recompile.
+      (2026-12-10: 46 tests pass; commits 7805657, 49c81dd, def44f2 + vmap commit.
+      vmap covers elementwise/matmul/reductions/softmax/reshape/broadcast;
+      structural ops under vmap panic as unsupported — future work.)
 - [ ] Phase 6: NN + optimizers — Linear layer, MLP, Adam/AdamW (bias-corrected),
       end-to-end MLP regression/classification on synthetic data.
       Criteria: MLP loss decreases; Adam matches finite-diff-free reference

@@ -662,3 +662,265 @@ test "jit cached hits on same shape, misses on different shape" {
     const v = try out.getValue(f32, io());
     try std.testing.expectApproxEqAbs(@as(f32, 30), v, 1e-4);
 }
+
+
+// ---- Phase 5.4 prereq: batched matmul (bmm) ----
+
+test "bmm forward matches per-batch matmul" {
+    const platform = zml.testing.env();
+    const f = struct { fn f(a: Tensor, b: Tensor) Tensor { return a.bmm(b); } }.f;
+    const a_spec: zml.Tensor = .init(.{ 2, 2, 3 }, .f32);
+    const b_spec: zml.Tensor = .init(.{ 2, 3, 2 }, .f32);
+    var exe = try wick.jit(f).compile(alloc, io(), platform, .{ a_spec, b_spec }, .{});
+    defer exe.deinit();
+    const ad = [2][2][3]f32{ .{ .{ 1, 2, 3 }, .{ -1, 0.5, 2 } }, .{ .{ 0.25, -2, 1 }, .{ 3, 1, -0.5 } } };
+    const bd = [2][3][2]f32{ .{ .{ 1, 0 }, .{ 0.5, -1 }, .{ 2, 1 } }, .{ .{ -1, 2 }, .{ 0, 1 }, .{ 1, 0.5 } } };
+    var ab = try bufFrom([2][2][3]f32, a_spec.shape(), &ad, platform);
+    defer ab.deinit();
+    var bb = try bufFrom([2][3][2]f32, b_spec.shape(), &bd, platform);
+    defer bb.deinit();
+    var out = try exe.eval(alloc, io(), .{ ab, bb });
+    defer out.deinit();
+    const got = try out.getValue([2][2][2]f32, io());
+    for (0..2) |bi| {
+        for (0..2) |i| {
+            for (0..2) |j| {
+                var want: f32 = 0;
+                for (0..3) |k| want += ad[bi][i][k] * bd[bi][k][j];
+                try std.testing.expectApproxEqAbs(want, got[bi][i][j], 1e-4);
+            }
+        }
+    }
+}
+
+test "bmm grad matches finite differences (both operands via transpose)" {
+    const platform = zml.testing.env();
+    // f(a) = sum(a @ a^T) exercises both bmm VJP slots plus transpose.
+    const f = struct {
+        fn f(a: Tensor) Tensor {
+            return a.bmm(a.transpose(.{ 0, 2, 1 })).sumAll();
+        }
+    }.f;
+    const gf = struct { fn g(x: Tensor) Tensor { return wick.grad(f).call(.{x}); } }.g;
+    const spec: zml.Tensor = .init(.{ 2, 2, 3 }, .f32);
+    var gexe = try wick.jit(gf).compile(alloc, io(), platform, .{spec}, .{});
+    defer gexe.deinit();
+    var fexe = try wick.jit(f).compile(alloc, io(), platform, .{spec}, .{});
+    defer fexe.deinit();
+    const data = [2][2][3]f32{ .{ .{ 0.5, -1, 1.5 }, .{ 2, 0.25, -0.5 } }, .{ .{ -1, 1, 0.5 }, .{ 0.75, -2, 1 } } };
+    var xb = try bufFrom([2][2][3]f32, spec.shape(), &data, platform);
+    defer xb.deinit();
+    var gb = try gexe.eval(alloc, io(), .{xb});
+    defer gb.deinit();
+    const g = try gb.getValue([2][2][3]f32, io());
+    const eps: f32 = 1e-3;
+    var pert = data;
+    for (0..2) |bi| {
+        for (0..2) |i| {
+            for (0..3) |k| {
+                const orig = pert[bi][i][k];
+                pert[bi][i][k] = orig + eps;
+                var pb = try bufFrom([2][2][3]f32, spec.shape(), &pert, platform);
+                var lp_buf = try fexe.eval(alloc, io(), .{pb});
+                const lp = try lp_buf.getValue(f32, io());
+                lp_buf.deinit();
+                pb.deinit();
+                pert[bi][i][k] = orig - eps;
+                pb = try bufFrom([2][2][3]f32, spec.shape(), &pert, platform);
+                var lm_buf = try fexe.eval(alloc, io(), .{pb});
+                const lm = try lm_buf.getValue(f32, io());
+                lm_buf.deinit();
+                pb.deinit();
+                pert[bi][i][k] = orig;
+                const fd = (lp - lm) / (2 * eps);
+                try std.testing.expectApproxEqAbs(fd, g[bi][i][k], 2e-3);
+            }
+        }
+    }
+}
+
+test "bmm jvp matches finite-diff directional derivative" {
+    const platform = zml.testing.env();
+    const f = struct {
+        fn f(a: Tensor) Tensor {
+            return a.bmm(a.transpose(.{ 0, 2, 1 })).sumAll();
+        }
+    }.f;
+    const jf = struct {
+        fn g(x: Tensor, t: Tensor) Tensor {
+            return wick.jvp(f).call(.{x}, .{t}).tangent;
+        }
+    }.g;
+    const x_spec: zml.Tensor = .init(.{ 2, 2, 3 }, .f32);
+    const t_spec: zml.Tensor = .init(.{ 2, 2, 3 }, .f32);
+    var jexe = try wick.jit(jf).compile(alloc, io(), platform, .{ x_spec, t_spec }, .{});
+    defer jexe.deinit();
+    var fexe = try wick.jit(f).compile(alloc, io(), platform, .{x_spec}, .{});
+    defer fexe.deinit();
+    const xd = [2][2][3]f32{ .{ .{ 0.5, -1, 1.5 }, .{ 2, 0.25, -0.5 } }, .{ .{ -1, 1, 0.5 }, .{ 0.75, -2, 1 } } };
+    const td = [2][2][3]f32{ .{ .{ 1, 0.5, -1 }, .{ -0.5, 1, 0.25 } }, .{ .{ 0.5, -1, 1 }, .{ 1, 0.5, -0.5 } } };
+    var xb = try bufFrom([2][2][3]f32, x_spec.shape(), &xd, platform);
+    defer xb.deinit();
+    var tb = try bufFrom([2][2][3]f32, t_spec.shape(), &td, platform);
+    defer tb.deinit();
+    var out = try jexe.eval(alloc, io(), .{ xb, tb });
+    defer out.deinit();
+    const tan = try out.getValue(f32, io());
+    const eps: f32 = 1e-3;
+    var pert: [2][2][3]f32 = undefined;
+    for (0..2) |bi| for (0..2) |i| for (0..3) |k| {
+        pert[bi][i][k] = xd[bi][i][k] + eps * td[bi][i][k];
+    };
+    var pb = try bufFrom([2][2][3]f32, x_spec.shape(), &pert, platform);
+    var lp_buf = try fexe.eval(alloc, io(), .{pb});
+    const lp = try lp_buf.getValue(f32, io());
+    lp_buf.deinit();
+    pb.deinit();
+    for (0..2) |bi| for (0..2) |i| for (0..3) |k| {
+        pert[bi][i][k] = xd[bi][i][k] - eps * td[bi][i][k];
+    };
+    pb = try bufFrom([2][2][3]f32, x_spec.shape(), &pert, platform);
+    var lm_buf = try fexe.eval(alloc, io(), .{pb});
+    const lm = try lm_buf.getValue(f32, io());
+    lm_buf.deinit();
+    pb.deinit();
+    const fd = (lp - lm) / (2 * eps);
+    try std.testing.expectApproxEqAbs(fd, tan, 2e-3);
+}
+
+
+// ---- Phase 5.4: vmap ----
+
+test "vmap elementwise relu matches loop" {
+    const platform = zml.testing.env();
+    const f = struct { fn f(x: Tensor) Tensor { return x.relu(); } }.f;
+    const vf = struct { fn g(x: Tensor) Tensor { return wick.vmap(f).call(.{x}); } }.g;
+    const spec: zml.Tensor = .init(.{ 3, 4 }, .f32);
+    var exe = try wick.jit(vf).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    const data = [3][4]f32{ .{ -1, 0.5, 2, -0.25 }, .{ 3, -2, 0, 1 }, .{ -0.5, -1, 4, 0.1 } };
+    var xb = try bufFrom([3][4]f32, spec.shape(), &data, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const got = try out.getValue([3][4]f32, io());
+    for (0..3) |b| for (0..4) |i| {
+        const want = @max(data[b][i], 0);
+        try std.testing.expectApproxEqAbs(want, got[b][i], 1e-5);
+    };
+}
+
+test "vmap matmul (both batched) matches per-batch loop" {
+    const platform = zml.testing.env();
+    const f = struct { fn f(a: Tensor, b: Tensor) Tensor { return a.matmul(b); } }.f;
+    const vf = struct { fn g(a: Tensor, b: Tensor) Tensor { return wick.vmap(f).call(.{ a, b }); } }.g;
+    const a_spec: zml.Tensor = .init(.{ 2, 2, 3 }, .f32);
+    const b_spec: zml.Tensor = .init(.{ 2, 3, 2 }, .f32);
+    var exe = try wick.jit(vf).compile(alloc, io(), platform, .{ a_spec, b_spec }, .{});
+    defer exe.deinit();
+    const ad = [2][2][3]f32{ .{ .{ 1, 2, 3 }, .{ -1, 0.5, 2 } }, .{ .{ 0.25, -2, 1 }, .{ 3, 1, -0.5 } } };
+    const bd = [2][3][2]f32{ .{ .{ 1, 0 }, .{ 0.5, -1 }, .{ 2, 1 } }, .{ .{ -1, 2 }, .{ 0, 1 }, .{ 1, 0.5 } } };
+    var ab = try bufFrom([2][2][3]f32, a_spec.shape(), &ad, platform);
+    defer ab.deinit();
+    var bb = try bufFrom([2][3][2]f32, b_spec.shape(), &bd, platform);
+    defer bb.deinit();
+    var out = try exe.eval(alloc, io(), .{ ab, bb });
+    defer out.deinit();
+    const got = try out.getValue([2][2][2]f32, io());
+    for (0..2) |bi| for (0..2) |i| for (0..2) |j| {
+        var want: f32 = 0;
+        for (0..3) |k| want += ad[bi][i][k] * bd[bi][k][j];
+        try std.testing.expectApproxEqAbs(want, got[bi][i][j], 1e-4);
+    };
+}
+
+test "vmap matmul with shared constant weight" {
+    const platform = zml.testing.env();
+    const f = struct {
+        fn f(x: Tensor) Tensor {
+            const w = Tensor.scalar(0.5, .f32).broadcastTo(.init(.{ 3, 2 }, .f32));
+            return x.matmul(w);
+        }
+    }.f;
+    const vf = struct { fn g(x: Tensor) Tensor { return wick.vmap(f).call(.{x}); } }.g;
+    const spec: zml.Tensor = .init(.{ 2, 1, 3 }, .f32);
+    var exe = try wick.jit(vf).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    const data = [2][1][3]f32{ .{.{ 1, 2, 3 }}, .{.{ -1, 0.5, 2 }} };
+    var xb = try bufFrom([2][1][3]f32, spec.shape(), &data, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const got = try out.getValue([2][1][2]f32, io());
+    for (0..2) |bi| for (0..2) |j| {
+        var want: f32 = 0;
+        for (0..3) |k| want += data[bi][0][k] * 0.5;
+        try std.testing.expectApproxEqAbs(want, got[bi][0][j], 1e-4);
+    };
+}
+
+test "vmap sumAll gives per-example scalars" {
+    const platform = zml.testing.env();
+    const f = struct { fn f(x: Tensor) Tensor { return x.square().sumAll(); } }.f;
+    const vf = struct { fn g(x: Tensor) Tensor { return wick.vmap(f).call(.{x}); } }.g;
+    const spec: zml.Tensor = .init(.{ 2, 3 }, .f32);
+    var exe = try wick.jit(vf).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    const data = [2][3]f32{ .{ 1, -2, 3 }, .{ 0.5, 2, -1 } };
+    var xb = try bufFrom([2][3]f32, spec.shape(), &data, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const got = try out.getValue([2]f32, io());
+    for (0..2) |bi| {
+        var want: f32 = 0;
+        for (0..3) |i| want += data[bi][i] * data[bi][i];
+        try std.testing.expectApproxEqAbs(want, got[bi], 1e-4);
+    }
+}
+
+test "grad through vmap composes (d/dx sum_b sum x^2 = 2x)" {
+    const platform = zml.testing.env();
+    const f = struct { fn f(x: Tensor) Tensor { return x.square().sumAll(); } }.f;
+    const gf = struct {
+        fn g(x: Tensor) Tensor {
+            return wick.grad(struct {
+                fn loss(y: Tensor) Tensor {
+                    return wick.vmap(f).call(.{y}).sumAll();
+                }
+            }.loss).call(.{x});
+        }
+    }.g;
+    const spec: zml.Tensor = .init(.{ 2, 3 }, .f32);
+    var exe = try wick.jit(gf).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    const data = [2][3]f32{ .{ 1, -2, 3 }, .{ 0.5, 2, -1 } };
+    var xb = try bufFrom([2][3]f32, spec.shape(), &data, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const got = try out.getValue([2][3]f32, io());
+    for (0..2) |bi| for (0..3) |i| {
+        try std.testing.expectApproxEqAbs(2 * data[bi][i], got[bi][i], 1e-4);
+    };
+}
+
+test "vmap softmax rows sum to 1" {
+    const platform = zml.testing.env();
+    const f = struct { fn f(x: Tensor) Tensor { return x.softmax(0); } }.f;
+    const vf = struct { fn g(x: Tensor) Tensor { return wick.vmap(f).call(.{x}); } }.g;
+    const spec: zml.Tensor = .init(.{ 2, 3 }, .f32);
+    var exe = try wick.jit(vf).compile(alloc, io(), platform, .{spec}, .{});
+    defer exe.deinit();
+    const data = [2][3]f32{ .{ 0.1, 0.9, 0.3 }, .{ 2, -1, 0.5 } };
+    var xb = try bufFrom([2][3]f32, spec.shape(), &data, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const got = try out.getValue([2][3]f32, io());
+    for (0..2) |bi| {
+        var s: f32 = 0;
+        for (0..3) |i| s += got[bi][i];
+        try std.testing.expectApproxEqAbs(@as(f32, 1), s, 1e-4);
+    }
+}

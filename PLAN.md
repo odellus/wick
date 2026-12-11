@@ -35,8 +35,13 @@ Trajectory: 4 → 5 → 6 → 7. Phases 1–3 done (see TODO evidence).
     *const Exe; per-instantiation threadlocal cache; page_allocator so cached
     exes are not leak-tracked). Verify: second compile is a hit.
     (2025-12-10: test 37 pass, no leaks)
-5.4 vmap batched tracers. Verify: vmap(matmul/relu) == looped reference.
-5.5 Commit Phase 5.
+5.4 [x] vmap via dry-trace + batched re-emission (src/vmap.zig): trace f on
+    example-0 slices into a scratch tape, walk forward re-emitting batched ops
+    (elementwise direct, matmul->bmm, reduction axes +1, reshape/broadcast
+    prepend B). Re-emitted ops record into outer tapes -> grad(vmap(f)) works.
+    Verify: vmap(relu/matmul/sumAll/softmax) == looped reference; grad through
+    vmap == 2x. (2026-12-10: tests 41-46 pass; bmm primitive + VJP/JVP added)
+5.5 [x] Commit Phase 5. (46 tests total green)
 
 ## Phase 6 — NN + optimizers
 6.1 Linear layer + init; MLP. Verify: forward shapes; grad finite-diff.
