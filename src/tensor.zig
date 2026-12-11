@@ -258,6 +258,85 @@ pub const Tensor = struct {
         return out;
     }
 
+    /// Max over a single runtime axis, keepdims.
+    pub fn maxAxis(a: Tensor, ax: u3) Tensor {
+        const out: Tensor = .{ .z = a.z.max(ax) };
+        var axes: tape.Axes = .{ .len = 1 };
+        axes.buf[0] = ax;
+        for (tape.active()) |t| t.put(out, .{ .max = .{ .a = t.ref(a), .axes = axes } });
+        return out;
+    }
+
+    /// Min over a single runtime axis, keepdims.
+    pub fn minAxis(a: Tensor, ax: u3) Tensor {
+        const out: Tensor = .{ .z = a.z.min(ax) };
+        var axes: tape.Axes = .{ .len = 1 };
+        axes.buf[0] = ax;
+        for (tape.active()) |t| t.put(out, .{ .min = .{ .a = t.ref(a), .axes = axes } });
+        return out;
+    }
+
+    /// Numerically-stable softmax over a comptime axis (same shape).
+    pub fn softmax(a: Tensor, comptime ax: u3) Tensor {
+        const out: Tensor = .{ .z = a.z.softmax(ax) };
+        for (tape.active()) |t| t.put(out, .{ .softmax = .{ .a = t.ref(a), .axis = ax } });
+        return out;
+    }
+
+    fn shapeWithDim(a: Tensor, ax: u3, d: i64) zml.Shape {
+        var dd: [tape.MAX_RANK]i64 = undefined;
+        for (0..a.rank()) |i| dd[i] = a.dim(i);
+        dd[ax] = d;
+        return .init(dd[0..a.rank()], a.dtype());
+    }
+
+    /// Static slice on one axis: elements [start, start+len).
+    pub fn slice1d(a: Tensor, ax: u3, start: i64, len: i64) Tensor {
+        const out: Tensor = .{ .z = a.z.slice(ax, .{ .start = start, .len = len }) };
+        for (tape.active()) |t| t.put(out, .{ .slice = .{ .a = t.ref(a), .ax = ax, .start = start, .len = len } });
+        return out;
+    }
+
+    /// Concatenate tensors along an axis (all other dims must match).
+    pub fn concat(tensors: []const Tensor, ax: u3) Tensor {
+        std.debug.assert(tensors.len > 0 and tensors.len <= 16);
+        var zbuf: [16]zml.Tensor = undefined;
+        for (tensors, 0..) |t, i| zbuf[i] = t.z;
+        const out: Tensor = .{ .z = zml.Tensor.concatenate(zbuf[0..tensors.len], ax) };
+        for (tape.active()) |t| {
+            const ids = t.allocator().alloc(tape.NodeId, tensors.len) catch @panic("OOM");
+            for (tensors, 0..) |tt, i| ids[i] = t.ref(tt);
+            t.put(out, .{ .concat = .{ .inputs = ids, .ax = ax } });
+        }
+        return out;
+    }
+
+    /// Zero-pad a single axis by `low` before and `high` after (composition).
+    pub fn padAxis(a: Tensor, ax: u3, low: i64, high: i64) Tensor {
+        var pieces: [3]Tensor = undefined;
+        var n: usize = 0;
+        if (low > 0) {
+            pieces[n] = Tensor.scalar(0, a.dtype()).broadcastTo(shapeWithDim(a, ax, low));
+            n += 1;
+        }
+        pieces[n] = a;
+        n += 1;
+        if (high > 0) {
+            pieces[n] = Tensor.scalar(0, a.dtype()).broadcastTo(shapeWithDim(a, ax, high));
+            n += 1;
+        }
+        return concat(pieces[0..n], ax);
+    }
+
+    /// Embedding row gather: table[V,D] indexed by integer indices[N] -> [N,D].
+    pub fn gatherRows(table: Tensor, indices: Tensor) Tensor {
+        std.debug.assert(table.rank() == 2);
+        std.debug.assert(indices.dtype().class() == .integer);
+        const out: Tensor = .{ .z = zml.ops.gather(table.z, &.{0}, &.{indices.z}, .{}) };
+        for (tape.active()) |t| t.put(out, .{ .gather = .{ .table = t.ref(table), .indices = t.ref(indices) } });
+        return out;
+    }
+
     /// Sum of all elements, returning a scalar.
     pub fn sumAll(a: Tensor) Tensor {
         var z = a.z;

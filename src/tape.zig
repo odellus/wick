@@ -16,6 +16,9 @@ pub const MAX_TAPES = 8;
 
 pub const Axes = struct { buf: [MAX_RANK]u3 = undefined, len: u3 = 0 };
 
+/// Shared payload for single/multi-axis keepdims reductions (max/min).
+pub const AxisReduce = struct { a: NodeId, axes: Axes };
+
 /// Elementwise unary primitives with known VJPs.
 pub const UnaryOp = enum { exp, log, sqrt, rsqrt, sin, cos, tanh, abs, sigmoid, relu, sign, erf };
 
@@ -39,6 +42,14 @@ pub const Op = union(enum) {
     /// Reduction over `axes`, keepdims (reduced axes become size 1).
     sum: struct { a: NodeId, axes: Axes },
     mean: struct { a: NodeId, axes: Axes, count: i64 },
+    max: AxisReduce,
+    min: AxisReduce,
+    softmax: struct { a: NodeId, axis: u3 },
+    /// Static slice on one axis: [start, start+len).
+    slice: struct { a: NodeId, ax: u3, start: i64, len: i64 },
+    concat: struct { inputs: []const NodeId, ax: u3 },
+    /// Row gather (embedding): table[V,D] indexed by indices[N] -> [N,D].
+    gather: struct { table: NodeId, indices: NodeId },
     reshape: NodeId,
     /// Explicit broadcast_in_dim to the node's shape.
     broadcast: NodeId,

@@ -11,12 +11,15 @@ coherent unit with `Session-Id: manipulative-poetic-beaver-of-genius`.
 - [x] Phase 2: architecture — trace-time tape + symbolic re-emission (DESIGN.md §2)
 - [x] Phase 3: vertical slice — linreg trains, loss 5.58→2.1e-4, 6 tests pass
       incl. finite-diff (2025-12-10, commits wick 15130da / zml 0016fb15)
-- [ ] Phase 4: expand AD ops. Unary: exp, log, sqrt, rsqrt, sin, cos, tanh,
-      abs, neg(done), sigmoid, relu, gelu, silu, erf. Binary/piecewise:
-      maximum, minimum, pow, clamp. Reductions: max/min over axes (keepdims),
-      softmax(axis). Structural: slice, pad, concat, gather (embedding).
+- [x] Phase 4: expand AD ops. Unary: exp, log, sqrt, rsqrt, sin, cos, tanh,
+      abs, sigmoid, relu, gelu, silu, erf, sign. Binary/piecewise: maximum,
+      minimum, pow, clamp. Reductions: maxAxis/minAxis (keepdims), softmax(axis).
+      Structural: slice1d, padAxis, concat, gatherRows (embedding).
       Criteria: per-op finite-difference gradient tests through the real ZML
       compiler; broadcast/edge cases; `bazel test @wick//:test` green.
+      (2025-12-10: 31 tests pass; commits 3ed6dee + Phase-4 structural commit)
+      Note: gather VJP uses one-hot^T@c scatter-add (O(N*V)); a dedicated
+      scatter kernel is a future optimization. pad is single-axis (padAxis).
 - [ ] Phase 5: transformations — vjp (pullback closure), jvp (forward-mode
       dual tracers), jit shape-keyed caching, vmap (batched tracers).
       Criteria: jvp vs finite-diff directional derivatives; vjp matches grad;

@@ -240,6 +240,48 @@ fn backward(t: *Tape, arg0: anytype, result: Tensor) @TypeOf(arg0) {
                 const inv_n = 1.0 / @as(f64, @floatFromInt(m.count));
                 accumulate(&cot, alloc, m.a, c.scale(inv_n).broadcastTo(a.shape()));
             },
+            .max, .min => |s| {
+                const a = t.operand(s.a);
+                const y = node.tensor;
+                const cb = c.broadcastTo(a.shape());
+                const yb = y.broadcastTo(a.shape());
+                // Route cotangent to the extremal elements; split equally on ties.
+                const mask = Tensor.fromZml(a.z.cmp(.EQ, yb.z).convert(a.dtype()));
+                const cnt = mask.sumAxis(s.axes.buf[0]).broadcastTo(a.shape());
+                accumulate(&cot, alloc, s.a, cb.mul(mask).div(cnt));
+            },
+            .softmax => |s| {
+                const y = node.tensor;
+                // ga = y * (c - sum(c*y, axis))  (keepdims sum broadcast back)
+                const cy = c.mul(y);
+                const row = cy.sumAxis(s.axis).broadcastTo(c.shape());
+                accumulate(&cot, alloc, s.a, y.mul(c.sub(row)));
+            },
+            .slice => |s| {
+                const a = t.operand(s.a);
+                const high = a.dim(s.ax) - s.start - s.len;
+                accumulate(&cot, alloc, s.a, c.padAxis(s.ax, s.start, high));
+            },
+            .concat => |cc| {
+                var off: i64 = 0;
+                for (cc.inputs) |id| {
+                    const inp = t.operand(id);
+                    const d = inp.dim(cc.ax);
+                    accumulate(&cot, alloc, id, c.slice1d(cc.ax, off, d));
+                    off += d;
+                }
+            },
+            .gather => |g| {
+                const table = t.operand(g.table);
+                const indices = t.operand(g.indices);
+                const V = table.dim(0);
+                const N = c.dim(0);
+                // scatter-add via one-hot^T @ c (duplicates accumulate in the dot).
+                const idx_b = indices.reshape(.{ N, 1 }).broadcastTo(.init(.{ N, V }, indices.dtype()));
+                const vocab = Tensor.fromZml(zml.Tensor.iota(.init(.{ N, V }, indices.dtype()), 1));
+                const onehot = Tensor.fromZml(idx_b.z.cmp(.EQ, vocab.z).convert(c.dtype()));
+                accumulate(&cot, alloc, g.table, onehot.transpose(.{ 1, 0 }).matmul(c));
+            },
             .reshape => |id| {
                 const a = t.operand(id);
                 accumulate(&cot, alloc, id, c.reshape(a.dims()));

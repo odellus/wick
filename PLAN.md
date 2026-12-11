@@ -16,11 +16,13 @@ Trajectory: 4 → 5 → 6 → 7. Phases 1–3 done (see TODO evidence).
 4.3 [x] Activations as compositions: gelu, silu, erf (reuse ZML forward formulas,
     record primitive ops so AD is automatic). Verify: finite-diff.
     (2025-12-10: tests 17-19 pass; erf primitive, gelu/silu compositions)
-4.4 Reductions: maxAxis/minAxis (keepdims) + VJP (argmax mask); softmax(axis)
-    + VJP. Verify: finite-diff; softmax rows sum to 1.
-4.5 Structural: slice, pad, concat, gather. Verify: finite-diff incl. gather
-    with repeated indices (scatter-add cotangent).
-4.6 Commit Phase 4.
+4.4 [x] Reductions: maxAxis/minAxis (keepdims) + VJP (argmax mask, tie-split);
+    softmax(axis) + closed-form VJP y*(c-sum(c*y)). Verify: finite-diff; softmax
+    rows sum to 1. (2025-12-10: tests 24-27 pass)
+4.5 [x] Structural: slice1d, padAxis (concat-of-zeros), concat, gatherRows.
+    VJPs: slice<->pad, concat->slice pieces, gather->one-hot^T@c scatter-add.
+    Verify: finite-diff incl. gather repeated indices. (2025-12-10: tests 28-31)
+4.6 [x] Commit Phase 4. (31 tests total green)
 
 ## Phase 5 — transformations
 5.1 vjp(f) returning (value, pullback). Verify: pullback(one) == grad.

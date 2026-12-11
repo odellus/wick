@@ -358,3 +358,155 @@ test "pow(x,x) grad exercises both operand VJPs + accumulation" {
     const f = struct { fn f(x: Tensor) Tensor { return x.pow(x).sumAll(); } }.f;
     try checkGrad1(f, 4, &.{ 0.5, 0.9, 1.4, 2 }, 3e-3);
 }
+
+
+// ---- Phase 4.4: axis reductions + softmax ----
+
+fn eval2(exe: *const zml.Exe, pert: anytype, platform: *const zml.Platform) !f32 {
+    const R = pert.len;
+    const C = pert[0].len;
+    var b = try bufFrom(@TypeOf(pert.*), .init(.{ R, C }, .f32), pert, platform);
+    defer b.deinit();
+    var out = try exe.eval(alloc, io(), .{b});
+    defer out.deinit();
+    return out.getValue(f32, io());
+}
+
+fn checkGrad2(comptime f: anytype, comptime R: usize, comptime C: usize, data: *const [R][C]f32, tol: f32) !void {
+    const platform = zml.testing.env();
+    const gf = struct {
+        fn g(x: Tensor) Tensor {
+            return wick.grad(f).call(.{x});
+        }
+    }.g;
+    const x_spec: zml.Tensor = .init(.{ R, C }, .f32);
+    var gexe = try wick.jit(gf).compile(alloc, io(), platform, .{x_spec}, .{});
+    defer gexe.deinit();
+    var fexe = try wick.jit(f).compile(alloc, io(), platform, .{x_spec}, .{});
+    defer fexe.deinit();
+    var xb = try bufFrom([R][C]f32, x_spec.shape(), data, platform);
+    defer xb.deinit();
+    var gb = try gexe.eval(alloc, io(), .{xb});
+    defer gb.deinit();
+    const g = try gb.getValue([R][C]f32, io());
+    const eps: f32 = 1e-3;
+    var pert: [R][C]f32 = data.*;
+    for (0..R) |i| {
+        for (0..C) |j| {
+            const orig = pert[i][j];
+            pert[i][j] = orig + eps;
+            const lp = try eval2(&fexe, &pert, platform);
+            pert[i][j] = orig - eps;
+            const lm = try eval2(&fexe, &pert, platform);
+            pert[i][j] = orig;
+            const fd = (lp - lm) / (2 * eps);
+            try std.testing.expectApproxEqAbs(fd, g[i][j], tol);
+        }
+    }
+}
+
+test "maxAxis grad routes to per-row argmax" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.maxAxis(1).sumAll(); } }.f;
+    try checkGrad2(f, 2, 3, &.{ .{ 0.1, 0.9, 0.3 }, .{ 2.0, -1.0, 0.5 } }, 2e-3);
+}
+test "minAxis grad routes to per-row argmin" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.minAxis(1).sumAll(); } }.f;
+    try checkGrad2(f, 2, 3, &.{ .{ 0.1, 0.9, 0.3 }, .{ 2.0, -1.0, 0.5 } }, 2e-3);
+}
+test "softmax grad (sum of squares)" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.softmax(1).square().sumAll(); } }.f;
+    try checkGrad2(f, 2, 3, &.{ .{ 0.1, 0.9, 0.3 }, .{ 2.0, -1.0, 0.5 } }, 2e-3);
+}
+test "softmax forward rows sum to 1" {
+    const platform = zml.testing.env();
+    const f = struct { fn f(x: Tensor) Tensor { return x.softmax(1); } }.f;
+    const x_spec: zml.Tensor = .init(.{ 2, 3 }, .f32);
+    var exe = try wick.jit(f).compile(alloc, io(), platform, .{x_spec}, .{});
+    defer exe.deinit();
+    const data = [2][3]f32{ .{ 0.1, 0.9, 0.3 }, .{ 2.0, -1.0, 0.5 } };
+    var xb = try bufFrom([2][3]f32, x_spec.shape(), &data, platform);
+    defer xb.deinit();
+    var out = try exe.eval(alloc, io(), .{xb});
+    defer out.deinit();
+    const s = try out.getValue([2][3]f32, io());
+    for (s) |row| {
+        var sum: f32 = 0;
+        for (row) |v| {
+            try std.testing.expect(v >= 0 and v <= 1);
+            sum += v;
+        }
+        try std.testing.expectApproxEqAbs(@as(f32, 1), sum, 1e-5);
+    }
+}
+
+
+// ---- Phase 4.5: structural ops ----
+
+test "slice1d grad is zero outside the window" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.slice1d(0, 1, 3).sumAll(); } }.f;
+    try checkGrad1(f, 5, &.{ 0.2, -0.4, 0.6, -0.8, 1.0 }, 2e-3);
+}
+test "concat grad accumulates across pieces" {
+    const f = struct {
+        fn f(x: Tensor) Tensor {
+            return Tensor.concat(&.{ x, x.square() }, 0).sumAll();
+        }
+    }.f;
+    try checkGrad1(f, 3, &.{ 0.5, -1.0, 1.5 }, 2e-3);
+}
+test "padAxis grad ignores padded zeros" {
+    const f = struct { fn f(x: Tensor) Tensor { return x.padAxis(0, 1, 2).square().sumAll(); } }.f;
+    try checkGrad1(f, 3, &.{ 0.5, -1.0, 1.5 }, 2e-3);
+}
+
+fn evalG(exe: *const zml.Exe, td: *const [4][2]f32, idx: *const [4]i32, platform: *const zml.Platform) !f32 {
+    var tb = try bufFrom([4][2]f32, .init(.{ 4, 2 }, .f32), td, platform);
+    defer tb.deinit();
+    var ib = try bufFrom([4]i32, .init(.{4}, .i32), idx, platform);
+    defer ib.deinit();
+    var out = try exe.eval(alloc, io(), .{ tb, ib });
+    defer out.deinit();
+    return out.getValue(f32, io());
+}
+
+test "gatherRows grad scatter-add with repeated indices" {
+    const platform = zml.testing.env();
+    const f = struct {
+        fn f(table: Tensor, idx: Tensor) Tensor {
+            return table.gatherRows(idx).square().sumAll();
+        }
+    }.f;
+    const gf = struct {
+        fn g(table: Tensor, idx: Tensor) Tensor {
+            return wick.grad(f).call(.{ table, idx });
+        }
+    }.g;
+    const t_spec: zml.Tensor = .init(.{ 4, 2 }, .f32);
+    const i_spec: zml.Tensor = .init(.{4}, .i32);
+    var exe = try wick.jit(gf).compile(alloc, io(), platform, .{ t_spec, i_spec }, .{});
+    defer exe.deinit();
+    var fexe = try wick.jit(f).compile(alloc, io(), platform, .{ t_spec, i_spec }, .{});
+    defer fexe.deinit();
+    const idx_data = [4]i32{ 0, 2, 2, 1 };
+    var ib = try bufFrom([4]i32, i_spec.shape(), &idx_data, platform);
+    defer ib.deinit();
+    var td: [4][2]f32 = .{ .{ 0.3, -0.7 }, .{ 1.1, 0.2 }, .{ -0.5, 0.9 }, .{ 0.6, -1.2 } };
+    var tb = try bufFrom([4][2]f32, t_spec.shape(), &td, platform);
+    defer tb.deinit();
+    var gb = try exe.eval(alloc, io(), .{ tb, ib });
+    defer gb.deinit();
+    const g = try gb.getValue([4][2]f32, io());
+    const eps: f32 = 1e-3;
+    for (0..4) |i| {
+        for (0..2) |j| {
+            const orig = td[i][j];
+            td[i][j] = orig + eps;
+            const lp = try evalG(&fexe, &td, &idx_data, platform);
+            td[i][j] = orig - eps;
+            const lm = try evalG(&fexe, &td, &idx_data, platform);
+            td[i][j] = orig;
+            const fd = (lp - lm) / (2 * eps);
+            try std.testing.expectApproxEqAbs(fd, g[i][j], 2e-3);
+        }
+    }
+}
