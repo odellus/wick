@@ -559,6 +559,37 @@ decode loop.
   GREEDY32 stream — the same gate as the bench, so the server inherits the
   verified numerics.
 
+## 10. Quantized weight leaves QW (sprint 10.7)
+
+`QW{q: Tensor, s: ?Tensor, red: u3, rep: i64}` is a weight leaf that stores i8
+values plus f16 scales and dequantizes in-graph:
+
+```
+dequant = q.convert(f16).mul( scales.broadcastTo(q.shape) )
+```
+
+`s == null` is the identity (plain f16/f32 weight), so the f16 path and the f32
+parity tests are untouched. `dense(x, w: anytype)` comptime-dispatches a QW to
+`dense(x, w.dequant())`; the MoE decode path gathers only the top-k experts'
+i8 rows (`gatherExpert`) and dequantizes just those. Because QW is an ordinary
+struct of `Tensor`/`?Tensor` leaves, **param-tree reflection, `wick.lower`,
+`BufTree`/`uploadTree`, and exe arg-flattening handle it with no special
+casing** — a `{q,s}` leaf flattens to two device buffers automatically.
+
+Scales are per-output-channel (`s.dim(red)==1`, a plain broadcast) or group-wise
+(`s.repeatInterleave(red, rep)`). The loader's `finishQW` quantizes the f16
+Wick-layout bytes at load (max-abs per group, round-to-nearest i8), emitting q
+then s in declaration order.
+
+**The lesson (BENCH §10):** XLA fuses a per-channel scale broadcast into the
+gemm operand load, but a group-wise `repeatInterleave` (reshape→broadcast→
+reshape) breaks that fusion and materializes a full f16 temp. So i8 only pays
+off where the dequant fuses (dense per-channel gemms); on the routed-expert
+gather→bmm path, quality-preserving group-wise i8 is *slower* than f16, and
+fast per-channel i8 loses quality. Quantization granularity is a fusion
+question on this backend, not just a precision question.
+
+
 
 
 

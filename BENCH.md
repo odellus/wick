@@ -327,6 +327,61 @@ export LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib ZML_AUTOTUNE_CACHE_DIR=$HOME/.cache/z
 ./bazel-bin/external/wick+/examples/i8_probe
 ```
 
+## 10. i8 integration — measured quality/speed tradeoff (sprint 10.7)
+
+`QW{q:Tensor, s:?Tensor, red, rep}` weight leaves are implemented end-to-end:
+`dense`/MoE dispatch dequantize in-graph, the loader quantizes at load
+(`WICK_I8=1`), and param-tree reflection / arg-flattening / `uploadTree` handle
+the `{q,s}` struct with no zml changes. `s=null` is the identity path, so the
+f16 server and all **71/71 f32 parity tests are unchanged** (f16 selftest still
+reproduces GREEDY32 bit-exact, 1001 buffers).
+
+Quantization error of the routed gate experts (blk.0, vs the f16/q4_K weights),
+relative RMS, measured host-side with gguf-py:
+
+| granularity | rel RMS error |
+|---|---|
+| per-output-channel (reduce H=2048) | 1.21% |
+| group-128 | 0.68% |
+| group-64 | 0.49% |
+| group-32 | 0.15% |
+
+Percentile-clipping the per-channel scale makes it *worse* (the outliers carry
+real energy); max-abs is already optimal per-channel.
+
+Measured on coast-after-3 ROCm, France prompt, T=2 MTP spec, 32 tokens:
+
+| config | tok/s | Paris logit | greedy stream |
+|---|---|---|---|
+| f16 (baseline) | 20.68 | 17.149 | GREEDY32 bit-exact |
+| i8 per-channel | 23.41 | 17.125 | diverges @tok 12, **wrong facts** (Italy→Berlin) |
+| i8 group-64 | 19.99 | 17.141 | correct capitals (25 tok), late argmax flip |
+
+**Root cause of the tradeoff:** XLA fuses a *per-channel* scale broadcast into
+the gemm operand load (the §9 probe), but *group-wise* scales need
+`repeatInterleave` (reshape→broadcast→reshape), which **breaks dot-operand
+fusion and materializes a full f16 copy**. For lm_head that temp is ~1 GB:
+group-64 head=22 ms vs f16 ~5 ms; the MTP draft doubles (7.5→14.6 ms/cycle).
+Group-64 per-cycle: draft 14.6, verify 77.6 (layers2 59.9), catchup 1.9 ms.
+Per-channel fuses (fast) but 1.2% error flips discrete expert routing → factual
+errors; group-wise preserves quality but the unfused dequant costs more than the
+i8 traffic saves.
+
+**Conclusion:** requantizing the q4_K routed experts to i8 is *not* a speed win
+on the ZML/ROCm gather→bmm path with quality preserved — the projected 28–32
+tok/s assumed fusion that the batched-gather dequant does not get. `WICK_I8` is
+kept as an opt-in experiment (group-64 default, quality-correct); the f16 spec
+path (20.68 tok/s) remains the quality baseline. The GREEDY32 gate is
+prefix-24 in i8 mode (quantization legitimately flips late greedy argmaxes) and
+full bit-exact in f16. Beating llama.cpp CPU 24.8 needs a lever that does not
+rely on unfused group dequant (deeper spec chain, or native quantized gemm).
+
+```
+cd zml && ./bazel.sh build @wick//examples:qwen4_35b --@zml//platforms:rocm=true
+export LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib ZML_AUTOTUNE_CACHE_DIR=$HOME/.cache/zml_autotune
+WICK_I8=1 WICK_SPEC=1 ./bazel-bin/external/wick+/examples/qwen4_35b   # group-64
+```
+
 ## Takeaways
 
 * **Correctness:** Wick's Qwen4 matches an independent torch implementation to

@@ -491,6 +491,8 @@ const Loader = struct {
     rawbuf: []u8,
     total_bytes: usize = 0,
     total_params: usize = 0,
+    i8: bool = false,
+    qgroup: usize = 64,
 
     fn find(self: *Loader, name: []const u8) Info {
         for (self.files) |f| {
@@ -555,6 +557,100 @@ const Loader = struct {
         return bytes;
     }
 
+    /// Finish a weight built as f16 bytes in Wick layout: emit a plain f16
+    /// Tensor (QW with s=null) or, when i8 is set, quantize per output channel
+    /// (reducing axis `red`) into i8 q + f16 scales. Emits q then s, matching
+    /// QW declaration order so uploadTree consumes them correctly.
+    fn finishQW(self: *Loader, shape: zml.Shape, bytes: []u8, red: usize, group: usize) !q4.QW {
+        if (!self.i8) return .{ .q = try self.emit(shape, bytes), .s = null };
+        const rank = shape.rank();
+        const R: usize = @intCast(shape.dim(red));
+        const count = shape.count();
+        const SC = count / group;
+        var qd: [8]i64 = undefined;
+        var sd: [8]i64 = undefined;
+        var qs: [8]usize = undefined;
+        var ss: [8]usize = undefined;
+        for (0..rank) |i| {
+            qd[i] = shape.dim(i);
+            sd[i] = if (i == red) @intCast(R / group) else qd[i];
+        }
+        var acc: usize = 1;
+        var i = rank;
+        while (i > 0) {
+            i -= 1;
+            qs[i] = acc;
+            acc *= @intCast(qd[i]);
+        }
+        acc = 1;
+        i = rank;
+        while (i > 0) {
+            i -= 1;
+            ss[i] = acc;
+            acc *= @intCast(sd[i]);
+        }
+        const redstride = qs[red];
+        const groupstride = group * redstride;
+        const maxabs = try self.alloc.alloc(f32, SC);
+        defer self.alloc.free(maxabs);
+        const Ctx = struct { bytes: []const u8, maxabs: []f32, qs: [8]usize, ss: [8]usize, sd: [8]i64, rank: usize, red: usize, redstride: usize, groupstride: usize, group: usize };
+        const W = struct {
+            fn f(c: Ctx, lo: usize, hi: usize) void {
+                for (lo..hi) |si| {
+                    var b: usize = 0;
+                    for (0..c.rank) |d| {
+                        const coord = (si / c.ss[d]) % @as(usize, @intCast(c.sd[d]));
+                        b += coord * (if (d == c.red) c.groupstride else c.qs[d]);
+                    }
+                    var m: f32 = 0;
+                    for (0..c.group) |r| {
+                        const off = (b + r * c.redstride) * 2;
+                        const h: f16 = @bitCast(std.mem.readInt(u16, c.bytes[off..][0..2], .little));
+                        const a = @abs(@as(f32, h));
+                        if (a > m) m = a;
+                    }
+                    c.maxabs[si] = m;
+                }
+            }
+        };
+        parallelChunks(Ctx, .{ .bytes = bytes, .maxabs = maxabs, .qs = qs, .ss = ss, .sd = sd, .rank = rank, .red = red, .redstride = redstride, .groupstride = groupstride, .group = group }, SC, 1, W.f);
+        const s_bytes = try self.alloc.alloc(u8, SC * 2);
+        const q_bytes = try self.alloc.alloc(u8, count);
+        for (0..SC) |si| {
+            var sc = maxabs[si] / 127.0;
+            if (sc == 0) sc = 1.0;
+            const hs: f16 = @floatCast(sc);
+            std.mem.writeInt(u16, s_bytes[si * 2 ..][0..2], @bitCast(hs), .little);
+        }
+        const Ctx2 = struct { bytes: []const u8, s_bytes: []const u8, q_bytes: []u8, qs: [8]usize, ss: [8]usize, sd: [8]i64, rank: usize, red: usize, redstride: usize, groupstride: usize, group: usize };
+        const W2 = struct {
+            fn f(c: Ctx2, lo: usize, hi: usize) void {
+                for (lo..hi) |si| {
+                    var b: usize = 0;
+                    for (0..c.rank) |d| {
+                        const coord = (si / c.ss[d]) % @as(usize, @intCast(c.sd[d]));
+                        b += coord * (if (d == c.red) c.groupstride else c.qs[d]);
+                    }
+                    const hs: f16 = @bitCast(std.mem.readInt(u16, c.s_bytes[si * 2 ..][0..2], .little));
+                    const inv = 1.0 / @as(f32, hs);
+                    for (0..c.group) |r| {
+                        const idx = b + r * c.redstride;
+                        const h: f16 = @bitCast(std.mem.readInt(u16, c.bytes[idx * 2 ..][0..2], .little));
+                        var v = @round(@as(f32, h) * inv);
+                        if (v > 127) v = 127;
+                        if (v < -127) v = -127;
+                        c.q_bytes[idx] = @bitCast(@as(i8, @intFromFloat(v)));
+                    }
+                }
+            }
+        };
+        parallelChunks(Ctx2, .{ .bytes = bytes, .s_bytes = s_bytes, .q_bytes = q_bytes, .qs = qs, .ss = ss, .sd = sd, .rank = rank, .red = red, .redstride = redstride, .groupstride = groupstride, .group = group }, SC, 1, W2.f);
+        self.alloc.free(bytes);
+        const q = try self.emit(.init(qd[0..rank], .i8), q_bytes);
+        const s = try self.emit(.init(sd[0..rank], .f16), s_bytes);
+        return .{ .q = q, .s = s, .red = @intCast(red), .rep = @intCast(group) };
+    }
+
     /// 1D / already-Wick-layout tensor (embed, conv1d, norms, biases).
     fn direct(self: *Loader, name: []const u8, shape: zml.Shape) !Tensor {
         const data = self.deq(name);
@@ -579,8 +675,18 @@ const Loader = struct {
         return self.t2part(name, in, out, 0, out);
     }
 
+    /// lm_head as a QW weight (per-output-channel i8 when enabled).
+    fn t2qw(self: *Loader, name: []const u8, in: i64, out: i64) !q4.QW {
+        return self.finishQW(.init(.{ in, out }, .f16), try self.t2partBytes(name, in, out, 0, out), 0, self.qgroup);
+    }
+
     /// Transpose rows [off..off+rows) of a fused GGUF (in, out_total) tensor.
     fn t2part(self: *Loader, name: []const u8, in: i64, out_total: i64, off: i64, rows: i64) !Tensor {
+        return self.emit(.init(.{ in, rows }, .f16), try self.t2partBytes(name, in, out_total, off, rows));
+    }
+
+    /// Transposed f16 bytes in Wick [in, rows] layout, without emitting.
+    fn t2partBytes(self: *Loader, name: []const u8, in: i64, out_total: i64, off: i64, rows: i64) ![]u8 {
         const info = self.find(name);
         std.debug.assert(info.dims.len == 2 and info.dims[0] == in and info.dims[1] == out_total);
         const data = self.deq(name);
@@ -598,7 +704,7 @@ const Loader = struct {
             }
         };
         parallelChunks(Ctx, .{ .data = data, .bytes = bytes, .in = in, .off = off, .rows = rows }, @intCast(in), 1, W.f);
-        return self.emit(.init(.{ in, rows }, .f16), bytes);
+        return bytes;
     }
 
     /// Concat two transposed 2D tensors along the output axis (indexer q|k).
@@ -632,7 +738,7 @@ const Loader = struct {
     }
 
     /// Fused gate|up experts: GGUF (H, I, E) each -> Wick [E, H, 2I].
-    fn expertsGU(self: *Loader, ng: []const u8, nu: []const u8, E: i64, H: i64, I: i64) !Tensor {
+    fn expertsGU(self: *Loader, ng: []const u8, nu: []const u8, E: i64, H: i64, I: i64) !q4.QW {
         const n: usize = @intCast(E * H * I);
         const dg = self.deq(ng);
         const bg = try self.castF16(dg[0..n]);
@@ -667,11 +773,11 @@ const Loader = struct {
             }
         };
         parallelChunks(Ctx, .{ .bg = bg, .bu = bu, .bytes = bytes, .h = @intCast(H), .i = @intCast(I) }, @intCast(E), 1, W.f);
-        return self.emit(.init(.{ E, H, 2 * I }, .f16), bytes);
+        return self.finishQW(.init(.{ E, H, 2 * I }, .f16), bytes, 1, self.qgroup);
     }
 
     /// Down experts: GGUF (I, H, E) -> Wick [E, I, H].
-    fn expertsDown(self: *Loader, name: []const u8, E: i64, I: i64, H: i64) !Tensor {
+    fn expertsDown(self: *Loader, name: []const u8, E: i64, I: i64, H: i64) !q4.QW {
         const data = self.deq(name);
         const bytes = try self.alloc.alloc(u8, data.len * 2);
         const Ctx = struct { data: []const f32, bytes: []u8, h: usize, i: usize };
@@ -699,12 +805,12 @@ const Loader = struct {
             }
         };
         parallelChunks(Ctx, .{ .data = data, .bytes = bytes, .h = @intCast(H), .i = @intCast(I) }, @intCast(E), 1, W.f);
-        return self.emit(.init(.{ E, I, H }, .f16), bytes);
+        return self.finishQW(.init(.{ E, I, H }, .f16), bytes, 1, self.qgroup);
     }
 };
 
 /// Load a full Qwen4-35B-A3B from GGUF shards (skips PLE / MTP / n-gram).
-pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg: q4.Config) !Loaded {
+pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg: q4.Config, use_i8: bool) !Loaded {
     const H = cfg.hidden_size;
     const V = cfg.vocab_size;
     const E = cfg.num_experts;
@@ -730,6 +836,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
         .alloc = alloc,
         .io = io,
         .files = files,
+        .i8 = use_i8,
         .scratch = try alloc.alloc(f32, @intCast(V * H)),
         .rawbuf = try alloc.alloc(u8, @intCast(@divTrunc(V * H, 32) * 34 + 4096)),
     };
@@ -812,7 +919,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
         .mix_up = try ld.t2("output_hc_up.weight", lr, hc * H),
         .inject_w = null,
     };
-    m.lm_head = try ld.t2("output.weight", H, V);
+    m.lm_head = try ld.t2qw("output.weight", H, V);
 
     // PLE (per-layer n-gram embeddings): present only in some checkpoints.
     // Emitted AFTER the Model leaves so uploadTree(Model) then uploadTree(Ple)

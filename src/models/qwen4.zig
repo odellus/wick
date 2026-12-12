@@ -86,8 +86,38 @@ fn dimsCopy(t: Tensor) [MAX_RANK]i64 {
     return d;
 }
 
-/// x[..., In] @ w[In, Out] -> [..., Out] (flatten leading dims).
-pub fn dense(x: Tensor, w: Tensor) Tensor {
+/// Quantized weight leaf: i8 values `q` + per-channel f16 scales `s`,
+/// dequantized in-graph. XLA fuses the convert+scale into the gemm operand
+/// load, halving weight traffic with correct f16 accumulate (see i8_probe).
+/// `s == null` => `q` is a plain f16/f32 weight; dequant is the identity
+/// (f32 parity tests and the non-i8 path).
+pub const QW = struct {
+    q: Tensor,
+    s: ?Tensor,
+    red: u3 = 0, // axis along which group scales repeat
+    rep: i64 = 1, // quantization group size (elements per scale)
+
+    pub fn dequant(self: QW) Tensor {
+        const s = self.s orelse return self.q;
+        if (self.q.dtype() != .i8) return self.q;
+        // per-channel scale (s.dim(red)==1) broadcasts; group-wise scales
+        // repeat-interleave along red. Both fuse into the gemm operand load.
+        const sf = if (s.dim(self.red) == 1) s else s.repeatInterleave(self.red, self.rep);
+        return self.q.convert(.f16).mul(sf.broadcastTo(self.q.shape()));
+    }
+};
+
+/// x[..., In] @ w[In, Out] -> [..., Out]. Accepts a plain Tensor or a QW
+/// (dequantized first).
+pub fn dense(x: Tensor, w: anytype) Tensor {
+    if (@TypeOf(w) == QW) {
+        return dense(x, w.dequant());
+    } else {
+        return denseT(x, w);
+    }
+}
+
+fn denseT(x: Tensor, w: Tensor) Tensor {
     const in = x.dim(x.rank() - 1);
     const n: i64 = @intCast(@divExact(x.count(), @as(usize, @intCast(in))));
     // Mixed precision: run the gemm in the weight's dtype (f16 resident weights,
@@ -766,10 +796,23 @@ pub const QSA = struct {
 
 // ---- Mixture of Experts ----
 
+/// Gather the top-k selected experts' rows from a QW weight. q [E,M,C] ->
+/// [k,M,C]; s [E,1,C] -> [k,1,C] (null stays null). i8 gather halves the
+/// expert weight traffic; dequant happens after, on just the k gathered rows.
+fn gatherExpert(w: QW, idx: Tensor, E: i64, M: i64, C: i64) QW {
+    const k = idx.dim(0);
+    const q = w.q.reshape(.{ E, M * C }).gatherRows(idx).reshape(.{ k, M, C });
+    const s = if (w.s) |sv| blk: {
+        const sm = sv.dim(1);
+        break :blk sv.reshape(.{ E, sm * C }).gatherRows(idx).reshape(.{ k, sm, C });
+    } else null;
+    return .{ .q = q, .s = s, .red = w.red, .rep = w.rep };
+}
+
 pub const MoE = struct {
     router_w: Tensor, // [H, E]
-    gate_up: Tensor, // [E, H, 2I]
-    down: Tensor, // [E, I, H]
+    gate_up: QW, // q [E, H, 2I], s [E, 1, 2I]
+    down: QW, // q [E, I, H], s [E, 1, H]
     shared_gate: Tensor, // [H, I_shared]
     shared_up: Tensor,
     shared_down: Tensor, // [I_shared, H]
@@ -795,9 +838,9 @@ pub const MoE = struct {
 
         // Dense expert compute: all experts on all tokens, then route.
         const xe = flat.reshape(.{ 1, N, H }).broadcastTo(.init(.{ E, N, H }, x.dtype()));
-        const gu = bmmNd(xe, self.gate_up); // [E,N,2I]
+        const gu = bmmNd(xe, self.gate_up.dequant()); // [E,N,2I]
         const act = gu.slice1d(2, 0, I).silu().mul(gu.slice1d(2, I, I));
-        const eo = bmmNd(act, self.down); // [E,N,H]
+        const eo = bmmNd(act, self.down.dequant()); // [E,N,H]
         const routed = eo.mul(route.transpose(.{ 1, 0 }).reshape(.{ E, N, 1 })).sumAxis(0).reshape(.{ N, H });
 
         const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
@@ -821,8 +864,8 @@ pub const MoE = struct {
         var w = tk.values; // [1,k]
         if (cfg.norm_topk_prob) w = w.div(w.sumAxis(1).broadcastTo(w.shape()));
         const idx = tk.indices.reshape(.{k}); // [k] i32
-        const gu = self.gate_up.reshape(.{ E, H * 2 * I }).gatherRows(idx).reshape(.{ k, H, 2 * I });
-        const dn = self.down.reshape(.{ E, I * H }).gatherRows(idx).reshape(.{ k, I, H });
+        const gu = gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant(); // [k,H,2I]
+        const dn = gatherExpert(self.down, idx, E, I, H).dequant(); // [k,I,H]
         const xe = flat.reshape(.{ 1, 1, H }).broadcastTo(.init(.{ k, 1, H }, x.dtype()));
         const g = bmmNd(xe, gu); // [k,1,2I]
         const act = g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
@@ -850,8 +893,8 @@ pub const MoE = struct {
         var w = tk.values; // [T,k]
         if (cfg.norm_topk_prob) w = w.div(w.sumAxis(1).broadcastTo(w.shape()));
         const idx = tk.indices.reshape(.{Tk}); // [T*k] i32
-        const gu = self.gate_up.reshape(.{ E, H * 2 * I }).gatherRows(idx).reshape(.{ Tk, H, 2 * I });
-        const dn = self.down.reshape(.{ E, I * H }).gatherRows(idx).reshape(.{ Tk, I, H });
+        const gu = gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant(); // [Tk,H,2I]
+        const dn = gatherExpert(self.down, idx, E, I, H).dequant(); // [Tk,I,H]
         const xe = flat.reshape(.{ T, 1, 1, H }).broadcastTo(.init(.{ T, k, 1, H }, x.dtype())).reshape(.{ Tk, 1, H });
         const g = bmmNd(xe, gu); // [Tk,1,2I]
         const act = g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
@@ -1037,7 +1080,7 @@ pub const Mtp = struct {
         return .{ .h_next = h_next, .st = r.st };
     }
 
-    pub fn step(self: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor, lm_head: Tensor, cfg: Config) struct { logits: Tensor, h_next: Tensor, st: FullState } {
+    pub fn step(self: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor, lm_head: QW, cfg: Config) struct { logits: Tensor, h_next: Tensor, st: FullState } {
         const t = self.trunk(emb, h_prev, st, cos, sin, pos, cfg);
         const cur = self.head.mix(t.h_next, cfg);
         const logits = dense(cur.reshape(.{ 1, cfg.hidden_size }), lm_head);
@@ -1057,7 +1100,7 @@ pub fn MtpCatchF(comptime cfg: Config) type {
 
 pub fn MtpStep(comptime cfg: Config) type {
     return struct {
-        pub fn f(mtp: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor, lm_head: Tensor) struct { logits: Tensor, h_next: Tensor, st: FullState } {
+        pub fn f(mtp: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor, lm_head: QW) struct { logits: Tensor, h_next: Tensor, st: FullState } {
             const r = mtp.step(emb, h_prev, st, cos, sin, pos, lm_head, cfg);
             return .{ .logits = r.logits, .h_next = r.h_next, .st = r.st };
         }
@@ -1090,7 +1133,7 @@ pub const Model = struct {
     embed: Tensor, // [V, H]
     layers: []const Layer,
     final_mix: GatedResidual,
-    lm_head: Tensor, // [H, V]
+    lm_head: QW, // q [H, V], s [1, V]
 
     /// ids[T] (i32) -> hidden[T, H]. The frozen backbone up to (but not
     /// including) the lm_head projection. Split out so an adapter (e.g. LoRA)
@@ -1141,7 +1184,7 @@ pub const Model = struct {
     }
     pub fn HeadF(comptime cfg: Config) type {
         return struct {
-            pub fn f(final_mix: GatedResidual, lm_head: Tensor, hyper: Tensor) Tensor {
+            pub fn f(final_mix: GatedResidual, lm_head: QW, hyper: Tensor) Tensor {
                 const T = hyper.dim(1);
                 const h = final_mix.mix(hyper, cfg);
                 return dense(h.reshape(.{ T, cfg.hidden_size }), lm_head);
@@ -1400,8 +1443,8 @@ pub fn initMoE(rnd: std.Random, cfg: Config) MoE {
     const Is = cfg.shared_expert_intermediate_size;
     return .{
         .router_w = randTensor(rnd, &.{ H, E }, 0.02),
-        .gate_up = randTensor(rnd, &.{ E, H, 2 * I }, 0.02),
-        .down = randTensor(rnd, &.{ E, I, H }, 0.02),
+        .gate_up = .{ .q = randTensor(rnd, &.{ E, H, 2 * I }, 0.02), .s = null },
+        .down = .{ .q = randTensor(rnd, &.{ E, I, H }, 0.02), .s = null },
         .shared_gate = randTensor(rnd, &.{ H, Is }, 0.02),
         .shared_up = randTensor(rnd, &.{ H, Is }, 0.02),
         .shared_down = randTensor(rnd, &.{ Is, H }, 0.02),
@@ -1474,7 +1517,7 @@ pub fn init(alloc: std.mem.Allocator, cfg: Config, rnd: std.Random) Model {
         .embed = randTensor(rnd, &.{ cfg.vocab_size, cfg.hidden_size }, 0.02),
         .layers = layers,
         .final_mix = initGatedResidual(rnd, cfg, false),
-        .lm_head = randTensor(rnd, &.{ cfg.hidden_size, cfg.vocab_size }, 0.02),
+        .lm_head = .{ .q = randTensor(rnd, &.{ cfg.hidden_size, cfg.vocab_size }, 0.02), .s = null },
     };
 }
 
