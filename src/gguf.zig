@@ -492,7 +492,6 @@ const Loader = struct {
     total_bytes: usize = 0,
     total_params: usize = 0,
     i8: bool = false,
-    qgroup: usize = 64,
 
     fn find(self: *Loader, name: []const u8) Info {
         for (self.files) |f| {
@@ -671,17 +670,30 @@ const Loader = struct {
     }
 
     /// 2D transpose: GGUF (in, out) row-major [out, in] -> Wick [in, out].
-    fn t2(self: *Loader, name: []const u8, in: i64, out: i64) !Tensor {
+    fn t2(self: *Loader, name: []const u8, in: i64, out: i64) !q4.QW {
         return self.t2part(name, in, out, 0, out);
     }
 
-    /// lm_head as a QW weight (per-output-channel i8 when enabled).
-    fn t2qw(self: *Loader, name: []const u8, in: i64, out: i64) !q4.QW {
-        return self.finishQW(.init(.{ in, out }, .f16), try self.t2partBytes(name, in, out, 0, out), 0, self.qgroup);
+    /// Plain f16 Tensor transpose (weights that stay unquantized: router, PLE).
+    fn t2t(self: *Loader, name: []const u8, in: i64, out: i64) !Tensor {
+        return self.emit(.init(.{ in, out }, .f16), try self.t2partBytes(name, in, out, 0, out));
     }
 
     /// Transpose rows [off..off+rows) of a fused GGUF (in, out_total) tensor.
-    fn t2part(self: *Loader, name: []const u8, in: i64, out_total: i64, off: i64, rows: i64) !Tensor {
+    fn t2part(self: *Loader, name: []const u8, in: i64, out_total: i64, off: i64, rows: i64) !q4.QW {
+        // Dense projections stay f16: per-channel i8 requant of q4_K flips
+        // greedy argmax (BENCH §10, 10.8b gate failure). QW{s=null} = identity.
+        return .{ .q = try self.emit(.init(.{ in, rows }, .f16), try self.t2partBytes(name, in, out_total, off, rows)), .s = null };
+    }
+
+    /// Quantizing full transpose (lm_head only: per-channel i8 is bit-exact
+    /// on GREEDY32 and saves ~0.5GB, speed-neutral).
+    fn t2q(self: *Loader, name: []const u8, in: i64, out: i64) !q4.QW {
+        return self.finishQW(.init(.{ in, out }, .f16), try self.t2partBytes(name, in, out, 0, out), 0, @intCast(in));
+    }
+
+    /// Plain f16 Tensor partial transpose (inject_w stays unquantized).
+    fn t2partT(self: *Loader, name: []const u8, in: i64, out_total: i64, off: i64, rows: i64) !Tensor {
         return self.emit(.init(.{ in, rows }, .f16), try self.t2partBytes(name, in, out_total, off, rows));
     }
 
@@ -708,7 +720,11 @@ const Loader = struct {
     }
 
     /// Concat two transposed 2D tensors along the output axis (indexer q|k).
-    fn t2cat(self: *Loader, na: []const u8, nb: []const u8, in: i64, oa: i64, ob: i64) !Tensor {
+    fn t2cat(self: *Loader, na: []const u8, nb: []const u8, in: i64, oa: i64, ob: i64) !q4.QW {
+        return .{ .q = try self.emit(.init(.{ in, oa + ob }, .f16), try self.t2catBytes(na, nb, in, oa, ob)), .s = null };
+    }
+
+    fn t2catBytes(self: *Loader, na: []const u8, nb: []const u8, in: i64, oa: i64, ob: i64) ![]u8 {
         const da = self.deq(na);
         const ba = try self.castF16Transpose(da, in, oa);
         const db = self.deq(nb);
@@ -722,7 +738,7 @@ const Loader = struct {
             @memcpy(bytes[i * row * 2 ..][0..@intCast(oa * 2)], ba[i * @as(usize, @intCast(oa)) * 2 ..][0..@intCast(oa * 2)]);
             @memcpy(bytes[(i * row + @as(usize, @intCast(oa))) * 2 ..][0..@intCast(ob * 2)], bb[i * @as(usize, @intCast(ob)) * 2 ..][0..@intCast(ob * 2)]);
         }
-        return self.emit(.init(.{ in, out }, .f16), bytes);
+        return bytes;
     }
 
     fn castF16Transpose(self: *Loader, data: []const f32, in: i64, out: i64) ![]u8 {
@@ -773,7 +789,7 @@ const Loader = struct {
             }
         };
         parallelChunks(Ctx, .{ .bg = bg, .bu = bu, .bytes = bytes, .h = @intCast(H), .i = @intCast(I) }, @intCast(E), 1, W.f);
-        return self.finishQW(.init(.{ E, H, 2 * I }, .f16), bytes, 1, self.qgroup);
+        return .{ .q = try self.emit(.init(.{ E, H, 2 * I }, .f16), bytes), .s = null };
     }
 
     /// Down experts: GGUF (I, H, E) -> Wick [E, I, H].
@@ -805,7 +821,7 @@ const Loader = struct {
             }
         };
         parallelChunks(Ctx, .{ .data = data, .bytes = bytes, .h = @intCast(H), .i = @intCast(I) }, @intCast(E), 1, W.f);
-        return self.finishQW(.init(.{ E, I, H }, .f16), bytes, 1, self.qgroup);
+        return .{ .q = try self.emit(.init(.{ E, I, H }, .f16), bytes), .s = null };
     }
 };
 
@@ -890,7 +906,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
             } };
         }
         layer.moe = .{
-            .router_w = try ld.t2(N(&nb2, p, "ffn_gate_inp.weight"), H, E),
+            .router_w = try ld.t2t(N(&nb2, p, "ffn_gate_inp.weight"), H, E),
             .gate_up = try ld.expertsGU(N(&nb2, p, "ffn_gate_exps.weight"), N(&nb3, p, "ffn_up_exps.weight"), E, H, I),
             .down = try ld.expertsDown(N(&nb2, p, "ffn_down_exps.weight"), E, I, H),
             .shared_gate = try ld.t2(N(&nb2, p, "ffn_gate_shexp.weight"), H, Is),
@@ -902,13 +918,13 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
             .norm_w = try ld.direct(N(&nb2, p, "hc_attn_norm.weight"), .init(.{hc * H}, .f16)),
             .mix_down = try ld.t2part(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, 0, lr),
             .mix_up = try ld.t2(N(&nb2, p, "hc_attn_up.weight"), lr, hc * H),
-            .inject_w = try ld.t2part(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, lr, hc),
+            .inject_w = try ld.t2partT(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, lr, hc),
         };
         layer.mlp_hc = .{
             .norm_w = try ld.direct(N(&nb2, p, "hc_ffn_norm.weight"), .init(.{hc * H}, .f16)),
             .mix_down = try ld.t2part(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, 0, lr),
             .mix_up = try ld.t2(N(&nb2, p, "hc_ffn_up.weight"), lr, hc * H),
-            .inject_w = try ld.t2part(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, lr, hc),
+            .inject_w = try ld.t2partT(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, lr, hc),
         };
         if (li % 10 == 0) log.info("loaded layer {d}/{d} ({d:.1} GB f16 so far)", .{ li, cfg.num_layers, @as(f64, @floatFromInt(ld.total_bytes)) / 1e9 });
     }
@@ -919,7 +935,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
         .mix_up = try ld.t2("output_hc_up.weight", lr, hc * H),
         .inject_w = null,
     };
-    m.lm_head = try ld.t2qw("output.weight", H, V);
+    m.lm_head = try ld.t2q("output.weight", H, V);
 
     // PLE (per-layer n-gram embeddings): present only in some checkpoints.
     // Emitted AFTER the Model leaves so uploadTree(Model) then uploadTree(Ple)
@@ -939,8 +955,8 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
             }.mk;
             var nb2: [128]u8 = undefined;
             ple_spec = .{
-                .key = try ld.t2(N(&nb2, pp, "ple_key.weight"), H, hc * H),
-                .value = try ld.t2(N(&nb2, pp, "ple_value.weight"), H, H),
+                .key = try ld.t2t(N(&nb2, pp, "ple_key.weight"), H, hc * H),
+                .value = try ld.t2t(N(&nb2, pp, "ple_value.weight"), H, H),
                 .norm_key = try ld.direct(N(&nb2, pp, "ple_norm_key.weight"), .init(.{hc * H}, .f16)),
                 .norm_query = try ld.direct(N(&nb2, pp, "ple_norm_query.weight"), .init(.{hc * H}, .f16)),
                 .norm_conv = try ld.direct(N(&nb2, pp, "ple_norm_conv.weight"), .init(.{hc * H}, .f16)),
@@ -987,7 +1003,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
                 },
             } };
             ml.moe = .{
-                .router_w = try ld.t2(N(&nb2, p, "ffn_gate_inp.weight"), H, E),
+                .router_w = try ld.t2t(N(&nb2, p, "ffn_gate_inp.weight"), H, E),
                 .gate_up = try ld.expertsGU(N(&nb2, p, "ffn_gate_exps.weight"), N(&nb3, p, "ffn_up_exps.weight"), E, H, I),
                 .down = try ld.expertsDown(N(&nb2, p, "ffn_down_exps.weight"), E, I, H),
                 .shared_gate = try ld.t2(N(&nb2, p, "ffn_gate_shexp.weight"), H, Is),
@@ -999,13 +1015,13 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
                 .norm_w = try ld.direct(N(&nb2, p, "hc_attn_norm.weight"), .init(.{hc * H}, .f16)),
                 .mix_down = try ld.t2part(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, 0, lr),
                 .mix_up = try ld.t2(N(&nb2, p, "hc_attn_up.weight"), lr, hc * H),
-                .inject_w = try ld.t2part(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, lr, hc),
+                .inject_w = try ld.t2partT(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, lr, hc),
             };
             ml.mlp_hc = .{
                 .norm_w = try ld.direct(N(&nb2, p, "hc_ffn_norm.weight"), .init(.{hc * H}, .f16)),
                 .mix_down = try ld.t2part(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, 0, lr),
                 .mix_up = try ld.t2(N(&nb2, p, "hc_ffn_up.weight"), lr, hc * H),
-                .inject_w = try ld.t2part(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, lr, hc),
+                .inject_w = try ld.t2partT(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, lr, hc),
             };
             mtp_spec = .{
                 .layer = ml,

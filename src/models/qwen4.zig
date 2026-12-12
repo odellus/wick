@@ -301,15 +301,15 @@ pub const DecodeState = struct {
 // ---- Gated DeltaNet (linear attention) ----
 
 pub const GatedDeltaNet = struct {
-    in_proj_qkv: Tensor, // [H, 2*key_dim+value_dim]
-    in_proj_z: Tensor, // [H, value_dim]
-    in_proj_b: Tensor, // [H, nv]
-    in_proj_a: Tensor, // [H, nv]
+    in_proj_qkv: QW, // [H, 2*key_dim+value_dim]
+    in_proj_z: QW, // [H, value_dim]
+    in_proj_b: QW, // [H, nv]
+    in_proj_a: QW, // [H, nv]
     conv_w: Tensor, // [conv_dim, K]
     dt_bias: Tensor, // [nv]
     A_log: Tensor, // [nv]
     norm_w: Tensor, // [dv]
-    out_proj: Tensor, // [value_dim, H]
+    out_proj: QW, // [value_dim, H]
 
     pub fn forward(self: GatedDeltaNet, x: Tensor, cfg: Config) Tensor {
         const B = x.dim(0);
@@ -487,7 +487,7 @@ pub const GatedDeltaNet = struct {
 // ---- Qwen Sparse Attention ----
 
 pub const Indexer = struct {
-    qk_proj: Tensor, // [H, (nq+nkv)*idh]
+    qk_proj: QW, // [H, (nq+nkv)*idh]
     q_norm_w: Tensor, // [idh]
     k_norm_w: Tensor, // [idh]
 
@@ -643,10 +643,10 @@ pub const Indexer = struct {
 };
 
 pub const QSA = struct {
-    q_proj: Tensor, // [H, heads*2*hd] (query+gate per head)
-    k_proj: Tensor, // [H, kv*hd]
-    v_proj: Tensor, // [H, kv*hd]
-    o_proj: Tensor, // [heads*hd, H]
+    q_proj: QW, // [H, heads*2*hd] (query+gate per head)
+    k_proj: QW, // [H, kv*hd]
+    v_proj: QW, // [H, kv*hd]
+    o_proj: QW, // [heads*hd, H]
     q_norm_w: Tensor, // [hd]
     k_norm_w: Tensor, // [hd]
     indexer: Indexer,
@@ -813,9 +813,9 @@ pub const MoE = struct {
     router_w: Tensor, // [H, E]
     gate_up: QW, // q [E, H, 2I], s [E, 1, 2I]
     down: QW, // q [E, I, H], s [E, 1, H]
-    shared_gate: Tensor, // [H, I_shared]
-    shared_up: Tensor,
-    shared_down: Tensor, // [I_shared, H]
+    shared_gate: QW, // [H, I_shared]
+    shared_up: QW,
+    shared_down: QW, // [I_shared, H]
     shared_gate_w: Tensor, // [H, 1]
 
     pub fn forward(self: MoE, x: Tensor, cfg: Config) Tensor {
@@ -911,8 +911,8 @@ pub const MoE = struct {
 
 pub const GatedResidual = struct {
     norm_w: Tensor, // [hc*H]
-    mix_down: Tensor, // [hc*H, lowrank]
-    mix_up: Tensor, // [lowrank, hc*H]
+    mix_down: QW, // [hc*H, lowrank]
+    mix_up: QW, // [lowrank, hc*H]
     inject_w: ?Tensor, // [hc*H, hc] (null for the final mixer)
 
     /// Group-RMSNorm over branches, gated low-rank input mix -> [B,T,H].
@@ -1054,7 +1054,7 @@ pub const Ple = struct {
 /// token's embedding + the main model's pre-final-mixer residual.
 pub const Mtp = struct {
     layer: Layer, // QSA (blk.40 attn + moe + hc)
-    eh_proj: Tensor, // [2H, H]
+    eh_proj: QW, // [2H, H]
     enorm: Tensor, // [H]
     hnorm: Tensor, // [hc*H]
     head: GatedResidual, // hc_head_norm/down/up, inject_w = null
@@ -1417,6 +1417,11 @@ fn randTensor(rnd: std.Random, dims: []const i64, stddev: f32) Tensor {
     return tapedConst(.init(dims, .f32), std.mem.sliceAsBytes(buf));
 }
 
+/// Wrap a plain weight as an unquantized QW leaf (s=null => dequant identity).
+fn qw(t: Tensor) QW {
+    return .{ .q = t, .s = null };
+}
+
 fn constTensor(dims: []const i64, val: f32) Tensor {
     var n: usize = 1;
     for (dims) |d| n *= @intCast(d);
@@ -1430,8 +1435,8 @@ fn initGatedResidual(rnd: std.Random, cfg: Config, use_combine: bool) GatedResid
     const hcH = cfg.hc_count * cfg.hidden_size;
     return .{
         .norm_w = constTensor(&.{hcH}, 0),
-        .mix_down = randTensor(rnd, &.{ hcH, cfg.hc_lowrank }, 0.02),
-        .mix_up = randTensor(rnd, &.{ cfg.hc_lowrank, hcH }, 0.02),
+        .mix_down = qw(randTensor(rnd, &.{ hcH, cfg.hc_lowrank }, 0.02)),
+        .mix_up = qw(randTensor(rnd, &.{ cfg.hc_lowrank, hcH }, 0.02)),
         .inject_w = if (use_combine) randTensor(rnd, &.{ hcH, cfg.hc_count }, 0.02) else null,
     };
 }
@@ -1445,9 +1450,9 @@ pub fn initMoE(rnd: std.Random, cfg: Config) MoE {
         .router_w = randTensor(rnd, &.{ H, E }, 0.02),
         .gate_up = .{ .q = randTensor(rnd, &.{ E, H, 2 * I }, 0.02), .s = null },
         .down = .{ .q = randTensor(rnd, &.{ E, I, H }, 0.02), .s = null },
-        .shared_gate = randTensor(rnd, &.{ H, Is }, 0.02),
-        .shared_up = randTensor(rnd, &.{ H, Is }, 0.02),
-        .shared_down = randTensor(rnd, &.{ Is, H }, 0.02),
+        .shared_gate = qw(randTensor(rnd, &.{ H, Is }, 0.02)),
+        .shared_up = qw(randTensor(rnd, &.{ H, Is }, 0.02)),
+        .shared_down = qw(randTensor(rnd, &.{ Is, H }, 0.02)),
         .shared_gate_w = randTensor(rnd, &.{ H, 1 }, 0.02),
     };
 }
@@ -1466,14 +1471,14 @@ fn initLayer(rnd: std.Random, cfg: Config, layer_idx: usize) Layer {
         const hd = cfg.head_dim;
         const idh = cfg.indexer_head_dim;
         layer.mixer = .{ .full = .{
-            .q_proj = randTensor(rnd, &.{ H, heads * 2 * hd }, 0.02),
-            .k_proj = randTensor(rnd, &.{ H, kv * hd }, 0.02),
-            .v_proj = randTensor(rnd, &.{ H, kv * hd }, 0.02),
-            .o_proj = randTensor(rnd, &.{ heads * hd, H }, 0.02),
+            .q_proj = qw(randTensor(rnd, &.{ H, heads * 2 * hd }, 0.02)),
+            .k_proj = qw(randTensor(rnd, &.{ H, kv * hd }, 0.02)),
+            .v_proj = qw(randTensor(rnd, &.{ H, kv * hd }, 0.02)),
+            .o_proj = qw(randTensor(rnd, &.{ heads * hd, H }, 0.02)),
             .q_norm_w = constTensor(&.{hd}, 0),
             .k_norm_w = constTensor(&.{hd}, 0),
             .indexer = .{
-                .qk_proj = randTensor(rnd, &.{ H, (cfg.indexer_n_heads + cfg.indexer_kv_heads) * idh }, 0.02),
+                .qk_proj = qw(randTensor(rnd, &.{ H, (cfg.indexer_n_heads + cfg.indexer_kv_heads) * idh }, 0.02)),
                 .q_norm_w = constTensor(&.{idh}, 0),
                 .k_norm_w = constTensor(&.{idh}, 0),
             },
@@ -1492,15 +1497,15 @@ fn initLayer(rnd: std.Random, cfg: Config, layer_idx: usize) Layer {
         for (buf[0..@intCast(nv)]) |*v| v.* = @log(0.01 + rnd.float(f32) * 15.99);
         const a_log = tapedConst(.init(.{nv}, .f32), std.mem.sliceAsBytes(buf[0..@intCast(nv)]));
         layer.mixer = .{ .linear = .{
-            .in_proj_qkv = randTensor(rnd, &.{ H, conv_dim }, 0.02),
-            .in_proj_z = randTensor(rnd, &.{ H, value_dim }, 0.02),
-            .in_proj_b = randTensor(rnd, &.{ H, nv }, 0.02),
-            .in_proj_a = randTensor(rnd, &.{ H, nv }, 0.02),
+            .in_proj_qkv = qw(randTensor(rnd, &.{ H, conv_dim }, 0.02)),
+            .in_proj_z = qw(randTensor(rnd, &.{ H, value_dim }, 0.02)),
+            .in_proj_b = qw(randTensor(rnd, &.{ H, nv }, 0.02)),
+            .in_proj_a = qw(randTensor(rnd, &.{ H, nv }, 0.02)),
             .conv_w = randTensor(rnd, &.{ conv_dim, cfg.linear_conv_kernel_dim }, 0.5),
             .dt_bias = constTensor(&.{nv}, 1),
             .A_log = a_log,
             .norm_w = constTensor(&.{dv}, 1),
-            .out_proj = randTensor(rnd, &.{ value_dim, H }, 0.02),
+            .out_proj = qw(randTensor(rnd, &.{ value_dim, H }, 0.02)),
         } };
     }
     return layer;

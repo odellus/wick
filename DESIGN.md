@@ -583,11 +583,17 @@ then s in declaration order.
 
 **The lesson (BENCH §10):** XLA fuses a per-channel scale broadcast into the
 gemm operand load, but a group-wise `repeatInterleave` (reshape→broadcast→
-reshape) breaks that fusion and materializes a full f16 temp. So i8 only pays
-off where the dequant fuses (dense per-channel gemms); on the routed-expert
-gather→bmm path, quality-preserving group-wise i8 is *slower* than f16, and
-fast per-channel i8 loses quality. Quantization granularity is a fusion
-question on this backend, not just a precision question.
+reshape) breaks that fusion and materializes a full f16 temp. On the
+routed-expert gather→bmm path, quality-preserving group-wise i8 is *slower*
+than f16, and fast per-channel i8 loses quality. Extending per-channel i8 to
+all dense projections (10.8b) fuses and is faster, but *also* flips greedy
+argmax (quality gate failure at token 12) for only +0.7 tok/s. **i8
+requantization of q4_K weights loses decode quality on this model regardless
+of subset.** Final semantics: `WICK_I8=1` quantizes **lm_head only** (`t2q`,
+per-channel, GREEDY32 bit-exact, speed-neutral, −0.5 GB resident); dense and
+expert weights stay f16 `QW{s=null}`. The QW machinery remains for future
+native-quantized-gemm backends. Quantization granularity is a fusion question
+on this backend, not just a precision question.
 
 
 

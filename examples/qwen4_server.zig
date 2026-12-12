@@ -809,9 +809,8 @@ pub fn main(init: std.process.Init) !void {
         const tok_s = 32.0 / (@as(f64, @floatFromInt(ns)) / 1e9);
         log.info("selftest stream: {any} ({d:.2} tok/s)", .{ list.items, tok_s });
         const GREEDY32 = [32]i32{ 11751, 13, 561, 6511, 314, 17163, 369, 23327, 13, 561, 6511, 314, 9564, 369, 19241, 13, 561, 6511, 314, 14898, 369, 21047, 13, 561, 6511, 314, 279, 3516, 14634, 369, 6924, 13 };
-        const gate_n: usize = if (init.environ_map.get("WICK_I8") != null) 24 else 32;
-        if (list.items.len < gate_n or !std.mem.eql(i32, list.items[0..gate_n], GREEDY32[0..gate_n])) {
-            log.err("FAIL: selftest stream diverged from GREEDY32 within first {d} tokens", .{gate_n});
+        if (list.items.len < 32 or !std.mem.eql(i32, list.items[0..32], &GREEDY32)) {
+            log.err("FAIL: selftest stream diverged from GREEDY32", .{});
             return error.WrongToken;
         }
         log.info("OK: server engine reproduces GREEDY32 (spec decode correct)", .{});

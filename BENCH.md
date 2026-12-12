@@ -354,8 +354,10 @@ Measured on coast-after-3 ROCm, France prompt, T=2 MTP spec, 32 tokens:
 | config | tok/s | Paris logit | greedy stream |
 |---|---|---|---|
 | f16 (baseline) | 20.68 | 17.149 | GREEDY32 bit-exact |
-| i8 per-channel | 23.41 | 17.125 | diverges @tok 12, **wrong facts** (Italy→Berlin) |
-| i8 group-64 | 19.99 | 17.141 | correct capitals (25 tok), late argmax flip |
+| i8 per-channel experts+lm_head | 23.41 | 17.125 | diverges @tok 12, **wrong facts** (Italy→Berlin) |
+| i8 group-64 experts+lm_head | 19.99 | 17.141 | correct capitals (25 tok), late argmax flip |
+| i8 per-channel lm_head ONLY (final WICK_I8) | 20.64–20.79 | 17.156 | GREEDY32 bit-exact (speed-neutral, −0.5 GB) |
+| i8 per-channel ALL dense proj (10.8b) | 21.38 warm | 17.203 | diverges @tok 12 (Italy vs Germany) — **FAIL** |
 
 **Root cause of the tradeoff:** XLA fuses a *per-channel* scale broadcast into
 the gemm operand load (the §9 probe), but *group-wise* scales need
@@ -367,19 +369,27 @@ Per-channel fuses (fast) but 1.2% error flips discrete expert routing → factua
 errors; group-wise preserves quality but the unfused dequant costs more than the
 i8 traffic saves.
 
-**Conclusion:** requantizing the q4_K routed experts to i8 is *not* a speed win
-on the ZML/ROCm gather→bmm path with quality preserved — the projected 28–32
-tok/s assumed fusion that the batched-gather dequant does not get. `WICK_I8` is
-kept as an opt-in experiment (group-64 default, quality-correct); the f16 spec
-path (20.68 tok/s) remains the quality baseline. The GREEDY32 gate is
-prefix-24 in i8 mode (quantization legitimately flips late greedy argmaxes) and
-full bit-exact in f16. Beating llama.cpp CPU 24.8 needs a lever that does not
-rely on unfused group dequant (deeper spec chain, or native quantized gemm).
+**10.8b — dense projections also fail.** Per-channel i8 on *all* dense
+projections (attention/GDN/HC/shared/MTP, experts f16) fuses and is faster
+(layers2 68.4–69.8 ms vs f16 72.7) but only reaches **21.38 tok/s warm** and
+**fails the quality gate**: the greedy stream diverges at token 12 (Italy vs
+Germany), the same argmax-flip failure as expert i8. Dense i8 buys ~0.7 tok/s
+for broken facts — rejected.
+
+**Conclusion:** i8 requantization of q4_K weights loses greedy-decode quality
+on this model *regardless of subset* (routed experts, dense projections); the
+only bit-exact subset is lm_head alone, which is speed-neutral. `WICK_I8` now
+means **lm_head-only per-channel i8** (bit-exact, −0.5 GB resident); dense and
+expert weights stay f16 (`QW{s=null}` identity). The GREEDY32 gate is full
+bit-exact in both modes. The speed target (llama.cpp CPU 24.8) needs a
+non-quantization lever: deeper MTP spec chain, cheaper verify, or host-overhead
+trimming.
+
 
 ```
 cd zml && ./bazel.sh build @wick//examples:qwen4_35b --@zml//platforms:rocm=true
 export LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib ZML_AUTOTUNE_CACHE_DIR=$HOME/.cache/zml_autotune
-WICK_I8=1 WICK_SPEC=1 ./bazel-bin/external/wick+/examples/qwen4_35b   # group-64
+WICK_I8=1 WICK_SPEC=1 ./bazel-bin/external/wick+/examples/qwen4_35b   # lm_head-only i8
 ```
 
 ## Takeaways

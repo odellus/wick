@@ -31,7 +31,7 @@ Reference ground truth: HF `Qwen/Qwen4-35B-A3B` config.json + transformers `mode
 
 ## Phase 10 — Wick-native qwen4 inference server on ROCm (sprint 4)
 
-Current trajectory: 10.1 → 10.2 → 10.3 → 10.4 → 10.5 → 10.6. 10.1 is the GATING foundation (GPU execution); if ROCm won't load on gfx1151, diagnose before anything else.
+Current trajectory: 10.1 → 10.2 → 10.3 → 10.4b → 10.5 → 10.6 → 10.7 → 10.8b → 10.8 (speed lever). 10.1 is the GATING foundation (GPU execution); if ROCm won't load on gfx1151, diagnose before anything else.
 
 ROCm build flag: `--@zml//platforms:rocm=true` (platforms/BUILD.bazel bool_flag; Platform.auto prefers rocm>cuda>cpu). ROCm platform loads a PJRT plugin (platforms/rocm). gfx1151 = RDNA3.5 Strix Halo, unofficial ROCm; rocminfo shows agents gfx1151 + gfx11-generic. torch 2.8+rocm works on the box (LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib). Templates: ~/src/inkspren (docs/rocm-architecture.md, rocm-optimization-notes.md) + chrispatil/qwen4-35b-a3b-metal-kernel-tuning.
 
@@ -40,5 +40,8 @@ ROCm build flag: `--@zml//platforms:rocm=true` (platforms/BUILD.bazel bool_flag;
 - [x] 10.3 INT4 weights + 35B correctness + per-layer decode (7192f1a + decode rewrite). VERIFIED ROCm: 'The capital of France is'->11751 Paris rank0 logit 17.149 (gt 17.114); PLE active layer1; GDN tile fix. Per-layer decode re-prefill matches forward (Paris), coherent greedy gen, baseline 1.76 tok/s (copies+launches bound; 10.4 optimizes). 71/71 tests.
 - [ ] 10.4 Kernel tuning — TARGET faster than llama.cpp AND inkspren. Refs: ~/src/inkspren docs + ~/src/qwen4-35b-a3b-metal-kernel-tuning (18 patches: fusion, 2-rows/SIMD, MoE ID-map/topk, MTP-verify). Adapt to ZML/MLIR+ROCm: XLA fusion, quantized-weight residency (INT4 on GPU, dequant in-kernel), MoE top-k grouping, KV8. Verify: measured prefill/decode vs llama.cpp+inkspren; decode past llama.cpp.
 - [x] 10.4b MTP (REQUIRED): DONE depth-1. WICK_SPEC=1: MTP draft + true T=2 batched verify (step2 methods, weights once) + st1 rollback + MTP catch-up. 32-token stream bit-identical to greedy, 94.1% acceptance, 18.76 tok/s > 17.07 plain. Next lever: depth-k chain + INT4 residency (10.4).
-- [ ] 10.5 OpenAI server: std.http.Server /v1/chat/completions (SSE stream+non-stream), /v1/models, chat template, tokenizer. Verify: curl :8000 end-to-end on box.
-- [ ] 10.6 BENCH.md + DESIGN.md server section + commits (Session-Id); push remote/pull local. Verify: docs match measured reality.
+- [x] 10.5 OpenAI server: DONE (bd9aac1 + 74a11de tokenizer). examples/qwen4_server.zig Engine + /v1/models + /v1/chat/completions (SSE stream+non-stream), gpt2 BPE from GGUF, chat template, WICK_SELFTEST GREEDY32 bit-exact. Verified curl :8000 end-to-end.
+- [x] 10.6 BENCH.md + DESIGN.md server section + commits (dca839a); push remote/pull local.
+- [x] 10.7 i8 weight residency: QW{q,s,red,rep} infra end-to-end (53cf870). Characterized: expert per-channel i8 23.41 tok/s but wrong facts; group-64 quality-correct but slower (unfused repeatInterleave dequant). BENCH §10.
+- [x] 10.8b dense per-channel i8: IMPLEMENTED + MEASURED + REJECTED. 21.38 tok/s warm but FAIL quality gate (diverges @tok12 like expert i8). Reverted dense to f16 QW{s=null}; WICK_I8 = lm_head-only i8 (bit-exact, speed-neutral, -0.5GB). Full GREEDY32 gate both modes. LESSON: i8 requant of q4_K loses quality regardless of subset; speed needs a non-quantization lever.
+- [ ] 10.8 Speed lever to beat llama.cpp CPU 24.80 tok/s WITH quality + MTP. Candidates: (a) depth-k MTP draft chain (T=3/4 verify; cycle model layers_k~50+k*22.7ms caps ~23 tok/s — needs cheaper verify or higher accept); (b) batched T>1 prefill; (c) trim host overhead (PLE host gather 1.8ms, hypercopy). Gate: Paris logit + GREEDY32 bit-exact + tok/s > 24.8.
