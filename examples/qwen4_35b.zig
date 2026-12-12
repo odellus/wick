@@ -21,7 +21,7 @@ const SHARD2 = "/home/thomas-wood/.cache/huggingface/hub/models--unsloth--Qwen4-
 const PROMPT = [_]i32{ 760, 6511, 314, 9338, 369 };
 const PARIS: i32 = 11751;
 const MAXLEN = 64;
-const GEN = 4;
+const GEN = 32;
 // Decode runs per-layer step executables (the whole-model stepFn graph exceeds
 // compile workspace headroom at 35B), threading LayerState + PLE conv state.
 const RUN_DECODE = true;
