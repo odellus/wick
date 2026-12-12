@@ -109,3 +109,14 @@ zig_binary(
         "@zml//zml",
     ],
 )
+
+zig_binary(
+    name = "i8_probe",
+    main = "i8_probe.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:wick",
+        "@zml//bazel",
+        "@zml//zml",
+    ],
+)
