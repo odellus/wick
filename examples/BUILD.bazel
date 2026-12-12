@@ -120,3 +120,14 @@ zig_binary(
         "@zml//zml",
     ],
 )
+
+zig_binary(
+    name = "tok_check",
+    main = "tok_check.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:wick",
+        "@zml//bazel",
+        "@zml//zml",
+    ],
+)
