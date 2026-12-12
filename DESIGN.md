@@ -634,4 +634,48 @@ unrolled stepN, and the fast nilpotent-Neumann-product form is f32-unstable on
 real activations (intermediate N^p ~1e12 -> NaN). The scan is only ~25% of
 prefill; the 72 GB f16 weight-read floor dominates (BENCH §13 honest ceiling).
 
+## 12. Mission pivot: end-to-end inference, custom kernels in ZML (2026-12-12)
+
+**The no-kernel constraint is LIFTED (user directive).** Earlier sprints treated
+"never reimplement kernels; ZML owns kernels" as a hard rule. The user's latest
+direction supersedes it: this project is end-to-end inference, and custom
+kernels are explicitly wanted. Division of labor:
+
+- **Wick** — AD/trace layer + model declaration. Declares quantized weights and
+  calls ZML execution paths; does not hand-roll gemm kernels in the AD layer.
+- **ZML** — the inference backend. Quantized-gemm kernels, fusion, and device
+  efficiency work happen here (Triton DSL + quantization infra).
+
+**Frontend provenance (user question, answered by reading).**
+`examples/qwen4_server.zig` is Wick-native, hand-rolled on `std.http` (commit
+bd9aac1, sprint 10.5): `/v1/chat/completions` (stream + non-stream), `/v1/models`,
+Qwen chat template, SSE. Nothing was lifted from ZML — ZML has no HTTP server at
+all; its `examples/llm/` is a linenoise-based CLI chat (`main.zig` + `chat.zig`).
+
+**Why f16 until now.** The GGUF is Q4_K_M (~20 GB on disk) but Q4_K is not a ZML
+quantization scheme, so the loader dequantized to f16 (~72 GB resident). i8
+requantization was tried (10.7/10.8): group-wise i8 preserves quality but
+`repeatInterleave` breaks XLA fusion (materializes an f16 temp -> slower);
+per-channel i8 fuses but flips greedy argmax (~token 12) for only +0.7 tok/s.
+Result: `WICK_I8=1` = lm_head only. The 72 GB weight-read floor (BENCH §11/13)
+is a *format* problem — now addressable in ZML.
+
+**ZML assets for the kernel sprint (verified on the remote checkout).**
+- `zml/quantization/quantization.zig`: `Scheme = {nvfp4, mxfp8, mxfp4,
+  fp8_per_channel, fp8_block128, fp8_block32, fp8_per_tensor}` with
+  `accepts/classify`; hardware block-scaled layouts (16/32-element blocks).
+- `zml/nn/nn.zig`: `Linear.quantization`, `quantizeInput`,
+  `forwardQuantized(QuantizedInput, output_dtype)` — native quantized linear.
+- `dsl/triton/`: Zig builder for TTIR; `zml.kernel.triton.Kernel(Config, spec)`
+  `.call(...)` emits TTIR + `stablehlo.custom_call` (XLA compiles it). Use
+  `triton.newContext()`, never a Compiler's mlir_ctx.
+- `zml/kernels/moe/`: `Backend.triton.isAvailable` = true on cuda/rocm/oneapi;
+  `Backend.auto` on rocm gfx1151 selects triton for fp8/mxfp4/nvfp4 schemes;
+  a ROCm-only test exists ("Triton MoE prefill launch buckets fit shared
+  memory"). `zml/kernels/paged_attention/triton/` likewise.
+- Q4_K is NOT among the schemes. The lever: requantize Q4_K -> a native scheme
+  (mxfp4 / fp8_block32) or add a Q4_K Triton kernel. Sprint 11 decides by
+  measurement (quality gates: Paris logit gt 17.114, GREEDY32 stream).
+
+
 

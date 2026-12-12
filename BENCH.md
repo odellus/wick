@@ -608,3 +608,17 @@ grouped-MoE server (263 tok/s) stands.
   GGUF at ~12 k pp / 347 tg tok/s; inkspren's native gfx1151 IQ3 path drives the
   ~3B Inkling-2-Mini at ~1 k pp / 37 tg tok/s. Wick is not yet in this regime
   (tiny model, CPU, no cache) — these are reference points, not parity targets.
+
+## 14. Pivot note (2026-12-12): the "forbidden kernel" framing is superseded
+
+The user lifted the no-kernel-reimplementation constraint: the project is
+end-to-end inference and custom kernels ARE wanted — in the ZML backend (Wick
+declares quantized weights; ZML executes them). Every "forbidden / out of
+scope" verdict in §10–13 is a historical record of the old constraint, not a
+current limit. In particular the 72 GB f16 weight-read floor (§13 honest
+ceiling) is now an addressable lever: ZML already ships quantization schemes
+(nvfp4/mxfp8/mxfp4/fp8_*), `nn.Linear.forwardQuantized`, and a Triton DSL whose
+MoE backend is marked available on ROCm. Sprint 11 (TODO/PLAN) pursues
+quantized-resident weights (~20 GB) with ZML kernels; target >=600 tok/s
+prefill (bandwidth parity) with the GREEDY32/quality gates intact.
+

@@ -5,7 +5,7 @@
 
 Build/test gate (local): `cd zml && ./bazel.sh build @wick//:wick @wick//examples:linreg @wick//examples:mlp && ./bazel.sh test @wick//:test --test_output=errors`
 Remote: coast-after-3 = thomas-wood@192.168.1.175 (AMD gfx1151, 124GB, ROCm 7.1.1, no sudo ever; PATH needs $HOME/.local/bin:$HOME/.cargo/bin).
-Current trajectory: 8.1 → 8.2 → 8.3 → 8.4 → 8.5 → 8.6 → 8.7 → 8.8 → 8.9 (8.10 continuous).
+Current trajectory: 8.1 → 8.2 → 8.3 → 8.4 → 8.5 → 8.6 → 8.7 → 8.8 → 8.9 (8.10 continuous). Sprint 11 (active): 11.1 → 11.7, see Phase 11.
 
 Reference ground truth: HF `Qwen/Qwen4-35B-A3B` config.json + transformers `modeling_qwen4_moe.py` (saved /tmp/modeling_qwen4_moe.py; re-fetch from transformers main if lost). Key facts: 40 layers = 10×(3×GatedDeltaNet→MoE + 1×QSA→MoE); hidden 2048; GDN 16 QK heads/32 V heads dim 128, conv k=4, beta=sigmoid(b), g=-exp(A_log)·softplus(a+dt_bias), qk-l2norm, q/√128, RMSNormGated(sigmoid z); QSA 16 Q/2 KV heads dim 256, partial RoPE 64 theta 1e7, q/k per-head RMSNorm(1+w), sigmoid output gate from doubled q_proj; indexer 4Q/1K heads dim 128, compress ratio 4 (mean→norm→rope at group start), scores=relu(qk).sum(heads)/√128, budget 2048 tokens=512 groups causal-complete-only + tail; MoE 256 experts top-8 softmax-normalized + shared expert 512 sigmoid-gated, expert SwiGLU inter 512; hyper-connections hc_count=4 lowrank 256: group-RMSNorm → mix=sigmoid(up(silu(down/4))) mean over branches, inject=2·sigmoid(W·normed/4), residual = hyper_input + block_out⊗inject; embeds repeated ×4 at entry, final mixer (no inject) → lm_head 248320.
 
@@ -51,3 +51,19 @@ ROCm build flag: `--@zml//platforms:rocm=true` (platforms/BUILD.bazel bool_flag;
 - [x] 10.9 Batched chunk prefill: DONE (755808f). TTFT 3.0x (53.1->16.4 ms/tok @128 tok), server decode 20.91->23.08 tok/s (async spec ported). All gates green incl. chunked-vs-T1 equivalence + HTTP smoke. BENCH §12.
 - [x] 10.10 Prefill parity via grouped MoE — DONE (8a580b0 + 6befa1d, BENCH §13 / DESIGN §11). (user: prefill pathetic vs Metal ~1000 tok/s). Ordered: (a) pf_probe grouped-vs-step2 correctness C=16 (maxdiff < 1e-2, f16 gemm-order noise) + speed C=128/256 cap=32 warm; (b) pick server PREFILL_C by measured speed/compile sweet spot, switch {Gdn,Qsa}Prefill -> PrefillG, selftest ALL gates (GREEDY32 bit-exact, chunked-vs-T1, HTTP smoke); (c) BENCH §13 + DESIGN note + honest ceiling vs native kernels; (d) commit w/ Session-Id trailer, push remote/pull local, close TODO/PLAN. Criteria: selftest green; prefill >=5x the 61 tok/s baseline; no quality regression. RESULT: server TTFT 256 tok 263 tok/s = 4.3x the 61 baseline (per-layer probe 324 = 5.3x); GREEDY32 bit-exact + chunked==T1 (300-tok) green; decode 22 tok/s unchanged. MTP catch-up decoupled+batched; RLIMIT_STACK fix for the stepN(256) trace. Honest ceiling documented: ~600-700 reachable via parallel scan, full Metal parity needs native Q4_K WMMA (forbidden).
 - [x] 10.11 STRETCH: chunked WY gated delta rule — TESTED, NOT VIABLE, reverted (BENCH §13). Stable forward-sub 0.43x slower; fast Neumann product f32-unstable on real activations (N^p~1e12 -> NaN). Scan is only ~25% of prefill; the 72GB f16 weight-read floor dominates. Reachable ceiling ~263-330 tok/s; full parity needs forbidden native Q4_K kernels.
+
+## Phase 11 — end-to-end quantized inference via ZML kernels (constraint lifted; DESIGN §12 / BENCH §14)
+
+Build gate: cd zml && ./bazel.sh build @wick//:wick @wick//examples:qwen4_server --@zml//platforms:rocm=true
+ZML kernel test gate: cd zml && ./bazel.sh test //zml/kernels/moe:integration_test --@zml//platforms:rocm=true --test_output=errors
+Run env: export LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib; export ZML_AUTOTUNE_CACHE_DIR=$HOME/.cache/zml_autotune. Never two GPU jobs concurrently. Server startup ~5-8 min; ~570 gguf leak reports at exit are noise.
+Trajectory: 11.1 → 11.2 → 11.3 → 11.4 → 11.5 → 11.6 → 11.7.
+
+- [ ] 11.1 Feasibility: run the rocm-only Triton MoE test first (--test_arg=--test-filter="Triton MoE prefill launch buckets fit shared memory"), then the full Triton compatibility matrix. Criteria: PASS on gfx1151 or a written diagnosis. If XLA cannot compile TTIR custom calls on AMD, pivot to another ZML kernel path BEFORE writing any kernel.
+- [ ] 11.2 Format decision: requant sim Q4_K -> {mxfp4, fp8_block32, fp8_per_channel} on real weight tensors (remote torch venv ~/src/pytorch-test/.venv); measure size + error + quality probe. Criteria: decision + numbers in BENCH; chosen scheme keeps Paris logit within tolerance and GREEDY32 intact (or an explicitly accepted, documented quality trade).
+- [ ] 11.3 Loader: requantize at load, packed residency. Criteria: resident bytes measured; round-trip error bounded by 11.2.
+- [ ] 11.4 Dense path: Wick declares quantized weights, ZML executes (forwardQuantized or triton q-gemm). Criteria: layer parity + bandwidth numbers.
+- [ ] 11.5 MoE path: quantized grouped experts. Criteria: parity + MoE-only C=256 time vs 9.2 ms f16 baseline.
+- [ ] 11.6 Server: all selftest gates + TTFT. Criteria: prefill >=600 tok/s target, decode >=24 tok/s, gates green.
+- [ ] 11.7 Docs + commit/push/pull sync. Criteria: files match measured reality; origin==local==remote.
+
