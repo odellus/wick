@@ -745,6 +745,34 @@ Q4_K gate/up experts are the bulk of the MoE weights; down/dense (Q5_K/Q6_K/Q8_0
 need their own format decision before full-model residency drops to ~22 GB.
 Exit-time SafeAllocator leak reports are the usual noise (File.header/infos).
 
+## 18. Sprint 11.4 decode lever — bandwidth-saturating affine-int4 GEMV (2.2x)
+
+The tiled dequant-GEMM (§16) tops out ~1.2x at M=1 because MFMA issue competes
+with the dequant VALU and occupancy is low. `examples/q4k_gemv_probe.zig` is a
+dedicated decode GEMV: y[N] = dequant(W)[N,K] @ x[K], row-per-CTA (each CTA owns
+BN rows), dequant packed 4-bit then elementwise mul by x + reduce over K
+(`b.sumOpts(axis=1)`) — NO MFMA, pure VALU + bandwidth, many CTAs over N.
+
+Tuning sweep (N=8192,K=2048, warm 200 iters, vs f16 XLA gemm M=1):
+
+| BN,BK | warps,stages | affine ms | GB/s | speedup |
+|---|---|---|---|---|
+| 32,128 | 4,3 | 0.296 | 35.5 | 1.56x |
+| 16,128 | 4,3 | 0.308 | 34.0 | 1.50x |
+| 32,256 | 4,3 | 0.242 | 43.3 | 1.95x |
+| 16,256 | 4,4 | 0.224 | 46.8 | 2.04x |
+| 16,512 | 4,3 | 0.211 | 49.7 | **2.19x** |
+| 16,1024| 4,2 | 0.217 | 48.3 | 2.17x |
+| 8,512  | 4,3 | 0.214 | 49.0 | 2.14x |
+
+**Result: 2.17-2.19x vs f16 XLA at decode M=1, close_frac 1.0000.** Larger BK
+(wider vectorized loads, fewer K-iterations) is the dominant lever; removing
+MFMA competition + row-per-CTA occupancy lifts the tiled kernel's 1.13x to 2.2x.
+Plateaus ~50 GB/s (vs 256 peak) — dequant VALU + reduce still cap throughput;
+split-K / async-copy tuning is the path toward the full 3.2x bandwidth ratio.
+Committed config BN16/BK512/w4/s3. This is the decode half of the quantization
+lever; prefill (M=cap=32) uses the tiled GEMM (§16, ~1.2x).
+
 
 
 
