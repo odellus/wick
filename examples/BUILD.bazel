@@ -111,6 +111,17 @@ zig_binary(
 )
 
 zig_binary(
+    name = "q4k_moe_fly",
+    main = "q4k_moe_fly.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:wick",
+        "@zml//bazel",
+        "@zml//zml",
+    ],
+)
+
+zig_binary(
     name = "q4k_moe_probe",
     main = "q4k_moe_probe.zig",
     visibility = ["//visibility:public"],
