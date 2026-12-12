@@ -682,6 +682,34 @@ pub const MoE = struct {
         const sg = dense(flat, self.shared_gate_w).sigmoid();
         return routed.add(sho.mul(sg)).reshape(.{ B, T, H });
     }
+
+    /// O(1) decode (N=1): gather ONLY the top-k selected experts' weights and
+    /// compute those, instead of all E densely. Cuts expert weight traffic by
+    /// E/k (~32x for 256/top-8) — the dominant decode bottleneck. Same math as
+    /// forward (non-selected experts contribute exactly 0 to the routed sum).
+    pub fn step(self: MoE, x: Tensor, cfg: Config) Tensor {
+        const H = cfg.hidden_size;
+        const E = cfg.num_experts;
+        const I = cfg.moe_intermediate_size;
+        const k: u32 = @intCast(cfg.num_experts_per_tok);
+        const flat = x.reshape(.{ 1, H });
+        const probs = dense(flat, self.router_w).softmax(1);
+        const tk = probs.topk(k);
+        var w = tk.values; // [1,k]
+        if (cfg.norm_topk_prob) w = w.div(w.sumAxis(1).broadcastTo(w.shape()));
+        const idx = tk.indices.reshape(.{k}); // [k] i32
+        const gu = self.gate_up.reshape(.{ E, H * 2 * I }).gatherRows(idx).reshape(.{ k, H, 2 * I });
+        const dn = self.down.reshape(.{ E, I * H }).gatherRows(idx).reshape(.{ k, I, H });
+        const xe = flat.reshape(.{ 1, 1, H }).broadcastTo(.init(.{ k, 1, H }, x.dtype()));
+        const g = bmmNd(xe, gu); // [k,1,2I]
+        const act = g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
+        const eo = bmmNd(act, dn); // [k,1,H]
+        const routed = eo.mul(w.reshape(.{ k, 1, 1 })).sumAxis(0).reshape(.{ 1, H });
+        const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
+        const sho = dense(sh, self.shared_down);
+        const sg = dense(flat, self.shared_gate_w).sigmoid();
+        return routed.add(sho.mul(sg)).reshape(.{ 1, 1, H });
+    }
 };
 
 // ---- Gated residual hyper-connections ----
@@ -887,7 +915,7 @@ pub const Model = struct {
                 const r = layer.mixer.linear.step(a.mixed, st, cfg);
                 const h = inject(a.hyper, r.out, a.inject, cfg);
                 const m = layer.mlp_hc.forward(h, cfg);
-                const mo = layer.moe.forward(m.mixed, cfg);
+                const mo = layer.moe.step(m.mixed, cfg);
                 return .{ .hyper = inject(m.hyper, mo, m.inject, cfg), .st = r.st };
             }
         };
@@ -899,7 +927,7 @@ pub const Model = struct {
                 const r = layer.mixer.full.step(a.mixed, cos, sin, st, pos, cfg);
                 const h = inject(a.hyper, r.out, a.inject, cfg);
                 const m = layer.mlp_hc.forward(h, cfg);
-                const mo = layer.moe.forward(m.mixed, cfg);
+                const mo = layer.moe.step(m.mixed, cfg);
                 return .{ .hyper = inject(m.hyper, mo, m.inject, cfg), .st = r.st };
             }
         };

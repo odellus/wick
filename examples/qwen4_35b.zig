@@ -195,10 +195,13 @@ pub fn main(init: std.process.Init) !void {
     alloc.free(loaded.slices);
     log.info("uploaded {d} weight buffers (host copies freed), PLE={}", .{ cur, has_ple });
 
-    // ---- Prefill ----
     const T = PROMPT.len;
     const rot = cfg.rotaryDim();
     const hcH = cfg.hc_count * cfg.hidden_size;
+    const row_bytes = cfg.vocab_size * 4;
+    const ple_layer = loaded.ple_meta.?.layer;
+    // ---- Prefill correctness gate (WICK_SKIP_PREFILL=1 -> decode-only iteration) ----
+    if (init.environ_map.get("WICK_SKIP_PREFILL") == null) {
     const ids_spec: zml.Tensor = .init(.{T}, .i32);
     const hyper_spec: zml.Tensor = .init(.{ 1, T, hcH }, .f32);
     const hyper_spec_q: zml.Tensor = .init(.{ 1, T, hcH }, .f32);
@@ -240,7 +243,6 @@ pub fn main(init: std.process.Init) !void {
     defer pleexe.deinit();
     var plerun = try pleexe.runner(alloc);
     defer plerun.deinit(alloc);
-    const ple_layer = loaded.ple_meta.?.layer;
 
     var ids_b = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(.init(.{T}, .i32), std.mem.sliceAsBytes(&PROMPT)));
     defer ids_b.deinit();
@@ -289,7 +291,6 @@ pub fn main(init: std.process.Init) !void {
     const pf_ns = t_pf.untilNow(io, .awake).toNanoseconds();
     const ls = try logits_b.toSliceAlloc(alloc, io);
     defer ls.free(alloc);
-    const row_bytes = cfg.vocab_size * 4;
     const last_row = ls.bytes[(T - 1) * row_bytes ..][0..row_bytes];
     const next = argmaxSlice(last_row);
     {
@@ -329,6 +330,7 @@ pub fn main(init: std.process.Init) !void {
         return error.WrongToken;
     }
     log.info("OK: 'The capital of France is' -> Paris (weights + forward correct)", .{});
+    }
 
     // ---- O(1) per-layer decode at full scale ----
     // The staged forward prefill above does not populate recurrent/KV state, so
@@ -418,34 +420,20 @@ pub fn main(init: std.process.Init) !void {
                 dple.deinit();
                 dh.deinit();
                 dh = nh;
-                const nc = try copyBuf(alloc, io, platform, ple_st_out.conv);
-                ple_st_out.conv.deinit();
                 ple_conv_b.deinit();
-                ple_conv_b = nc;
+                ple_conv_b = ple_st_out.conv;
             }
             var dout: zml.Buffer = undefined;
             if (cfg.isFullAttention(i)) {
                 var out_full: BFull = undefined;
                 qsrun.run(io, .{ wbufs.layers[i], dh, st.layers[i].full, dcos, dsin, pos_b }, .{ &dout, &out_full }, .{ .wait = true });
-                const nf: BFull = .{
-                    .K = try copyBuf(alloc, io, platform, out_full.K),
-                    .V = try copyBuf(alloc, io, platform, out_full.V),
-                    .kgr = try copyBuf(alloc, io, platform, out_full.kgr),
-                    .psum = try copyBuf(alloc, io, platform, out_full.psum),
-                };
-                deinitFull(&out_full);
                 deinitFull(&st.layers[i].full);
-                st.layers[i].full = nf;
+                st.layers[i].full = out_full;
             } else {
                 var out_lin: BLinear = undefined;
                 gsrun.run(io, .{ wbufs.layers[i], dh, st.layers[i].linear }, .{ &dout, &out_lin }, .{ .wait = true });
-                const nl: BLinear = .{
-                    .S = try copyBuf(alloc, io, platform, out_lin.S),
-                    .conv = try copyBuf(alloc, io, platform, out_lin.conv),
-                };
-                deinitLinear(&out_lin);
                 deinitLinear(&st.layers[i].linear);
-                st.layers[i].linear = nl;
+                st.layers[i].linear = out_lin;
             }
             const nh = try copyBuf(alloc, io, platform, dout);
             dout.deinit();
