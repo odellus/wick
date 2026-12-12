@@ -627,8 +627,11 @@ threading the MTP KV state. `Model.EmbedRowsF` is the plain `[1,T,H]` embed.
 MLIR-emission recursion exceeds the default 8 MB main-thread stack. PJRT/IO are
 thread-affine (init on a spawned thread compiles, but execution then segfaults on
 the main thread), so the fix is to raise `RLIMIT_STACK` to 64 MB at startup and
-keep everything on one thread. The sequential scan is also the marginal prefill
-cost (~1.56 ms/tok); a chunked WY gated-delta-rule scan is the identified lever
-to parallelize it (BENCH §13 honest ceiling).
+keep everything on one thread. The sequential scan was investigated as a
+parallelization lever (chunked WY gated delta rule, 10.11) and found NOT viable:
+the stable forward-substitution form is 0.43x slower than the XLA-optimized
+unrolled stepN, and the fast nilpotent-Neumann-product form is f32-unstable on
+real activations (intermediate N^p ~1e12 -> NaN). The scan is only ~25% of
+prefill; the 72 GB f16 weight-read floor dominates (BENCH §13 honest ceiling).
 
 

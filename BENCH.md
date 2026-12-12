@@ -557,10 +557,32 @@ recurrent steps). MoE weight-read floor is ~60 GB -> 236 ms, so C=256 with a
 by two hardware/format facts vs the Metal reference (~1005-1060 tok/s on M3 Max,
 this model UD-Q4_K): (1) this box is ~256 GB/s vs M3 Max ~400 GB/s (1.56x); (2)
 Wick is f16-resident (~72 GB) while Metal runs native Q4_K (~20 GB) with
-dequant-in-kernel — which Wick forbids (ZML owns kernels). Bandwidth-parity
-~600-700 tok/s is reachable by parallelizing the scan (chunked WY gated delta
-rule); **full Metal parity requires native Q4_K WMMA kernels and is out of
-scope.** The chunked WY scan is the identified next lever.
+dequant-in-kernel — which Wick forbids (ZML owns kernels). **Full Metal parity
+requires native Q4_K WMMA kernels and is out of scope.**
+
+**The scan lever was tested and is NOT viable (10.11).** The chunked WY gated
+delta rule was derived (gated→ungated via D=exp(cumsum g), v'=v/D, q'=q*D;
+(I+tril(A,-1))W=diag(β)K, etc.), verified exact in numpy (1e-16) and in Zig vs
+`stepN` (L=16 out/S maxdiff 0; L=256 S maxdiff 8e-6). Two implementations were
+measured on a real GDN layer (warm):
+* **Stable forward-substitution** over L: L=64 `stepN` 3.20 ms vs WY 7.47 ms =
+  **0.43x (slower)** — the sequential small-vector solve costs more than the
+  XLA-optimized unrolled recurrence.
+* **Parallel nilpotent Neumann product** (I+N)⁻¹=(I−N)(I+N²)(I+N⁴)… (~10 batched
+  matmuls, no sequential loop): L=64 1.57x, L=256 `stepN` 7.90 ms vs WY 6.44 ms =
+  1.23x — but **numerically unstable in f32 on real activations**: with clustered
+  trained keys the intermediate N^p reaches ~1.95e12 (p=32) before nilpotency,
+  catastrophic cancellation/overflow → NaN → zero logits (server equivalence gate
+  failed all-zeros; confirmed in a numpy f32 sim). Unusable without a stable
+  blocked inverse.
+
+So the unrolled `stepN` is both faster-than-the-stable-WY and stable; the scan is
+only ~25% of prefill (30 GDN layers × 7.9 ms ≈ 237 ms of 960 ms), so even a free
+scan buys ≤~25%. **The dominant prefill cost is the 72 GB f16 weight-read floor,
+not the scan** — correcting the earlier hypothesis that the scan was THE lever.
+The reachable ceiling on this backend/format is ~263-330 tok/s; beyond that needs
+native-quantized kernels (forbidden). The WY code was reverted; the verified
+grouped-MoE server (263 tok/s) stands.
 
 ## Takeaways
 
