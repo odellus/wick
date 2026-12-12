@@ -677,5 +677,38 @@ is a *format* problem — now addressable in ZML.
   (mxfp4 / fp8_block32) or add a Q4_K Triton kernel. Sprint 11 decides by
   measurement (quality gates: Paris logit gt 17.114, GREEDY32 stream).
 
+## 13. Sprint 11 quantization architecture — affine-int4 + custom Triton kernels
+
+**Format decision (BENCH §15).** mxfp4 requant of Q4_K = 11.8% rel RMS (REJECTED:
+e2m1 grid {0,.5,1,1.5,2,3,4,6} mismatched to Gaussian weights + lost min offset);
+fp8 = 2.4% but 2x bandwidth. **Chosen: affine-int4** — Q4_K is *natively* affine
+(w = (d*d_sub)*q - (min*m_sub), q in [0,15] per 32), so pre-decode the 6-bit
+scales/mins to f16 on the host and keep packed 4-bit q + f16 scale/min resident
+(0.625 B/wt = 3.2x less than f16). Round-trip vs f32 Q4_K = 0.069% rel RMS —
+exact Q4_K quality, no requant grid mismatch.
+
+**Loader (11.3, BENCH §17).** `gguf.q4kAffine` repacks Q4_K nibbles (Q4_K pairs
+l/l+32; kernel pairs consecutive) + f16 scale/min. Verified on all 48 Q4_K
+tensors (12.88B elems): worst rel RMS 0.000692; affine 8.05 GB vs f16 25.77 GB.
+
+**Kernels (11.4, BENCH §16/18), hand-written in the ZML Triton DSL, proven on
+gfx1151:**
+- *Prefill tiled GEMM* `q4k_gemm_probe`: f16-throughout dequant-in-kernel,
+  M-masked, BM16/BN64/BK128/w4/s3. ~1.2x vs f16 XLA at M=32 (MoE expert /
+  bandwidth regime), parity at compute-heavy M=64. Dequant VALU competes with
+  MFMA issue -> ~35 GB/s cap.
+- *Decode GEMV* `q4k_gemv_probe`: row-per-CTA, elementwise mul + reduce (no
+  MFMA), BN16/BK512/w4/s3. **2.19x vs f16 XLA at M=1** (~50 GB/s). Larger BK
+  (wider loads, fewer iterations) is the dominant lever.
+
+**Roofline (honest).** Packed weights only win when the read dominates AND the
+kernel saturates bandwidth. At large M both paths are compute-bound at the same
+rate (no win); the lever pays at small M (decode, MoE experts at cap=32). The
+GEMV plateaus ~50 GB/s vs 256 peak — split-K / async-copy is the path to the full
+3.2x. **Status: 11.1-11.4 done (feasibility, format, loader, kernels proven +
+tuned). 11.5/11.6 (integrate into grouped MoE / dense + server quality gates)
+pending — requires runtime-M kernel refactor (comptime Config dims today) and
+GPU packed residency upload.**
+
 
 
