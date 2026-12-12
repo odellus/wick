@@ -463,7 +463,7 @@ pub fn main(init: std.process.Init) !void {
                 var demb = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(.init(.{ 1, 1, cfg.hidden_size }, .f16), emb_bytes));
                 var dple: zml.Buffer = undefined;
                 var ple_st_out: BPle = undefined;
-                p1run.run(io, .{ ple_wbufs, demb, dh, ple_conv_b }, .{ &dple, &ple_st_out }, .{ .wait = true });
+                p1run.run(io, .{ ple_wbufs, demb, dh, ple_conv_b }, .{ &dple, &ple_st_out }, .{ .wait = false });
                 demb.deinit();
                 dh.deinit();
                 dh = dple;
@@ -474,12 +474,12 @@ pub fn main(init: std.process.Init) !void {
             var dout: zml.Buffer = undefined;
             if (cfg.isFullAttention(i)) {
                 var out_full: BFull = undefined;
-                qsrun.run(io, .{ wbufs.layers[i], dh, st.layers[i].full, dcos, dsin, pos_b }, .{ &dout, &out_full }, .{ .wait = true });
+                qsrun.run(io, .{ wbufs.layers[i], dh, st.layers[i].full, dcos, dsin, pos_b }, .{ &dout, &out_full }, .{ .wait = false });
                 deinitFull(&st.layers[i].full);
                 st.layers[i].full = out_full;
             } else {
                 var out_lin: BLinear = undefined;
-                gsrun.run(io, .{ wbufs.layers[i], dh, st.layers[i].linear }, .{ &dout, &out_lin }, .{ .wait = true });
+                gsrun.run(io, .{ wbufs.layers[i], dh, st.layers[i].linear }, .{ &dout, &out_lin }, .{ .wait = false });
                 deinitLinear(&st.layers[i].linear);
                 st.layers[i].linear = out_lin;
             }
@@ -698,7 +698,7 @@ pub fn main(init: std.process.Init) !void {
                 // as in the T=1 loop — not before the whole layer pass.
                 if (has_ple and i == ple_layer) {
                     var dple2: zml.Buffer = undefined;
-                    p2run.run(io, .{ ple_wbufs, demb2, dh2, ple_conv_b }, .{ &dple2, &ple1, &ple2 }, .{ .wait = true });
+                    p2run.run(io, .{ ple_wbufs, demb2, dh2, ple_conv_b }, .{ &dple2, &ple1, &ple2 }, .{ .wait = false });
                     demb2.deinit();
                     dh2.deinit();
                     dh2 = dple2;
@@ -707,13 +707,13 @@ pub fn main(init: std.process.Init) !void {
                 if (cfg.isFullAttention(i)) {
                     var s1: BFull = undefined;
                     var s2: BFull = undefined;
-                    q2run.run(io, .{ wbufs.layers[i], dh2, st.layers[i].full, ca, sa, cb, sb, pa_b }, .{ &dout2, &s1, &s2 }, .{ .wait = true });
+                    q2run.run(io, .{ wbufs.layers[i], dh2, st.layers[i].full, ca, sa, cb, sb, pa_b }, .{ &dout2, &s1, &s2 }, .{ .wait = false });
                     st1s[i] = .{ .full = s1 };
                     st2s[i] = .{ .full = s2 };
                 } else {
                     var s1: BLinear = undefined;
                     var s2: BLinear = undefined;
-                    g2run.run(io, .{ wbufs.layers[i], dh2, st.layers[i].linear }, .{ &dout2, &s1, &s2 }, .{ .wait = true });
+                    g2run.run(io, .{ wbufs.layers[i], dh2, st.layers[i].linear }, .{ &dout2, &s1, &s2 }, .{ .wait = false });
                     st1s[i] = .{ .linear = s1 };
                     st2s[i] = .{ .linear = s2 };
                 }
