@@ -131,3 +131,14 @@ zig_binary(
         "@zml//zml",
     ],
 )
+
+zig_binary(
+    name = "qwen4_server",
+    main = "qwen4_server.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:wick",
+        "@zml//bazel",
+        "@zml//zml",
+    ],
+)
