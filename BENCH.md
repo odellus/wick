@@ -654,4 +654,25 @@ lever — NOT requantization to a ZML fp4/fp8 scheme. Feasibility of Triton
 custom_call on gfx1151 already proven (11.1, triton_probe). Dense + MoE expert
 gemms consume packed affine-int4; Wick declares, ZML executes.
 
+## 16. Sprint 11.4 — custom affine-int4 Triton GEMM proven on gfx1151
+
+`examples/q4k_gemm_probe.zig`: a hand-written Triton kernel (ZML `kernel.triton.Kernel`
+DSL) computing `y[M,N] = x[M,K] @ dequant(W)[K,N]` where W is affine-int4
+(packed 4-bit `q in [0,15]`, 2/byte along K + f16 `scale`/`min` per 32). In-kernel
+dequant `w = q*scale - min` (nibble unpack via `b.join(q&15, q>>4)`, block-scale
+broadcast), bf16 `b.dot` accumulate f32. Tiled BM=BN=BK=64, 2-D grid, K-loop with
+carried pointers. Host quantizes a random W, computes the f32 reference, compares.
+
+**Result (ROCm gfx1151): max_abs 0.02137, close_frac 1.0000 — PASS.** The custom
+dequant-in-kernel GEMM compiles (TTIR custom_call) and executes correctly. This is
+the bandwidth lever: weights read packed (~5 bits/wt) instead of f16.
+
+**Gotcha (cost a GPU memory-fault hang):** passing M/N/K as runtime scalar-by-value
+kernel args caused `HSA_STATUS_ERROR_MEMORY_FAULT` (PJRT then blocks forever on the
+faulted queue, looking like a hang at ~0% CPU/GPU). Fix: make M/N/K **comptime
+Config constants** (whole-tile probe, no masks). Also: packed bytes load as `.i8`
+(sign-extended) — mask `.bitAnd(0xff)` before nibble extraction; each exe arg leaf
+needs a DISTINCT spec tensor.
+
+
 
