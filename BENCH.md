@@ -1027,4 +1027,17 @@ another Triton iteration.**
 
 Reproduce: `bench/inkspren_q4/fetch_and_run.sh [T] [grid_y] [iters]`.
 
+**Integration path FOUND (zml commit b04431d): ZML's fly DSL already carries
+integer WMMA end-to-end.** FlyDSL's gfx11.wmma atom supports i8xi8->i32 with
+signA/signB/clamp (lib/Dialect/FlyROCDL/GFX11/MmaAtom.cpp -> rocdl.wmma_i32_
+16x16x16_iu8), and the `__gpu$xla.gpu.fly` custom call compiles+launches it —
+NO XLA C++ work needed. Added `MmaFlavor.gfx11_wmma_i8` (dsl/fly/builder.zig) +
+IR emit test + exact-parity GPU test (64x64x16 i8, all 4096 outputs exact).
+Also fixed a real Strix Halo bug: `rocm.ComputeCapability` lacked gfx1151, so
+computeCapability returned null and mmaFlavor fell back to cdna3_mfma on our
+RDNA3.5 chip — which also caused the pre-existing fly vector-add rocm test
+failure (found 0). zml/core suite now 212 passed / 0 failed on gfx1151.
+11.11 = write the Q4_K MoE kernel in fly (LDS-staged Q8 + per-group i8 MMA +
+immediate FMA affine-min correction + fused silu*mul), not XLA backend work.
+
 

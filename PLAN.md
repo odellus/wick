@@ -136,9 +136,12 @@ standalone HIP must run against the ZML sandbox lib.
 
 ### Sprint 11.11 plan — HIP integer-WMMA into the model path (next)
 
-1. Scope XLA custom-call registration: `__gpu$xla.gpu.triton` target lives in
-   XLA C++ (third_party/xla GPU runtime); find where triton kernels are loaded
-   (hsaco) + launched, add a `wick.q4_wmma` target with a C-ABI launcher.
+1. DONE (zml b04431d): no XLA C++ needed — ZML's fly DSL custom call
+   (`__gpu$xla.gpu.fly`) already lowers i8xi8->i32 gfx11 WMMA (FlyDSL
+   gfx11.wmma atom, signA/signB). Added MmaFlavor.gfx11_wmma_i8 + exact-parity
+   GPU test; fixed gfx1151 missing from rocm.ComputeCapability (Strix Halo
+   fell back to cdna3_mfma; also cured the pre-existing fly vector-add test
+   failure). zml/core: 212 passed / 0 failed.
 2. Write a Wick-native HIP kernel implementing the technique (NOT a copy —
    inkspren is GPL-3.0): Q8 per-32 quantize (amax/127, d, qsum), i8x i8->i32
    gfx11 WMMA on unpacked nibbles, immediate FMA affine-min correction into one
