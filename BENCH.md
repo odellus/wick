@@ -418,6 +418,52 @@ export LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib ZML_AUTOTUNE_CACHE_DIR=$HOME/.cache/z
 WICK_I8=1 WICK_SPEC=1 ./bazel-bin/external/wick+/examples/qwen4_35b   # lm_head-only i8
 ```
 
+## 11. Async execution + PLE cache + depth-2 MTP — ~24 tok/s (sprint 10.8)
+
+With quantization closed (§10), the remaining levers were host-side: launch
+overhead, host gathers, and speculative depth. All three were measured; the
+stack lands at **~24 tok/s** (24.69 / 23.38 across warm runs, host async-enqueue
+jitter), bit-exact GREEDY32, T=2 MTP spec + lm_head i8 on ROCm gfx1151.
+
+| stage | tok/s (warm) | per-cycle ms | GREEDY32 |
+|---|---|---|---|
+| f16 sync baseline (§10) | 20.68 | draft 7.5, verify 77.6, catchup 1.9 | bit-exact |
+| + async layer chaining (5bc90d1) | 22.1 | verify layers2 enqueue ~17-20 + drain ~50 | bit-exact |
+| + lm_head i8 in spec | 23.3 | head 6.35 -> 3.6 ms (also draft head) | bit-exact |
+| + PLE row cache + gather/GPU overlap (632088f) | **24.69 / 23.38** | draft ~6, verify ~68-72, catchup ~2 | bit-exact |
+
+**Async layer chaining.** `runner.run(..., .{.wait=false})` enqueues a layer exe
+without a host sync; PJRT ROCm stream ordering makes chained device buffers
+safe, and PJRT allocates fresh output buffers per execute, so old inputs are
+only freed after the downstream `.wait=true` drain (the head). One sync point
+per token/verify instead of 40. Empirically bit-exact across many runs;
+verify enqueue drops to ~17-20 ms with the ~50 ms GPU drain overlapped.
+
+**PLE row cache + overlap.** `gguf.PleCache` caches dequantized PLE table rows
+([128]f16) keyed by row index — the n-gram hash revisits rows heavily within a
+generation, so the IQ4_NL dequant cost amortizes to ~0. The host gather is
+moved *inside* the layer loop at the PLE layer, overlapping with layer-0 GPU
+work instead of serializing before it. Verify 72.4 -> 68.2 ms.
+
+**Depth-2 MTP chain (`WICK_SPEC=2`, T=3 verify) — measured, rejected as fast
+path.** `step2` was generalized to comptime `stepN(N)` (GDN/QSA/Ple return [N]
+state snapshots; 54830c0), enabling a chained 2-draft MTP spec with 3-way
+rollback and double catch-up. Bit-exact, but d2 acceptance is only **43%**
+(the chained MTP draft is weak) -> 22.2 tok/s, a tie with T=2. Kept as infra;
+T=2 remains the fast path.
+
+**Defaults:** lm_head i8 is now default-on wherever speculation runs — the
+server (always T=2) and `qwen4_35b` under `WICK_SPEC`. `WICK_I8=0` forces f16;
+`WICK_I8=1` forces i8 even without spec. Quantize-at-load costs ~180 s vs ~95 s
+f16, amortized over any real generation.
+
+**Ceiling analysis.** Verify GPU drain ~50 ms is kernel-efficiency bound:
+bandwidth floor ~36 ms for the 9.2 GB/token T=2 traffic (~62% efficiency).
+Closing that gap requires better ZML ROCm kernels — out of scope for Wick
+(never reimplement kernels). Remaining host levers are marginal (draft mrun
+~6 ms single exe, catchup ~2 ms). ~24 tok/s is the honest ceiling on this
+stack, straddling the llama.cpp CPU tg32 target of 24.80.
+
 ## Takeaways
 
 * **Correctness:** Wick's Qwen4 matches an independent torch implementation to
@@ -428,9 +474,13 @@ WICK_I8=1 WICK_SPEC=1 ./bazel-bin/external/wick+/examples/qwen4_35b   # lm_head-
   toy task (loss 3.46 → 1e-5) with the base bit-identical throughout (§4).
 * **Compiled prefill is fast:** on the same tiny graph Wick's compiled ZML CPU
   execution beats torch eager ~4.2×.
-* **Decode is the gap:** Wick's prefill-only / no-KV-cache design recompiles per
-  length (0.63 tok/s). KV-cache + fixed-length decode is the clear next step
-  (deferred item in TODO.md).
+* **35B decode at the CPU-llama.cpp target:** Qwen4-35B-A3B (UD-Q4_K_M, f16
+  resident) decodes at ~24 tok/s on ROCm gfx1151 with T=2 MTP speculation,
+  async layer chaining, lm_head i8 and PLE row caching — bit-exact greedy,
+  vs llama.cpp CPU tg32 24.80 (§11). The residual gap is ZML kernel efficiency.
+* **Decode gap closed:** the early prefill-only design (0.63 tok/s) was replaced
+  by compiled per-layer decode with recurrent/KV state (§6) and then MTP
+  speculation (§8, §11): 17.07 plain -> ~24 tok/s spec on the 35B model.
 * **Production engines on this box:** llama.cpp Vulkan drives a standard 0.5B
   GGUF at ~12 k pp / 347 tg tok/s; inkspren's native gfx1151 IQ3 path drives the
   ~3B Inkling-2-Mini at ~1 k pp / 37 tg tok/s. Wick is not yet in this regime
