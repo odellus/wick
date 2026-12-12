@@ -879,6 +879,48 @@ pub const Model = struct {
             }
         };
     }
+    /// Per-layer decode stages (bound compile workspace; thread state on host).
+    pub fn GdnStep(comptime cfg: Config) type {
+        return struct {
+            pub fn f(layer: Layer, hyper: Tensor, st: LinearState) struct { hyper: Tensor, st: LinearState } {
+                const a = layer.attn_hc.forward(hyper, cfg);
+                const r = layer.mixer.linear.step(a.mixed, st, cfg);
+                const h = inject(a.hyper, r.out, a.inject, cfg);
+                const m = layer.mlp_hc.forward(h, cfg);
+                const mo = layer.moe.forward(m.mixed, cfg);
+                return .{ .hyper = inject(m.hyper, mo, m.inject, cfg), .st = r.st };
+            }
+        };
+    }
+    pub fn QsaStep(comptime cfg: Config) type {
+        return struct {
+            pub fn f(layer: Layer, hyper: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor) struct { hyper: Tensor, st: FullState } {
+                const a = layer.attn_hc.forward(hyper, cfg);
+                const r = layer.mixer.full.step(a.mixed, cos, sin, st, pos, cfg);
+                const h = inject(a.hyper, r.out, a.inject, cfg);
+                const m = layer.mlp_hc.forward(h, cfg);
+                const mo = layer.moe.forward(m.mixed, cfg);
+                return .{ .hyper = inject(m.hyper, mo, m.inject, cfg), .st = r.st };
+            }
+        };
+    }
+    pub fn PleStep(comptime cfg: Config) type {
+        return struct {
+            pub fn f(ple: Ple, emb: Tensor, hyper: Tensor, st: Ple.State) struct { hyper: Tensor, st: Ple.State } {
+                const r = ple.step(emb, hyper, st, cfg);
+                return .{ .hyper = r.out, .st = r.st };
+            }
+        };
+    }
+    /// RoPE tables for a single decode token at runtime position pos.
+    pub fn RopeAtF(comptime cfg: Config) type {
+        return struct {
+            pub fn f(pos: Tensor) struct { cos: Tensor, sin: Tensor } {
+                const r = ropeTablesAt(pos.convert(.f32), 1, cfg);
+                return .{ .cos = r.cos, .sin = r.sin };
+            }
+        };
+    }
     pub fn RopeF(comptime cfg: Config, comptime T: i64) type {
         return struct {
             pub fn f() struct { cos: Tensor, sin: Tensor } {
