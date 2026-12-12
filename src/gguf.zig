@@ -1,0 +1,964 @@
+//! GGUF v3 reader + k-quant dequantizer + Qwen4-35B-A3B weight loader.
+//!
+//! Loads real quantized weights (unsloth UD-Q4_K_M / UD-Q8_K_XL shards) into
+//! the Wick Qwen4 Model shape. Dequantization formulas are transcribed from
+//! llama.cpp ggml-quants.c (q8_0, q4_K, q5_K, q6_K, iq4_xs) and verified
+//! against gguf-py in bench/gguf_parity.py.
+//!
+//! Weights are dequantized to f16 on the host (35B params -> ~66GB, fits the
+//! 124GB unified box; f32 would not) and uploaded as exe ARGUMENT buffers,
+//! not MLIR constants. The traced forward converts them to f32 at use
+//! (q4.convertWeights) so compute stays f32.
+//!
+//! GGUF layout notes: ne[0] is the fastest-varying dim, so a 2D tensor with
+//! dims (In, Out) is stored row-major [Out, In] (= torch nn.Linear weight).
+//! Wick dense() wants w[In, Out] -> transpose. Exceptions: token_embd
+//! (H, V) is already row-major [V, H] = Wick embed; ssm_conv1d (K, conv_dim)
+//! is row-major [conv_dim, K] = Wick conv_w. Fused tensors: attn_qkv_gate =
+//! qkv|z, ssm_beta_alpha = b|a, hc_*_down_inject = mix_down|inject_w.
+//! Skipped (out of scope): PLE n-gram tables, per_layer_token_embd, MTP
+//! (blk.40 nextn.*).
+const std = @import("std");
+const zml = @import("zml");
+const Tensor = @import("tensor.zig").Tensor;
+const q4 = @import("models/qwen4.zig");
+
+const log = std.log.scoped(.gguf);
+
+pub const Type = enum(u32) {
+    f32 = 0,
+    f16 = 1,
+    q8_0 = 8,
+    q4_K = 12,
+    q5_K = 13,
+    q6_K = 14,
+    iq4_xs = 23,
+    iq4_nl = 20,
+    bf16 = 30,
+    _,
+};
+
+pub const Info = struct {
+    name: []const u8,
+    dims: []const i64,
+    dtype: Type,
+    offset: u64,
+
+    pub fn count(self: Info) usize {
+        var n: usize = 1;
+        for (self.dims) |d| n *= @intCast(d);
+        return n;
+    }
+
+    pub fn byteSize(self: Info) usize {
+        const n = self.count();
+        return switch (self.dtype) {
+            .f32 => n * 4,
+            .f16, .bf16 => n * 2,
+            .q8_0 => n / 32 * 34,
+            .q4_K => n / 256 * 144,
+            .q5_K => n / 256 * 176,
+            .q6_K => n / 256 * 210,
+            .iq4_xs => n / 256 * 136,
+            .iq4_nl => n / 32 * 18,
+            else => std.debug.panic("unsupported ggml type {}", .{@intFromEnum(self.dtype)}),
+        };
+    }
+};
+
+// ---- header cursor ----
+
+const Cur = struct {
+    b: []const u8,
+    p: usize = 0,
+
+    fn take(self: *Cur, n: usize) []const u8 {
+        if (self.p + n > self.b.len) @panic("gguf header exceeds read buffer");
+        const s = self.b[self.p..][0..n];
+        self.p += n;
+        return s;
+    }
+    fn rdU8(self: *Cur) u8 { return self.take(1)[0]; }
+    fn rdU16(self: *Cur) u16 { return std.mem.readInt(u16, self.take(2)[0..2], .little); }
+    fn rdU32(self: *Cur) u32 { return std.mem.readInt(u32, self.take(4)[0..4], .little); }
+    fn rdU64(self: *Cur) u64 { return std.mem.readInt(u64, self.take(8)[0..8], .little); }
+    fn str(self: *Cur) []const u8 { return self.take(@intCast(self.rdU64())); }
+
+    fn skipVal(self: *Cur, t: u32) void {
+        switch (t) {
+            0, 1, 7 => _ = self.take(1),
+            2, 3 => _ = self.take(2),
+            4, 5, 6 => _ = self.take(4),
+            8 => _ = self.str(),
+            9 => {
+                const et = self.rdU32();
+                const n = self.rdU64();
+                for (0..@intCast(n)) |_| self.skipVal(et);
+            },
+            10, 11, 12 => _ = self.take(8),
+            else => std.debug.panic("bad gguf metadata type {}", .{t}),
+        }
+    }
+};
+
+/// PLE (per-layer n-gram hash embedding) constants from GGUF metadata.
+pub const PleMeta = struct {
+    layer: usize = 0,
+    ngram_size: usize = 0,
+    heads_per_ngram: usize = 0,
+    conv_kernel: usize = 0,
+    eos_token_id: i32 = 0,
+    image_token_id: i32 = 0,
+    head_dim: usize = 0,
+    n_heads: usize = 0,
+    multipliers: [8]u64 = undefined,
+    offsets: [64]u64 = undefined,
+    vocabs: [64]u64 = undefined,
+};
+
+pub const File = struct {
+    file: std.Io.File,
+    header: []u8,
+    infos: []Info,
+    data_offset: u64,
+    architecture: []const u8,
+    chat_template: ?[]const u8 = null,
+    tokens: []const []const u8 = &.{},
+    merges: []const []const u8 = &.{},
+    token_types: []const i32 = &.{},
+    eos_id: ?u32 = null,
+    bos_id: ?u32 = null,
+    pad_id: ?u32 = null,
+    ple: ?PleMeta = null,
+
+    pub fn open(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !File {
+        const file = try std.Io.Dir.openFile(.cwd(), io, path, .{});
+        errdefer file.close(io);
+        const header = try alloc.alloc(u8, 32 * 1024 * 1024);
+        errdefer alloc.free(header);
+        const nread = try file.readPositionalAll(io, header, 0);
+        var cur: Cur = .{ .b = header[0..nread] };
+        if (cur.rdU32() != 0x46554747) return error.NotGguf;
+        const ver = cur.rdU32();
+        if (ver != 3) return error.UnsupportedGgufVersion;
+        const nten = cur.rdU64();
+        const nkv = cur.rdU64();
+
+        var self: File = .{
+            .file = file,
+            .header = header,
+            .infos = try alloc.alloc(Info, @intCast(nten)),
+            .data_offset = 0,
+            .architecture = "",
+        };
+        var alignment: u32 = 32;
+        var ple: PleMeta = .{};
+        var ple_present = false;
+        for (0..@intCast(nkv)) |_| {
+            const key = cur.str();
+            const t = cur.rdU32();
+            if (std.mem.eql(u8, key, "general.alignment")) {
+                alignment = cur.rdU32();
+            } else if (std.mem.eql(u8, key, "general.architecture")) {
+                self.architecture = cur.str();
+            } else if (std.mem.eql(u8, key, "tokenizer.chat_template")) {
+                self.chat_template = cur.str();
+            } else if (std.mem.eql(u8, key, "tokenizer.ggml.tokens")) {
+                self.tokens = try readStrArray(alloc, &cur);
+            } else if (std.mem.eql(u8, key, "tokenizer.ggml.merges")) {
+                self.merges = try readStrArray(alloc, &cur);
+            } else if (std.mem.eql(u8, key, "tokenizer.ggml.token_type")) {
+                self.token_types = try readI32Array(alloc, &cur);
+            } else if (std.mem.eql(u8, key, "tokenizer.ggml.eos_token_id")) {
+                self.eos_id = cur.rdU32();
+            } else if (std.mem.eql(u8, key, "tokenizer.ggml.bos_token_id")) {
+                self.bos_id = cur.rdU32();
+            } else if (std.mem.eql(u8, key, "tokenizer.ggml.padding_token_id")) {
+                self.pad_id = cur.rdU32();
+            } else if (std.mem.eql(u8, key, "qwen4exp.ple.layers")) {
+                const et = cur.rdU32();
+                const n = cur.rdU64();
+                std.debug.assert(et == 5 and n >= 1);
+                ple.layer = @intCast(cur.rdU32());
+                for (1..@intCast(n)) |_| _ = cur.rdU32();
+                ple_present = true;
+            } else if (std.mem.eql(u8, key, "qwen4exp.ple.ngram_size")) {
+                ple.ngram_size = @intCast(cur.rdU32());
+            } else if (std.mem.eql(u8, key, "qwen4exp.ple.heads_per_ngram")) {
+                ple.heads_per_ngram = @intCast(cur.rdU32());
+            } else if (std.mem.eql(u8, key, "qwen4exp.ple.conv_kernel")) {
+                ple.conv_kernel = @intCast(cur.rdU32());
+            } else if (std.mem.eql(u8, key, "qwen4exp.ple.eos_token_id")) {
+                ple.eos_token_id = @bitCast(cur.rdU32());
+            } else if (std.mem.eql(u8, key, "qwen4exp.ple.image_token_id")) {
+                ple.image_token_id = @bitCast(cur.rdU32());
+            } else if (std.mem.eql(u8, key, "qwen4exp.embedding_length_per_layer_input")) {
+                ple.head_dim = @intCast(cur.rdU32());
+            } else if (std.mem.eql(u8, key, "qwen4exp.ple.layer_multipliers")) {
+                const et = cur.rdU32();
+                const n = cur.rdU64();
+                std.debug.assert(et == 10 and n <= 8);
+                for (0..@intCast(n)) |i| ple.multipliers[i] = cur.rdU64();
+            } else if (std.mem.eql(u8, key, "qwen4exp.ple.head_offsets")) {
+                const et = cur.rdU32();
+                const n = cur.rdU64();
+                std.debug.assert(et == 10 and n <= 64);
+                for (0..@intCast(n)) |i| ple.offsets[i] = cur.rdU64();
+            } else if (std.mem.eql(u8, key, "qwen4exp.ple.head_vocab_sizes")) {
+                const et = cur.rdU32();
+                const n = cur.rdU64();
+                std.debug.assert(et == 10 and n <= 64);
+                for (0..@intCast(n)) |i| ple.vocabs[i] = cur.rdU64();
+            } else {
+                cur.skipVal(t);
+            }
+        }
+        if (ple_present) {
+            ple.n_heads = (ple.ngram_size - 1) * ple.heads_per_ngram;
+            self.ple = ple;
+        }
+        for (self.infos) |*info| {
+            const name = cur.str();
+            const nd = cur.rdU32();
+            const dims = try alloc.alloc(i64, nd);
+            for (dims) |*d| d.* = @intCast(cur.rdU64());
+            const dt: Type = @enumFromInt(cur.rdU32());
+            const off = cur.rdU64();
+            info.* = .{ .name = name, .dims = dims, .dtype = dt, .offset = off };
+        }
+        self.data_offset = std.mem.alignForward(u64, @intCast(cur.p), @intCast(alignment));
+        return self;
+    }
+
+    pub fn close(self: *File, io: std.Io) void {
+        self.file.close(io);
+    }
+
+    pub fn get(self: File, name: []const u8) ?Info {
+        for (self.infos) |info| {
+            if (std.mem.eql(u8, info.name, name)) return info;
+        }
+        return null;
+    }
+
+    pub fn readRaw(self: File, io: std.Io, info: Info, buf: []u8) !void {
+        std.debug.assert(buf.len <= info.byteSize());
+        const n = try self.file.readPositionalAll(io, buf, self.data_offset + info.offset);
+        if (n != buf.len) return error.ShortRead;
+    }
+};
+
+fn readStrArray(alloc: std.mem.Allocator, cur: *Cur) ![]const []const u8 {
+    const et = cur.rdU32();
+    if (et != 8) return error.BadTokenizerArray;
+    const n = cur.rdU64();
+    const out = try alloc.alloc([]const u8, @intCast(n));
+    for (out) |*s| s.* = cur.str();
+    return out;
+}
+
+fn readI32Array(alloc: std.mem.Allocator, cur: *Cur) ![]const i32 {
+    const et = cur.rdU32();
+    if (et != 5) return error.BadTokenizerArray;
+    const n = cur.rdU64();
+    const out = try alloc.alloc(i32, @intCast(n));
+    for (out) |*v| v.* = @bitCast(cur.rdU32());
+    return out;
+}
+
+// ---- dequantization (formulas from llama.cpp ggml-quants.c) ----
+
+fn half(raw: []const u8, off: usize) f32 {
+    const bits = std.mem.readInt(u16, raw[off..][0..2], .little);
+    return @floatCast(@as(f16, @bitCast(bits)));
+}
+
+fn scaleMinK4(j: usize, q: []const u8) struct { d: u8, m: u8 } {
+    if (j < 4) return .{ .d = q[j] & 63, .m = q[j + 4] & 63 };
+    return .{
+        .d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
+        .m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+    };
+}
+
+const iq4nl = [16]i8{ -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+
+/// Dequantize `info` (raw bytes) into `out` (f32, info.count() elements).
+pub fn dequant(info: Info, raw: []const u8, out: []f32) void {
+    dequantRange(info, raw, out, 0, out.len);
+}
+
+/// Dequantize elements [lo, hi) of `out` (block-aligned for quant types).
+/// Thread-safe over disjoint ranges: each superblock is independent.
+pub fn dequantRange(info: Info, raw: []const u8, out: []f32, lo: usize, hi: usize) void {
+    std.debug.assert(raw.len == info.byteSize());
+    switch (info.dtype) {
+        .f32 => {
+            for (out[lo..hi], lo..) |*o, i| o.* = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+        },
+        .f16 => for (out[lo..hi], lo..) |*o, i| {
+            o.* = half(raw, i * 2);
+        },
+        .bf16 => for (out[lo..hi], lo..) |*o, i| {
+            const bits = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
+            o.* = @bitCast(@as(u32, bits) << 16);
+        },
+        .q8_0 => {
+            for (lo / 32..hi / 32) |b| {
+                const blk = raw[b * 34 ..][0..34];
+                const d = half(blk, 0);
+                for (0..32) |j| {
+                    const q: i8 = @bitCast(blk[2 + j]);
+                    out[b * 32 + j] = @as(f32, @floatFromInt(q)) * d;
+                }
+            }
+        },
+        .q4_K => {
+            for (lo / 256..hi / 256) |b| {
+                const blk = raw[b * 144 ..][0..144];
+                const d = half(blk, 0);
+                const min = half(blk, 2);
+                const scales = blk[4..16];
+                const qs = blk[16..144];
+                for (0..4) |g| {
+                    const j = g * 64;
+                    const s1 = scaleMinK4(g * 2, scales);
+                    const s2 = scaleMinK4(g * 2 + 1, scales);
+                    const d1 = d * @as(f32, @floatFromInt(s1.d));
+                    const m1 = min * @as(f32, @floatFromInt(s1.m));
+                    const d2 = d * @as(f32, @floatFromInt(s2.d));
+                    const m2 = min * @as(f32, @floatFromInt(s2.m));
+                    for (0..32) |l| {
+                        out[b * 256 + j + l] = d1 * @as(f32, @floatFromInt(qs[g * 32 + l] & 0xF)) - m1;
+                        out[b * 256 + j + 32 + l] = d2 * @as(f32, @floatFromInt(qs[g * 32 + l] >> 4)) - m2;
+                    }
+                }
+            }
+        },
+        .q5_K => {
+            for (lo / 256..hi / 256) |b| {
+                const blk = raw[b * 176 ..][0..176];
+                const d = half(blk, 0);
+                const min = half(blk, 2);
+                const scales = blk[4..16];
+                const qh = blk[16..48];
+                const qs = blk[48..176];
+                var bit1: u8 = 1;
+                var bit2: u8 = 2;
+                for (0..4) |g| {
+                    const j = g * 64;
+                    const s1 = scaleMinK4(g * 2, scales);
+                    const s2 = scaleMinK4(g * 2 + 1, scales);
+                    const d1 = d * @as(f32, @floatFromInt(s1.d));
+                    const m1 = min * @as(f32, @floatFromInt(s1.m));
+                    const d2 = d * @as(f32, @floatFromInt(s2.d));
+                    const m2 = min * @as(f32, @floatFromInt(s2.m));
+                    for (0..32) |l| {
+                        const h1: u8 = if (qh[l] & bit1 != 0) 16 else 0;
+                        const h2: u8 = if (qh[l] & bit2 != 0) 16 else 0;
+                        out[b * 256 + j + l] = d1 * @as(f32, @floatFromInt((qs[g * 32 + l] & 0xF) + h1)) - m1;
+                        out[b * 256 + j + 32 + l] = d2 * @as(f32, @floatFromInt((qs[g * 32 + l] >> 4) + h2)) - m2;
+                    }
+                    bit1 <<= 2;
+                    bit2 <<= 2;
+                }
+            }
+        },
+        .q6_K => {
+            for (lo / 256..hi / 256) |b| {
+                const blk = raw[b * 210 ..][0..210];
+                const d = half(blk, 208);
+                var ql: []const u8 = blk[0..128];
+                var qh: []const u8 = blk[128..192];
+                var sc: []const u8 = blk[192..208];
+                for (0..2) |g| {
+                    const n = g * 128;
+                    for (0..32) |l| {
+                        const is = l / 16;
+                        const q1: i32 = @as(i32, (ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                        const q2: i32 = @as(i32, (ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                        const q3: i32 = @as(i32, (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                        const q4v: i32 = @as(i32, (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                        const s = struct {
+                            fn f(x: u8) f32 {
+                                return @floatFromInt(@as(i8, @bitCast(x)));
+                            }
+                        }.f;
+                        out[b * 256 + n + l] = d * s(sc[is]) * @as(f32, @floatFromInt(q1));
+                        out[b * 256 + n + l + 32] = d * s(sc[is + 2]) * @as(f32, @floatFromInt(q2));
+                        out[b * 256 + n + l + 64] = d * s(sc[is + 4]) * @as(f32, @floatFromInt(q3));
+                        out[b * 256 + n + l + 96] = d * s(sc[is + 6]) * @as(f32, @floatFromInt(q4v));
+                    }
+                    ql = ql[64..];
+                    qh = qh[32..];
+                    sc = sc[8..];
+                }
+            }
+        },
+        .iq4_xs => {
+            for (lo / 256..hi / 256) |b| {
+                const blk = raw[b * 136 ..][0..136];
+                const d = half(blk, 0);
+                const sh = std.mem.readInt(u16, blk[2..4], .little);
+                const sl = blk[4..8];
+                const qs = blk[8..136];
+                for (0..8) |ib| {
+                    const ls: i32 = @as(i32, (sl[ib / 2] >> @intCast(4 * (ib % 2))) & 0xF) |
+                        (@as(i32, (sh >> @intCast(2 * ib)) & 3) << 4);
+                    const dl = d * @as(f32, @floatFromInt(ls - 32));
+                    for (0..16) |j| {
+                        out[b * 256 + ib * 32 + j] = dl * @as(f32, @floatFromInt(iq4nl[qs[ib * 16 + j] & 0xF]));
+                        out[b * 256 + ib * 32 + j + 16] = dl * @as(f32, @floatFromInt(iq4nl[qs[ib * 16 + j] >> 4]));
+                    }
+                }
+            }
+        },
+        .iq4_nl => {
+            for (lo / 32..hi / 32) |b| {
+                const blk = raw[b * 18 ..][0..18];
+                const d = half(blk, 0);
+                const qs = blk[2..18];
+                for (0..16) |j| {
+                    out[b * 32 + j] = d * @as(f32, @floatFromInt(iq4nl[qs[j] & 0xF]));
+                    out[b * 32 + j + 16] = d * @as(f32, @floatFromInt(iq4nl[qs[j] >> 4]));
+                }
+            }
+        },
+        else => std.debug.panic("unsupported ggml type {}", .{@intFromEnum(info.dtype)}),
+    }
+}
+
+/// Raw bytes needed for the first `n` elements (whole superblocks).
+pub fn rawPrefixSize(info: Info, n: usize) usize {
+    const fake: Info = .{ .name = info.name, .dims = &.{@intCast(n)}, .dtype = info.dtype, .offset = 0 };
+    return fake.byteSize();
+}
+
+/// Dequantize the first `out.len` elements (storage order) from a raw prefix.
+/// `out.len` must be a whole number of quant superblocks (256, or 32 for
+/// q8_0); f16/bf16/f32 accept any count.
+pub fn dequantN(info: Info, raw: []const u8, out: []f32) void {
+    const fake: Info = .{ .name = info.name, .dims = &.{@intCast(out.len)}, .dtype = info.dtype, .offset = 0 };
+    dequant(fake, raw[0..fake.byteSize()], out);
+}
+
+// ---- Qwen4 weight loading ----
+
+pub const Loaded = struct {
+    /// Spec Model: f16 Tensor leaves (distinct specs), correct cfg/tags.
+    spec: q4.Model,
+    /// PLE module spec (f16 leaves), uploaded separately after the Model.
+    ple: ?q4.Ple = null,
+    /// PLE hash constants (from GGUF metadata) + the per-layer embedding table.
+    ple_meta: ?PleMeta = null,
+    ple_table: ?Info = null,
+    /// Host f16 weight data in Model leaf order, then PLE leaves (uploadTree).
+    slices: []zml.Slice,
+    total_bytes: usize,
+    total_params: usize,
+};
+
+const load_threads = 16;
+
+/// Split [0, total) into <=load_threads chunks (each a multiple of align_to),
+/// run `worker(ctx, lo, hi)` on each in its own thread, join all.
+fn parallelChunks(comptime Ctx: type, ctx: Ctx, total: usize, align_to: usize, comptime worker: fn (Ctx, usize, usize) void) void {
+    const W = struct {
+        fn run(c: Ctx, lo: usize, hi: usize) void {
+            worker(c, lo, hi);
+        }
+    };
+    const chunk = std.mem.alignForward(usize, (total + load_threads - 1) / load_threads, align_to);
+    var threads: [load_threads]std.Thread = undefined;
+    var spawned: usize = 0;
+    var lo: usize = 0;
+    while (lo < total) : (lo += chunk) {
+        const hi = @min(lo + chunk, total);
+        threads[spawned] = std.Thread.spawn(.{}, W.run, .{ ctx, lo, hi }) catch @panic("thread spawn failed");
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |th| th.join();
+}
+
+const Loader = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    files: []const File,
+    slices: std.ArrayList(zml.Slice) = .empty,
+    scratch: []f32,
+    rawbuf: []u8,
+    total_bytes: usize = 0,
+    total_params: usize = 0,
+
+    fn find(self: *Loader, name: []const u8) Info {
+        for (self.files) |f| {
+            if (f.get(name)) |info| return info;
+        }
+        std.debug.panic("gguf tensor not found: {s}", .{name});
+    }
+
+    /// Dequantize named tensor into scratch (f32).
+    fn deq(self: *Loader, name: []const u8) []f32 {
+        const info = self.find(name);
+        const n = info.count();
+        std.debug.assert(n <= self.scratch.len and info.byteSize() <= self.rawbuf.len);
+        self.findFile(info).readRaw(self.io, info, self.rawbuf[0..info.byteSize()]) catch |e|
+            std.debug.panic("read {s}: {}", .{ name, e });
+        const raw = self.rawbuf[0..info.byteSize()];
+        const out = self.scratch[0..n];
+        const bs: usize = switch (info.dtype) {
+            .q8_0 => 32,
+            .f32, .f16, .bf16 => 1,
+            else => 256,
+        };
+        const Ctx = struct { info: Info, raw: []const u8, out: []f32 };
+        const W = struct {
+            fn f(c: Ctx, lo: usize, hi: usize) void {
+                dequantRange(c.info, c.raw, c.out, lo, hi);
+            }
+        };
+        parallelChunks(Ctx, .{ .info = info, .raw = raw, .out = out }, n, bs, W.f);
+        return out;
+    }
+
+    fn findFile(self: *Loader, info: Info) File {
+        for (self.files) |f| {
+            for (f.infos) |i| {
+                if (i.name.ptr == info.name.ptr) return f;
+            }
+        }
+        unreachable;
+    }
+
+    fn emit(self: *Loader, shape: zml.Shape, bytes: []u8) !Tensor {
+        std.debug.assert(bytes.len == shape.byteSize());
+        try self.slices.append(self.alloc, zml.Slice.init(shape, bytes));
+        self.total_bytes += bytes.len;
+        self.total_params += @intCast(shape.count());
+        return Tensor.init(shape.dims(), shape.dtype());
+    }
+
+    fn castF16(self: *Loader, data: []const f32) ![]u8 {
+        const bytes = try self.alloc.alloc(u8, data.len * 2);
+        const Ctx = struct { data: []const f32, bytes: []u8 };
+        const W = struct {
+            fn f(c: Ctx, lo: usize, hi: usize) void {
+                for (c.data[lo..hi], lo..) |v, i| {
+                    const h: f16 = @floatCast(v);
+                    std.mem.writeInt(u16, c.bytes[i * 2 ..][0..2], @bitCast(h), .little);
+                }
+            }
+        };
+        parallelChunks(Ctx, .{ .data = data, .bytes = bytes }, data.len, 1, W.f);
+        return bytes;
+    }
+
+    /// 1D / already-Wick-layout tensor (embed, conv1d, norms, biases).
+    fn direct(self: *Loader, name: []const u8, shape: zml.Shape) !Tensor {
+        const data = self.deq(name);
+        std.debug.assert(data.len == shape.count());
+        return self.emit(shape, try self.castF16(data));
+    }
+
+    /// ssm_a is stored as -exp(A_log) (the negative decay coefficient, see
+    /// llama.cpp qwen3next `gate = softplus * ssm_a`). Wick's GDN keeps a true
+    /// A_log and computes exp(A_log).neg(), so recover A_log = log(-ssm_a).
+    fn aLog(self: *Loader, name: []const u8, shape: zml.Shape) !Tensor {
+        const data = self.deq(name);
+        std.debug.assert(data.len == shape.count());
+        const tmp = try self.alloc.alloc(f32, data.len);
+        defer self.alloc.free(tmp);
+        for (data, 0..) |v, i| tmp[i] = @log(-v);
+        return self.emit(shape, try self.castF16(tmp));
+    }
+
+    /// 2D transpose: GGUF (in, out) row-major [out, in] -> Wick [in, out].
+    fn t2(self: *Loader, name: []const u8, in: i64, out: i64) !Tensor {
+        return self.t2part(name, in, out, 0, out);
+    }
+
+    /// Transpose rows [off..off+rows) of a fused GGUF (in, out_total) tensor.
+    fn t2part(self: *Loader, name: []const u8, in: i64, out_total: i64, off: i64, rows: i64) !Tensor {
+        const info = self.find(name);
+        std.debug.assert(info.dims.len == 2 and info.dims[0] == in and info.dims[1] == out_total);
+        const data = self.deq(name);
+        const bytes = try self.alloc.alloc(u8, @intCast(in * rows * 2));
+        const Ctx = struct { data: []const f32, bytes: []u8, in: i64, off: i64, rows: i64 };
+        const W = struct {
+            fn f(c: Ctx, lo: usize, hi: usize) void {
+                for (lo..hi) |i| {
+                    for (0..@intCast(c.rows)) |j| {
+                        const v = c.data[@intCast((c.off + @as(i64, @intCast(j))) * c.in + @as(i64, @intCast(i)))];
+                        const h: f16 = @floatCast(v);
+                        std.mem.writeInt(u16, c.bytes[(i * @as(usize, @intCast(c.rows)) + j) * 2 ..][0..2], @bitCast(h), .little);
+                    }
+                }
+            }
+        };
+        parallelChunks(Ctx, .{ .data = data, .bytes = bytes, .in = in, .off = off, .rows = rows }, @intCast(in), 1, W.f);
+        return self.emit(.init(.{ in, rows }, .f16), bytes);
+    }
+
+    /// Concat two transposed 2D tensors along the output axis (indexer q|k).
+    fn t2cat(self: *Loader, na: []const u8, nb: []const u8, in: i64, oa: i64, ob: i64) !Tensor {
+        const da = self.deq(na);
+        const ba = try self.castF16Transpose(da, in, oa);
+        const db = self.deq(nb);
+        const bb = try self.castF16Transpose(db, in, ob);
+        defer self.alloc.free(ba);
+        defer self.alloc.free(bb);
+        const out = oa + ob;
+        const bytes = try self.alloc.alloc(u8, @intCast(in * out * 2));
+        for (0..@intCast(in)) |i| {
+            const row: usize = @intCast(out);
+            @memcpy(bytes[i * row * 2 ..][0..@intCast(oa * 2)], ba[i * @as(usize, @intCast(oa)) * 2 ..][0..@intCast(oa * 2)]);
+            @memcpy(bytes[(i * row + @as(usize, @intCast(oa))) * 2 ..][0..@intCast(ob * 2)], bb[i * @as(usize, @intCast(ob)) * 2 ..][0..@intCast(ob * 2)]);
+        }
+        return self.emit(.init(.{ in, out }, .f16), bytes);
+    }
+
+    fn castF16Transpose(self: *Loader, data: []const f32, in: i64, out: i64) ![]u8 {
+        const bytes = try self.alloc.alloc(u8, @intCast(in * out * 2));
+        for (0..@intCast(in)) |i| {
+            for (0..@intCast(out)) |j| {
+                const v = data[@intCast(@as(i64, @intCast(j)) * in + @as(i64, @intCast(i)))];
+                const h: f16 = @floatCast(v);
+                std.mem.writeInt(u16, bytes[(i * @as(usize, @intCast(out)) + j) * 2 ..][0..2], @bitCast(h), .little);
+            }
+        }
+        return bytes;
+    }
+
+    /// Fused gate|up experts: GGUF (H, I, E) each -> Wick [E, H, 2I].
+    fn expertsGU(self: *Loader, ng: []const u8, nu: []const u8, E: i64, H: i64, I: i64) !Tensor {
+        const n: usize = @intCast(E * H * I);
+        const dg = self.deq(ng);
+        const bg = try self.castF16(dg[0..n]);
+        defer self.alloc.free(bg);
+        const du = self.deq(nu);
+        const bu = try self.castF16(du[0..n]);
+        defer self.alloc.free(bu);
+        const bytes = try self.alloc.alloc(u8, n * 4);
+        const Ctx = struct { bg: []const u8, bu: []const u8, bytes: []u8, h: usize, i: usize };
+        const W = struct {
+            fn f(c: Ctx, elo: usize, ehi: usize) void {
+                const h = c.h;
+                const i = c.i;
+                for (elo..ehi) |ei| {
+                    const sb = ei * h * i;
+                    const db = ei * h * 2 * i;
+                    var hb: usize = 0;
+                    while (hb < h) : (hb += 32) {
+                        var ib: usize = 0;
+                        while (ib < i) : (ib += 32) {
+                            for (ib..@min(ib + 32, i)) |ii| {
+                                for (hb..@min(hb + 32, h)) |hi| {
+                                    const src = (sb + ii * h + hi) * 2;
+                                    const dst = (db + hi * 2 * i + ii) * 2;
+                                    @memcpy(c.bytes[dst..][0..2], c.bg[src..][0..2]);
+                                    @memcpy(c.bytes[dst + i * 2 ..][0..2], c.bu[src..][0..2]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        parallelChunks(Ctx, .{ .bg = bg, .bu = bu, .bytes = bytes, .h = @intCast(H), .i = @intCast(I) }, @intCast(E), 1, W.f);
+        return self.emit(.init(.{ E, H, 2 * I }, .f16), bytes);
+    }
+
+    /// Down experts: GGUF (I, H, E) -> Wick [E, I, H].
+    fn expertsDown(self: *Loader, name: []const u8, E: i64, I: i64, H: i64) !Tensor {
+        const data = self.deq(name);
+        const bytes = try self.alloc.alloc(u8, data.len * 2);
+        const Ctx = struct { data: []const f32, bytes: []u8, h: usize, i: usize };
+        const W = struct {
+            fn f(c: Ctx, elo: usize, ehi: usize) void {
+                const h = c.h;
+                const i = c.i;
+                for (elo..ehi) |ei| {
+                    const sb = ei * h * i;
+                    const db = ei * i * h;
+                    var hb: usize = 0;
+                    while (hb < h) : (hb += 32) {
+                        var ib: usize = 0;
+                        while (ib < i) : (ib += 32) {
+                            for (ib..@min(ib + 32, i)) |ii| {
+                                for (hb..@min(hb + 32, h)) |hi| {
+                                    const v = c.data[sb + hi * i + ii];
+                                    const hv: f16 = @floatCast(v);
+                                    std.mem.writeInt(u16, c.bytes[(db + ii * h + hi) * 2 ..][0..2], @bitCast(hv), .little);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        parallelChunks(Ctx, .{ .data = data, .bytes = bytes, .h = @intCast(H), .i = @intCast(I) }, @intCast(E), 1, W.f);
+        return self.emit(.init(.{ E, I, H }, .f16), bytes);
+    }
+};
+
+/// Load a full Qwen4-35B-A3B from GGUF shards (skips PLE / MTP / n-gram).
+pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg: q4.Config) !Loaded {
+    const H = cfg.hidden_size;
+    const V = cfg.vocab_size;
+    const E = cfg.num_experts;
+    const I = cfg.moe_intermediate_size;
+    const Is = cfg.shared_expert_intermediate_size;
+    const hc = cfg.hc_count;
+    const lr = cfg.hc_lowrank;
+    const nk = cfg.linear_num_key_heads;
+    const nv = cfg.linear_num_value_heads;
+    const dk = cfg.linear_key_head_dim;
+    const dv = cfg.linear_value_head_dim;
+    const key_dim = nk * dk;
+    const value_dim = nv * dv;
+    const conv_dim = 2 * key_dim + value_dim;
+    const K = cfg.linear_conv_kernel_dim;
+    const heads = cfg.num_attention_heads;
+    const kv = cfg.num_key_value_heads;
+    const hd = cfg.head_dim;
+    const nq = cfg.indexer_n_heads;
+    const idh = cfg.indexer_head_dim;
+
+    var ld: Loader = .{
+        .alloc = alloc,
+        .io = io,
+        .files = files,
+        .scratch = try alloc.alloc(f32, @intCast(V * H)),
+        .rawbuf = try alloc.alloc(u8, @intCast(@divTrunc(V * H, 32) * 34 + 4096)),
+    };
+    defer alloc.free(ld.scratch);
+    defer alloc.free(ld.rawbuf);
+
+    var m: q4.Model = undefined;
+    m.cfg = cfg;
+    // Emission order MUST match declaration order, because uploadTree and the
+    // zml flatten consume leaves in declaration order:
+    //   Model: embed, layers, final_mix, lm_head
+    //   Layer: mixer, moe, attn_hc, mlp_hc
+    m.embed = try ld.direct("token_embd.weight", .init(.{ V, H }, .f16));
+    const layers = try alloc.alloc(q4.Layer, cfg.num_layers);
+    var namebuf: [128]u8 = undefined;
+    for (layers, 0..) |*layer, li| {
+        const p = try std.fmt.bufPrint(&namebuf, "blk.{d}.", .{li});
+        const N = struct {
+            fn f(buf: []u8, prefix: []const u8, suffix: []const u8) []const u8 {
+                const r = std.fmt.bufPrint(buf, "{s}{s}", .{ prefix, suffix }) catch @panic("name too long");
+                return r;
+            }
+        }.f;
+        var nb2: [128]u8 = undefined;
+        var nb3: [128]u8 = undefined;
+        if (cfg.isFullAttention(li)) {
+            layer.mixer = .{ .full = .{
+                .q_proj = try ld.t2(N(&nb2, p, "attn_q.weight"), H, heads * 2 * hd),
+                .k_proj = try ld.t2(N(&nb2, p, "attn_k.weight"), H, kv * hd),
+                .v_proj = try ld.t2(N(&nb2, p, "attn_v.weight"), H, kv * hd),
+                .o_proj = try ld.t2(N(&nb2, p, "attn_output.weight"), heads * hd, H),
+                .q_norm_w = try ld.direct(N(&nb2, p, "attn_q_norm.weight"), .init(.{hd}, .f16)),
+                .k_norm_w = try ld.direct(N(&nb2, p, "attn_k_norm.weight"), .init(.{hd}, .f16)),
+                .indexer = .{
+                    .qk_proj = try ld.t2cat(N(&nb2, p, "indexer.q_proj.weight"), N(&nb3, p, "indexer.k_proj.weight"), H, nq * idh, idh),
+                    .q_norm_w = try ld.direct(N(&nb2, p, "indexer.q_norm.weight"), .init(.{idh}, .f16)),
+                    .k_norm_w = try ld.direct(N(&nb2, p, "indexer.k_norm.weight"), .init(.{idh}, .f16)),
+                },
+            } };
+        } else {
+            layer.mixer = .{ .linear = .{
+                .in_proj_qkv = try ld.t2part(N(&nb2, p, "attn_qkv_gate.weight"), H, conv_dim + value_dim, 0, conv_dim),
+                .in_proj_z = try ld.t2part(N(&nb2, p, "attn_qkv_gate.weight"), H, conv_dim + value_dim, conv_dim, value_dim),
+                .in_proj_b = try ld.t2part(N(&nb2, p, "ssm_beta_alpha.weight"), H, 2 * nv, 0, nv),
+                .in_proj_a = try ld.t2part(N(&nb2, p, "ssm_beta_alpha.weight"), H, 2 * nv, nv, nv),
+                .conv_w = try ld.direct(N(&nb2, p, "ssm_conv1d.weight"), .init(.{ conv_dim, K }, .f16)),
+                .dt_bias = try ld.direct(N(&nb2, p, "ssm_dt.bias"), .init(.{nv}, .f16)),
+                .A_log = try ld.aLog(N(&nb2, p, "ssm_a"), .init(.{nv}, .f16)),
+                .norm_w = try ld.direct(N(&nb2, p, "ssm_norm.weight"), .init(.{dv}, .f16)),
+                .out_proj = try ld.t2(N(&nb2, p, "ssm_out.weight"), value_dim, H),
+            } };
+        }
+        layer.moe = .{
+            .router_w = try ld.t2(N(&nb2, p, "ffn_gate_inp.weight"), H, E),
+            .gate_up = try ld.expertsGU(N(&nb2, p, "ffn_gate_exps.weight"), N(&nb3, p, "ffn_up_exps.weight"), E, H, I),
+            .down = try ld.expertsDown(N(&nb2, p, "ffn_down_exps.weight"), E, I, H),
+            .shared_gate = try ld.t2(N(&nb2, p, "ffn_gate_shexp.weight"), H, Is),
+            .shared_up = try ld.t2(N(&nb2, p, "ffn_up_shexp.weight"), H, Is),
+            .shared_down = try ld.t2(N(&nb2, p, "ffn_down_shexp.weight"), Is, H),
+            .shared_gate_w = try ld.direct(N(&nb2, p, "ffn_gate_inp_shexp.weight"), .init(.{ H, 1 }, .f16)),
+        };
+        layer.attn_hc = .{
+            .norm_w = try ld.direct(N(&nb2, p, "hc_attn_norm.weight"), .init(.{hc * H}, .f16)),
+            .mix_down = try ld.t2part(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, 0, lr),
+            .mix_up = try ld.t2(N(&nb2, p, "hc_attn_up.weight"), lr, hc * H),
+            .inject_w = try ld.t2part(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, lr, hc),
+        };
+        layer.mlp_hc = .{
+            .norm_w = try ld.direct(N(&nb2, p, "hc_ffn_norm.weight"), .init(.{hc * H}, .f16)),
+            .mix_down = try ld.t2part(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, 0, lr),
+            .mix_up = try ld.t2(N(&nb2, p, "hc_ffn_up.weight"), lr, hc * H),
+            .inject_w = try ld.t2part(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, lr, hc),
+        };
+        if (li % 10 == 0) log.info("loaded layer {d}/{d} ({d:.1} GB f16 so far)", .{ li, cfg.num_layers, @as(f64, @floatFromInt(ld.total_bytes)) / 1e9 });
+    }
+    m.layers = layers;
+    m.final_mix = .{
+        .norm_w = try ld.direct("output_hc_norm.weight", .init(.{hc * H}, .f16)),
+        .mix_down = try ld.t2("output_hc_down.weight", hc * H, lr),
+        .mix_up = try ld.t2("output_hc_up.weight", lr, hc * H),
+        .inject_w = null,
+    };
+    m.lm_head = try ld.t2("output.weight", H, V);
+
+    // PLE (per-layer n-gram embeddings): present only in some checkpoints.
+    // Emitted AFTER the Model leaves so uploadTree(Model) then uploadTree(Ple)
+    // consume the flat slice array in order.
+    var ple_spec: ?q4.Ple = null;
+    var ple_meta: ?PleMeta = null;
+    var ple_table: ?Info = null;
+    for (files) |f| {
+        if (f.ple) |pm| {
+            ple_meta = pm;
+            var nb: [128]u8 = undefined;
+            const pp = try std.fmt.bufPrint(&nb, "blk.{d}.", .{pm.layer});
+            const N = struct {
+                fn mk(buf: []u8, prefix: []const u8, suffix: []const u8) []const u8 {
+                    return std.fmt.bufPrint(buf, "{s}{s}", .{ prefix, suffix }) catch @panic("name too long");
+                }
+            }.mk;
+            var nb2: [128]u8 = undefined;
+            ple_spec = .{
+                .key = try ld.t2(N(&nb2, pp, "ple_key.weight"), H, hc * H),
+                .value = try ld.t2(N(&nb2, pp, "ple_value.weight"), H, H),
+                .norm_key = try ld.direct(N(&nb2, pp, "ple_norm_key.weight"), .init(.{hc * H}, .f16)),
+                .norm_query = try ld.direct(N(&nb2, pp, "ple_norm_query.weight"), .init(.{hc * H}, .f16)),
+                .norm_conv = try ld.direct(N(&nb2, pp, "ple_norm_conv.weight"), .init(.{hc * H}, .f16)),
+                .conv_w = try ld.direct(N(&nb2, pp, "ple_conv1d.weight"), .init(.{ hc * H, cfg.ple_conv_kernel }, .f16)),
+            };
+            ple_table = ld.find("per_layer_token_embd.weight");
+            log.info("PLE active at layer {d}: ngram={d} heads={d} head_dim={d}", .{ pm.layer, pm.ngram_size, pm.n_heads, pm.head_dim });
+            break;
+        }
+    }
+    return .{
+        .spec = m,
+        .ple = ple_spec,
+        .ple_meta = ple_meta,
+        .ple_table = ple_table,
+        .slices = try ld.slices.toOwnedSlice(alloc),
+        .total_bytes = ld.total_bytes,
+        .total_params = ld.total_params,
+    };
+}
+
+// ---- buffer upload (spec tree + flat host slices -> Buffer tree) ----
+
+pub fn BufTree(comptime T: type) type {
+    return zml.meta.MapType(Tensor, zml.Buffer).map(T);
+}
+
+/// Upload host slices into a Buffer tree mirroring `tmpl` (the spec Model).
+/// Leaves are consumed in the same order loadQwen4 emitted them.
+pub fn uploadTree(comptime T: type, alloc: std.mem.Allocator, tmpl: T, slices: []const zml.Slice, cur: *usize, io: std.Io, plat: *const zml.Platform) !BufTree(T) {
+    if (T == Tensor) {
+        const s = slices[cur.*];
+        cur.* += 1;
+        const buf = zml.Buffer.fromSlice(io, plat, s);
+        // fromSlice copies to device synchronously; release the host copy so
+        // peak residency stays ~weight-size (not 2x) on the unified box.
+        alloc.free(s.bytes);
+        return buf;
+    }
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| {
+            var out: BufTree(T) = undefined;
+            inline for (s.field_names) |fname| {
+                @field(out, fname) = try uploadTree(@TypeOf(@field(tmpl, fname)), alloc, @field(tmpl, fname), slices, cur, io, plat);
+            }
+            return out;
+        },
+        .pointer => |p| {
+            if (p.size != .slice) @compileError("uploadTree: only slices supported");
+            const out = try std.heap.page_allocator.alloc(BufTree(p.child), tmpl.len);
+            for (tmpl, 0..) |elem, i| out[i] = try uploadTree(p.child, alloc, elem, slices, cur, io, plat);
+            return out;
+        },
+        .optional => |o| {
+            if (tmpl) |payload| return try uploadTree(o.child, alloc, payload, slices, cur, io, plat);
+            return null;
+        },
+        .@"union" => {
+            switch (tmpl) {
+                inline else => |payload, tag| return @unionInit(BufTree(T), @tagName(tag), try uploadTree(@TypeOf(payload), alloc, payload, slices, cur, io, plat)),
+            }
+        },
+        else => return tmpl,
+    }
+}
+
+// ---- PLE host-side n-gram hash + row gather ----
+
+/// Compute the PLE gathered embedding for positions hist[lo..hi] as f16 bytes
+/// [(hi-lo), n_heads*head_dim] (head dimension slowest, matching ggml get_rows
+/// + reshape_2d). The n-gram hash and IQ4_NL row dequant run on the host; only
+/// the small gathered embedding is uploaded, never the 11.5GB table. Missing
+/// or EOS predecessors reset the n-gram window to EOS (ggml set_input).
+pub fn pleEmbed(alloc: std.mem.Allocator, io: std.Io, files: []const File, table: Info, meta: PleMeta, hist: []const i32, lo: usize, hi: usize) ![]u8 {
+    std.debug.assert(table.dtype == .iq4_nl);
+    var tfile: ?File = null;
+    for (files) |f| {
+        for (f.infos) |i| {
+            if (i.name.ptr == table.name.ptr) {
+                tfile = f;
+                break;
+            }
+        }
+        if (tfile != null) break;
+    }
+    const f = tfile orelse return error.TableNotFound;
+    const n_heads = meta.n_heads;
+    const hd = meta.head_dim;
+    const ng = meta.ngram_size;
+    const per_gram = meta.heads_per_ngram;
+    const eos: i64 = meta.eos_token_id;
+    std.debug.assert(ng <= 8 and hd <= 128 and n_heads <= 64);
+    const T = hi - lo;
+    const out = try alloc.alloc(u8, T * n_heads * hd * 2);
+    const row_bytes = hd / 32 * 18;
+    var rowbuf: [72]u8 = undefined;
+    var vals: [128]f32 = undefined;
+    std.debug.assert(row_bytes <= rowbuf.len);
+    const fake: Info = .{ .name = table.name, .dims = &.{@intCast(hd)}, .dtype = .iq4_nl, .offset = 0 };
+    for (lo..hi) |p| {
+        var ctx: [8]i64 = undefined;
+        ctx[0] = hist[p];
+        var cut = false;
+        for (1..ng) |s| {
+            var t: i64 = -1;
+            if (!cut and p >= s) t = hist[p - s];
+            cut = cut or t < 0 or t == eos;
+            ctx[s] = if (cut) eos else t;
+        }
+        for (2..ng + 1) |n| {
+            var mixed: u64 = @as(u64, @intCast(ctx[0])) *% meta.multipliers[0];
+            for (1..n) |j| mixed ^= @as(u64, @intCast(ctx[j])) *% meta.multipliers[j];
+            const base = (n - 2) * per_gram;
+            for (0..per_gram) |g| {
+                const h = base + g;
+                const row = mixed % meta.vocabs[h] + meta.offsets[h];
+                const off = f.data_offset + table.offset + row * row_bytes;
+                const nr = try f.file.readPositionalAll(io, rowbuf[0..row_bytes], off);
+                if (nr != row_bytes) return error.ShortRead;
+                dequantN(fake, rowbuf[0..row_bytes], vals[0..hd]);
+                const dst = ((p - lo) * n_heads + h) * hd;
+                for (0..hd) |e| {
+                    const hv: f16 = @floatCast(vals[e]);
+                    std.mem.writeInt(u16, out[(dst + e) * 2 ..][0..2], @bitCast(hv), .little);
+                }
+            }
+        }
+    }
+    return out;
+}

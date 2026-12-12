@@ -87,3 +87,25 @@ zig_binary(
         "@zml//zml",
     ],
 )
+
+zig_binary(
+    name = "gguf_check",
+    main = "gguf_check.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:wick",
+        "@zml//bazel",
+        "@zml//zml",
+    ],
+)
+
+zig_binary(
+    name = "qwen4_35b",
+    main = "qwen4_35b.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:wick",
+        "@zml//bazel",
+        "@zml//zml",
+    ],
+)

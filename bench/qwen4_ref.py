@@ -26,7 +26,7 @@ CFG = dict(V=32, H=16, L=4, interval=4,
 
 def rms_norm(x, w, eps):
     ms = x.pow(2).mean(-1, keepdim=True)
-    return x * torch.rsqrt(ms + eps) * (1.0 + w)
+    return x * torch.rsqrt(ms + eps) * w
 
 
 def rms_norm_gated(x, w, gate, eps):
@@ -86,8 +86,8 @@ def gdn(x, p, cfg):
     a = x @ p['in_proj_a']
     g = -torch.exp(p['A_log']) * softplus(a + p['dt_bias'])
     reps = nv // nk
-    qh = l2norm(q.repeat_interleave(reps, dim=2), 3, 1e-6) / math.sqrt(dk)
-    kh = l2norm(k.repeat_interleave(reps, dim=2), 3, 1e-6)
+    qh = l2norm(q.repeat(1, 1, reps, 1), 3, 1e-6)
+    kh = l2norm(k.repeat(1, 1, reps, 1), 3, 1e-6)
     S = torch.zeros(B, nv, dk, dv)
     outs = []
     for t in range(T):
@@ -102,7 +102,7 @@ def gdn(x, p, cfg):
         S = S + kt * delta.reshape(B, nv, 1, dv)
         ot = (S * qt).sum(2).reshape(B, nv, 1, dv)
         outs.append(ot)
-    core = torch.cat(outs, dim=2).transpose(1, 2).reshape(B * T * nv, dv)
+    core = torch.cat(outs, dim=2).transpose(1, 2).reshape(B * T * nv, dv) / math.sqrt(dv)
     zf = z.reshape(B * T * nv, dv)  # time-major, aligned with core (T>1 safe)
     normed = rms_norm_gated(core, p['norm_w'], zf, cfg['eps'])
     return normed.reshape(B, T, value_dim) @ p['out_proj']

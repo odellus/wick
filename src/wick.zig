@@ -18,6 +18,7 @@ pub const vmap = @import("vmap.zig").vmap;
 pub const optim = @import("optim.zig");
 pub const nn = @import("nn.zig");
 pub const quant = @import("quant.zig");
+pub const gguf = @import("gguf.zig");
 pub const models = struct {
     pub const qwen4 = @import("models/qwen4.zig");
 };

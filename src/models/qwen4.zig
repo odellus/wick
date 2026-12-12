@@ -64,6 +64,11 @@ pub const Config = struct {
     hc_count: i64 = 4,
     hc_lowrank: i64 = 256,
     rms_norm_eps: f64 = 1e-6,
+    // PLE (per-layer n-gram hash embeddings); ple_layer=null disables it.
+    ple_layer: ?usize = null,
+    ple_ngram_size: i64 = 3,
+    ple_conv_kernel: i64 = 4,
+    ple_head_dim: i64 = 128,
 
     pub fn isFullAttention(self: Config, layer_idx: usize) bool {
         return (layer_idx + 1) % self.full_attention_interval == 0;
@@ -85,7 +90,18 @@ fn dimsCopy(t: Tensor) [MAX_RANK]i64 {
 pub fn dense(x: Tensor, w: Tensor) Tensor {
     const in = x.dim(x.rank() - 1);
     const n: i64 = @intCast(@divExact(x.count(), @as(usize, @intCast(in))));
-    const y = x.reshape(.{ n, in }).matmul(w);
+    // Mixed precision: run the gemm in the weight's dtype (f16 resident weights,
+    // f32 accumulate on GPU) so weights are never duplicated to f32; return to
+    // the activation dtype. No-op when dtypes already match (f32 parity tests).
+    const xdt = x.dtype();
+    const wdt = w.dtype();
+    // Compute in the ACTIVATION dtype (f32): convert the weight up, not the
+    // activation down. f16 gemm on ROCm autotunes to different reduction orders
+    // per compile, and the tiny per-layer deltas compound chaotically over 40
+    // layers into a wrong token. f32 gemm is stable. Per-layer executables keep
+    // the f32 weight temporary bounded to one layer.
+    const wm = if (wdt != xdt) w.convert(xdt) else w;
+    const y = x.reshape(.{ n, in }).matmul(wm);
     var d = dimsCopy(x);
     d[x.rank() - 1] = w.dim(1);
     return y.reshape(d[0..x.rank()]);
@@ -99,23 +115,27 @@ fn bmmNd(a: Tensor, b: Tensor) Tensor {
     const n = b.dim(b.rank() - 1);
     std.debug.assert(b.rank() <= a.rank() and b.dim(b.rank() - 2) == k);
     const lead: i64 = @intCast(@divExact(a.count(), @as(usize, @intCast(m * k))));
+    const adt = a.dtype();
+    const bdt = b.dtype();
+    const bm = if (bdt != adt) b.convert(adt) else b;
     const af = a.reshape(.{ lead, m, k });
     var bd = dimsCopy(a);
     bd[a.rank() - 2] = k;
     bd[a.rank() - 1] = n;
-    const bf = b.broadcastTo(.init(bd[0..a.rank()], b.dtype())).reshape(.{ lead, k, n });
+    const bf = bm.broadcastTo(.init(bd[0..a.rank()], adt)).reshape(.{ lead, k, n });
     const y = af.bmm(bf);
     var d = dimsCopy(a);
     d[a.rank() - 1] = n;
     return y.reshape(d[0..a.rank()]);
 }
 
-/// RMSNorm over the last axis with (1+w) gain (Qwen4 convention).
+/// RMSNorm over the last axis with plain gain w (llama.cpp build_norm: cur*w).
 fn rmsNorm(x: Tensor, w: Tensor, eps: f64) Tensor {
     const d = x.dim(x.rank() - 1);
     const ms = x.square().sumAxis(@intCast(x.rank() - 1)).scale(1.0 / @as(f64, @floatFromInt(d)));
     const normed = x.mul(ms.add(Tensor.scalar(eps, x.dtype())).rsqrt());
-    return normed.mul(w.onesLike().add(w).broadcastTo(x.shape()));
+    const wg = if (w.dtype() != x.dtype()) w.convert(x.dtype()) else w;
+    return normed.mul(wg.broadcastTo(x.shape()));
 }
 
 /// RMSNorm then gate (DeltaNet output norm; weight is plain w, gate sigmoid).
@@ -123,7 +143,8 @@ fn rmsNormGated(x: Tensor, w: Tensor, gate: Tensor, eps: f64) Tensor {
     const d = x.dim(x.rank() - 1);
     const ms = x.square().sumAxis(@intCast(x.rank() - 1)).scale(1.0 / @as(f64, @floatFromInt(d)));
     const normed = x.mul(ms.add(Tensor.scalar(eps, x.dtype())).rsqrt());
-    return normed.mul(w.broadcastTo(x.shape())).mul(gate.sigmoid());
+    const wg = if (w.dtype() != x.dtype()) w.convert(x.dtype()) else w;
+    return normed.mul(wg.broadcastTo(x.shape())).mul(gate.sigmoid());
 }
 
 /// Partial RoPE on the last axis. cos/sin must already broadcast to x's shape
@@ -145,15 +166,46 @@ fn rope(x: Tensor, cos: Tensor, sin: Tensor, rot: i64) Tensor {
 fn causalConv1d(x: Tensor, w: Tensor, K: i64) Tensor {
     const T = x.dim(1);
     const C = x.dim(2);
+    const wg = if (w.dtype() != x.dtype()) w.convert(x.dtype()) else w;
     const padded = x.padAxis(1, K - 1, 0);
     var acc: ?Tensor = null;
     for (0..@intCast(K)) |j| {
         const win = padded.slice1d(1, @intCast(j), T);
-        const wj = w.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, C });
+        const wj = wg.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, C });
         const term = win.mul(wj);
         acc = if (acc) |a| a.add(term) else term;
     }
     return acc.?.silu();
+}
+
+/// Group-RMSNorm: x[B,T,hc*H] normalized per hc stream over H, gain w[hc*H].
+fn groupNorm(x: Tensor, w: Tensor, cfg: Config) Tensor {
+    const B = x.dim(0);
+    const T = x.dim(1);
+    const hc = cfg.hc_count;
+    const H = cfg.hidden_size;
+    const x4 = x.reshape(.{ B, T, hc, H });
+    return rmsNorm(x4, w.reshape(.{ hc, H }), cfg.rms_norm_eps).reshape(.{ B, T, hc * H });
+}
+
+/// Depthwise causal conv1d with dilation `dil`, left pad (K-1)*dil. x[B,T,C],
+/// w[C,K]. out[t,c] = sum_k w[c,k]*x[t-(K-1-k)*dil, c]. No activation (caller
+/// applies silu). Generalizes causalConv1d (dil=1).
+fn dilatedConv1d(x: Tensor, w: Tensor, K: i64, dil: i64) Tensor {
+    const T = x.dim(1);
+    const C = x.dim(2);
+    const wg = if (w.dtype() != x.dtype()) w.convert(x.dtype()) else w;
+    const hist = (K - 1) * dil;
+    const padded = x.padAxis(1, hist, 0);
+    var acc: ?Tensor = null;
+    for (0..@intCast(K)) |j| {
+        const start = hist - (@as(i64, @intCast(K)) - 1 - @as(i64, @intCast(j))) * dil;
+        const win = padded.slice1d(1, start, T);
+        const wj = wg.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, C });
+        const term = win.mul(wj);
+        acc = if (acc) |a| a.add(term) else term;
+    }
+    return acc.?;
 }
 
 /// Tile x[B,T,H] hc times along a new branch axis -> [B,T,hc*H] (torch.repeat).
@@ -248,11 +300,13 @@ pub const GatedDeltaNet = struct {
         const z = dense(x, self.in_proj_z).reshape(.{ B, T, nv, dv });
         const beta = dense(x, self.in_proj_b).sigmoid();
         const a = dense(x, self.in_proj_a);
-        const g = a.add(self.dt_bias).softplus().mul(self.A_log.exp()).neg();
+        const dtb = if (self.dt_bias.dtype() != x.dtype()) self.dt_bias.convert(x.dtype()) else self.dt_bias;
+        const alg = if (self.A_log.dtype() != x.dtype()) self.A_log.convert(x.dtype()) else self.A_log;
+        const g = a.add(dtb).softplus().mul(alg.exp()).neg();
 
         const reps = @divExact(nv, nk);
-        const qh = q.repeatInterleave(2, reps).l2norm(3, 1e-6).scale(1.0 / @sqrt(@as(f64, @floatFromInt(dk))));
-        const kh = k.repeatInterleave(2, reps).l2norm(3, 1e-6);
+        const qh = q.repeatTile(2, reps).l2norm(3, 1e-6);
+        const kh = k.repeatTile(2, reps).l2norm(3, 1e-6);
 
         // Recurrent gated delta rule. State S[B,nv,dk,dv]:
         //   S <- S*exp(g_t); delta = (v_t - S^T k_t)*beta_t;
@@ -274,7 +328,9 @@ pub const GatedDeltaNet = struct {
             const ot = S.mul(qt).sumAxis(2).reshape(.{ B, nv, 1, dv });
             outs.append(std.heap.page_allocator, ot) catch @panic("OOM");
         }
-        const core = Tensor.concat(outs.items, 2).transpose(.{ 0, 2, 1, 3 }).reshape(.{ B * T * nv, dv });
+        // ggml_gated_delta_net scales the recurrent output by 1/sqrt(dv) before
+        // the gated RMSNorm (the scale sets the magnitude relative to the norm eps).
+        const core = Tensor.concat(outs.items, 2).transpose(.{ 0, 2, 1, 3 }).reshape(.{ B * T * nv, dv }).scale(1.0 / @sqrt(@as(f64, @floatFromInt(dv))));
         // z is already [B,T,nv,dv] (time-major) like core; no transpose, so the
         // gate aligns with the output for T>1 as well as T=1.
         const zf = z.reshape(.{ B * T * nv, dv });
@@ -296,9 +352,10 @@ pub const GatedDeltaNet = struct {
 
         const new_qkv = dense(x, self.in_proj_qkv); // [B,1,conv_dim]
         const win = Tensor.concat(&.{ st.conv, new_qkv }, 1); // [B,K,conv_dim]
+        const cw = if (self.conv_w.dtype() != x.dtype()) self.conv_w.convert(x.dtype()) else self.conv_w;
         var acc: ?Tensor = null;
         for (0..@intCast(K)) |j| {
-            const wj = self.conv_w.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, conv_dim });
+            const wj = cw.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, conv_dim });
             const term = win.slice1d(1, @intCast(j), 1).mul(wj);
             acc = if (acc) |a| a.add(term) else term;
         }
@@ -311,11 +368,13 @@ pub const GatedDeltaNet = struct {
         const z = dense(x, self.in_proj_z).reshape(.{ B, 1, nv, dv });
         const beta = dense(x, self.in_proj_b).sigmoid(); // [B,1,nv]
         const a = dense(x, self.in_proj_a);
-        const g = a.add(self.dt_bias).softplus().mul(self.A_log.exp()).neg(); // [B,1,nv]
+        const dtb = if (self.dt_bias.dtype() != x.dtype()) self.dt_bias.convert(x.dtype()) else self.dt_bias;
+        const alg = if (self.A_log.dtype() != x.dtype()) self.A_log.convert(x.dtype()) else self.A_log;
+        const g = a.add(dtb).softplus().mul(alg.exp()).neg(); // [B,1,nv]
 
         const reps = @divExact(nv, nk);
-        const qh = q.repeatInterleave(2, reps).l2norm(3, 1e-6).scale(1.0 / @sqrt(@as(f64, @floatFromInt(dk))));
-        const kh = k.repeatInterleave(2, reps).l2norm(3, 1e-6);
+        const qh = q.repeatTile(2, reps).l2norm(3, 1e-6);
+        const kh = k.repeatTile(2, reps).l2norm(3, 1e-6);
 
         const qt = qh.reshape(.{ B, nv, dk, 1 });
         const kt = kh.reshape(.{ B, nv, dk, 1 });
@@ -326,7 +385,7 @@ pub const GatedDeltaNet = struct {
         const kv_mem = S.mul(kt).sumAxis(2).reshape(.{ B, nv, dv });
         const delta = vt.sub(kv_mem).mul(bt);
         S = S.add(kt.mul(delta.reshape(.{ B, nv, 1, dv })));
-        const ot = S.mul(qt).sumAxis(2).reshape(.{ B, nv, dv });
+        const ot = S.mul(qt).sumAxis(2).reshape(.{ B, nv, dv }).scale(1.0 / @sqrt(@as(f64, @floatFromInt(dv))));
         const normed = rmsNormGated(ot, self.norm_w, z.reshape(.{ B, nv, dv }), cfg.rms_norm_eps);
         const out = dense(normed.reshape(.{ B, 1, value_dim }), self.out_proj);
         return .{ .out = out, .st = .{ .S = S, .conv = new_conv } };
@@ -603,7 +662,7 @@ pub const MoE = struct {
         const N = B * T;
         const flat = x.reshape(.{ N, H });
 
-        const probs = flat.matmul(self.router_w).softmax(1);
+        const probs = dense(flat, self.router_w).softmax(1);
         const tk = probs.topk(k);
         var w = tk.values;
         if (cfg.norm_topk_prob) w = w.div(w.sumAxis(1).broadcastTo(w.shape()));
@@ -613,9 +672,9 @@ pub const MoE = struct {
 
         // Dense expert compute: all experts on all tokens, then route.
         const xe = flat.reshape(.{ 1, N, H }).broadcastTo(.init(.{ E, N, H }, x.dtype()));
-        const gu = xe.bmm(self.gate_up); // [E,N,2I]
+        const gu = bmmNd(xe, self.gate_up); // [E,N,2I]
         const act = gu.slice1d(2, 0, I).silu().mul(gu.slice1d(2, I, I));
-        const eo = act.bmm(self.down); // [E,N,H]
+        const eo = bmmNd(act, self.down); // [E,N,H]
         const routed = eo.mul(route.transpose(.{ 1, 0 }).reshape(.{ E, N, 1 })).sumAxis(0).reshape(.{ N, H });
 
         const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
@@ -672,6 +731,71 @@ fn inject(hyper: Tensor, block: Tensor, inj: Tensor, cfg: Config) Tensor {
     return hyper.add(b4.mul(inj4).reshape(.{ B, T, hc * H }));
 }
 
+/// PLE: per-layer n-gram hash embeddings (qwen4exp build_ple). The gathered
+/// embedding `emb[B,T,n_heads*head_dim]` is computed on the host (n-gram hash
+/// + IQ4_NL row gather, see gguf.pleEmbed) and fed as an input. PLE projects
+/// it to a gated value plus a dilated-causal-conv term, added to the residual
+/// `hidden[B,T,hc*H]` BEFORE the layer's hyper-connection mix. Applied at a
+/// single layer (cfg.ple_layer); the staged driver inserts it as its own exe.
+pub const Ple = struct {
+    key: Tensor, // [H, hc*H]
+    value: Tensor, // [H, H]
+    norm_key: Tensor, // [hc*H]
+    norm_query: Tensor, // [hc*H]
+    norm_conv: Tensor, // [hc*H]
+    conv_w: Tensor, // [hc*H, K]
+
+    fn prep(self: Ple, emb: Tensor, hidden: Tensor, cfg: Config) struct { gated: Tensor, normed: Tensor } {
+        const B = hidden.dim(0);
+        const T = hidden.dim(1);
+        const hc = cfg.hc_count;
+        const H = cfg.hidden_size;
+        const e = emb.convert(.f32);
+        const key = dense(e, self.key);
+        const val = dense(e, self.value);
+        const keyn = groupNorm(key, self.norm_key, cfg).reshape(.{ B, T, hc, H });
+        const query = groupNorm(hidden, self.norm_query, cfg).reshape(.{ B, T, hc, H });
+        const s = keyn.mul(query).sumAxis(3).scale(1.0 / @sqrt(@as(f64, @floatFromInt(H))));
+        const mag = s.abs().maximum(Tensor.scalar(1e-6, s.dtype())).sqrt();
+        const gate = s.sign().mul(mag).sigmoid();
+        const gated = val.reshape(.{ B, T, 1, H }).mul(gate.reshape(.{ B, T, hc, 1 })).reshape(.{ B, T, hc * H });
+        const normed = groupNorm(gated, self.norm_conv, cfg);
+        return .{ .gated = gated, .normed = normed };
+    }
+
+    /// Prefill: emb[B,T,E], hidden[B,T,hc*H] -> hidden'[B,T,hc*H].
+    pub fn forward(self: Ple, emb: Tensor, hidden: Tensor, cfg: Config) Tensor {
+        const p = self.prep(emb, hidden, cfg);
+        const conv = dilatedConv1d(p.normed, self.conv_w, cfg.ple_conv_kernel, cfg.ple_ngram_size).silu();
+        return hidden.add(p.gated).add(conv);
+    }
+
+    /// Decode conv history: the last (K-1)*dil normalized values [B,hist,hc*H].
+    pub const State = struct { conv: Tensor };
+
+    /// O(1) step: one token, threading the dilated-conv history.
+    pub fn step(self: Ple, emb: Tensor, hidden: Tensor, st: State, cfg: Config) struct { out: Tensor, st: State } {
+        const p = self.prep(emb, hidden, cfg);
+        const K = cfg.ple_conv_kernel;
+        const dil = cfg.ple_ngram_size;
+        const hist = (K - 1) * dil;
+        const C = p.normed.dim(2);
+        const padded = Tensor.concat(&.{ st.conv, p.normed }, 1);
+        const wg = if (self.conv_w.dtype() != p.normed.dtype()) self.conv_w.convert(p.normed.dtype()) else self.conv_w;
+        var acc: ?Tensor = null;
+        for (0..@intCast(K)) |j| {
+            const start = hist - (K - 1 - @as(i64, @intCast(j))) * dil;
+            const win = padded.slice1d(1, start, 1);
+            const wj = wg.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, C });
+            const term = win.mul(wj);
+            acc = if (acc) |a| a.add(term) else term;
+        }
+        const conv_out = acc.?.silu();
+        const new_conv = padded.slice1d(1, 1, hist);
+        return .{ .out = hidden.add(p.gated).add(conv_out), .st = .{ .conv = new_conv } };
+    }
+};
+
 // ---- Decoder layer + model ----
 
 pub const Layer = struct {
@@ -706,7 +830,7 @@ pub const Model = struct {
     pub fn hidden(self: Model, ids: Tensor) Tensor {
         const T = ids.dim(0);
         const H = self.cfg.hidden_size;
-        const emb = self.embed.gatherRows(ids).reshape(.{ 1, T, H });
+        const emb = self.embed.convert(.f32).gatherRows(ids).reshape(.{ 1, T, H });
         var hyper = tileHC(emb, self.cfg.hc_count);
         const tables = ropeTables(T, self.cfg);
         for (self.layers) |layer| {
@@ -721,11 +845,73 @@ pub const Model = struct {
         return dense(self.hidden(ids), self.lm_head);
     }
 
+    // ---- staged execution (per-layer executables bound compile workspace) ----
+
+    pub fn EmbedF(comptime cfg: Config) type {
+        return struct {
+            pub fn f(embed: Tensor, ids: Tensor) Tensor {
+                const T = ids.dim(0);
+                const emb = embed.convert(.f32).gatherRows(ids).reshape(.{ 1, T, cfg.hidden_size });
+                return tileHC(emb, cfg.hc_count);
+            }
+        };
+    }
+    pub fn LayerFwd(comptime cfg: Config) type {
+        return struct {
+            pub fn f(layer: Layer, hyper: Tensor, cos: Tensor, sin: Tensor) Tensor {
+                return layer.forward(hyper, cos, sin, cfg);
+            }
+        };
+    }
+    pub fn HeadF(comptime cfg: Config) type {
+        return struct {
+            pub fn f(final_mix: GatedResidual, lm_head: Tensor, hyper: Tensor) Tensor {
+                const T = hyper.dim(1);
+                const h = final_mix.mix(hyper, cfg);
+                return dense(h.reshape(.{ T, cfg.hidden_size }), lm_head);
+            }
+        };
+    }
+    pub fn PleFwd(comptime cfg: Config) type {
+        return struct {
+            pub fn f(ple: Ple, emb: Tensor, hyper: Tensor) Tensor {
+                return ple.forward(emb, hyper, cfg);
+            }
+        };
+    }
+    pub fn RopeF(comptime cfg: Config, comptime T: i64) type {
+        return struct {
+            pub fn f() struct { cos: Tensor, sin: Tensor } {
+                const r = ropeTables(T, cfg);
+                return .{ .cos = r.cos, .sin = r.sin };
+            }
+        };
+    }
+
+    /// embed + hyper-connection tiling: ids[T] -> hyper[1,T,hc*H].
+    pub fn embedHyper(self: Model, ids: Tensor) Tensor {
+        const T = ids.dim(0);
+        const emb = self.embed.convert(.f32).gatherRows(ids).reshape(.{ 1, T, self.cfg.hidden_size });
+        return tileHC(emb, self.cfg.hc_count);
+    }
+
+    /// RoPE tables for a prefill of length T.
+    pub fn ropeTablesPub(T: i64, cfg: Config) struct { cos: Tensor, sin: Tensor } {
+        return ropeTables(T, cfg);
+    }
+
+    /// final hyper-mix + lm_head: hyper[1,T,hc*H] -> logits[T,V].
+    pub fn head(self: Model, hyper: Tensor) Tensor {
+        const T = hyper.dim(1);
+        const h = self.final_mix.mix(hyper, self.cfg);
+        return dense(h.reshape(.{ T, self.cfg.hidden_size }), self.lm_head);
+    }
+
     /// O(1) decode step: one token `ids[1]` at position st.pos, carrying the
     /// per-layer recurrent/KV state. Returns updated state + logits[1,V].
     pub fn step(self: Model, st: DecodeState, ids: Tensor) struct { st: DecodeState, logits: Tensor } {
         const H = self.cfg.hidden_size;
-        const emb = self.embed.gatherRows(ids).reshape(.{ 1, 1, H });
+        const emb = self.embed.convert(.f32).gatherRows(ids).reshape(.{ 1, 1, H });
         var hyper = tileHC(emb, self.cfg.hc_count);
         const pos = st.pos;
         const tables = ropeTablesAt(pos.convert(.f32), 1, self.cfg);
@@ -931,3 +1117,40 @@ pub fn init(alloc: std.mem.Allocator, cfg: Config, rnd: std.Random) Model {
 pub fn deinit(m: Model, alloc: std.mem.Allocator) void {
     alloc.free(m.layers);
 }
+
+/// Convert every weight leaf to `dt` (e.g. f16 resident weights -> f32
+/// compute). Generic over the Model container tree; non-Tensor fields
+/// (Config) pass through. Allocates fresh layer slices per call.
+pub fn convertWeights(m: Model, dt: zml.DataType) Model {
+    return mapT(Model, m, dt);
+}
+
+fn mapT(comptime T: type, v: T, dt: zml.DataType) T {
+    if (T == Tensor) return v.convert(dt);
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| {
+            var out = v;
+            inline for (s.field_names) |fname| {
+                @field(out, fname) = mapT(@TypeOf(@field(v, fname)), @field(v, fname), dt);
+            }
+            return out;
+        },
+        .pointer => |p| {
+            if (p.size != .slice) @compileError("mapT: only slices");
+            const out = std.heap.page_allocator.alloc(p.child, v.len) catch @panic("OOM");
+            for (v, 0..) |elem, i| out[i] = mapT(p.child, elem, dt);
+            return out;
+        },
+        .optional => |o| {
+            if (v) |payload| return mapT(o.child, payload, dt);
+            return null;
+        },
+        .@"union" => {
+            switch (v) {
+                inline else => |payload, tag| return @unionInit(T, @tagName(tag), mapT(@TypeOf(payload), payload, dt)),
+            }
+        },
+        else => return v,
+    }
+}
+

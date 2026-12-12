@@ -209,6 +209,25 @@ pub const Tensor = struct {
         return broad.reshape(fin[0..r]);
     }
 
+    /// Tile `a` along `ax` `reps` times (torch.repeat): [h0..hN, h0..hN, ...].
+    /// GQA head expansion for GDN maps v-head h to q/k-head h % nk (tile, not interleave).
+    pub fn repeatTile(a: Tensor, ax: u3, reps: i64) Tensor {
+        const r = a.rank();
+        var mid: [tape.MAX_RANK]i64 = undefined;
+        for (0..r) |i| mid[i] = a.dim(i);
+        var i: usize = r;
+        while (i > @as(usize, ax)) : (i -= 1) mid[i] = mid[i - 1];
+        mid[ax] = 1;
+        const mid_t = a.reshape(mid[0 .. r + 1]);
+        var bshape = mid;
+        bshape[ax] = reps;
+        const broad = mid_t.broadcastTo(.init(bshape[0 .. r + 1], a.dtype()));
+        var fin: [tape.MAX_RANK]i64 = undefined;
+        for (0..r) |j| fin[j] = a.dim(j);
+        fin[ax] = a.dim(ax) * reps;
+        return broad.reshape(fin[0..r]);
+    }
+
     pub fn square(a: Tensor) Tensor {
         return a.mul(a);
     }
