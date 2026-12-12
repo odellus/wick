@@ -136,6 +136,7 @@ pub const Engine = struct {
     ple_conv_b: zml.Buffer,
     mst: BFull,
     hist: std.ArrayList(i32),
+    ple_cache: gguf.PleCache,
     pos_val: i32,
     last_logits: []u8,
     dh_prev: ?zml.Buffer,
@@ -269,7 +270,7 @@ pub const Engine = struct {
                 .kgr = try zeroBuf(io, platform, .init(.{ 1, maxGroups(cfg), cfg.indexer_head_dim }, .f32)),
                 .psum = try zeroBuf(io, platform, .init(.{ 1, cfg.indexer_head_dim }, .f32)),
             },
-            .hist = .empty, .pos_val = 0,
+            .hist = .empty, .ple_cache = gguf.PleCache.init(alloc), .pos_val = 0,
             .last_logits = try alloc.alloc(u8, row_bytes),
             .dh_prev = null, .cand = 0,
             .st_spec_layers = st_spec.layers,
@@ -278,6 +279,7 @@ pub const Engine = struct {
     }
 
     pub fn deinit(self: *Engine) void {
+        self.ple_cache.deinit();
         self.e1run.deinit(self.alloc); self.rarun.deinit(self.alloc);
         self.gsrun.deinit(self.alloc); self.qsrun.deinit(self.alloc);
         self.h1run.deinit(self.alloc); self.p1run.deinit(self.alloc);
@@ -337,7 +339,7 @@ pub const Engine = struct {
             self.rarun.run(self.io, .{pos_b}, .{ &dcos, &dsin }, .{ .wait = true });
             for (0..self.cfg.num_layers) |i| {
                 if (self.has_ple and i == self.ple_layer) {
-                    const emb_bytes = try gguf.pleEmbed(self.alloc, self.io, &self.files, self.loaded.ple_table.?, self.loaded.ple_meta.?, self.hist.items, step_i, step_i + 1);
+                    const emb_bytes = try gguf.pleEmbed(self.alloc, self.io, &self.files, self.loaded.ple_table.?, self.loaded.ple_meta.?, self.hist.items, step_i, step_i + 1, &self.ple_cache);
                     defer self.alloc.free(emb_bytes);
                     var demb = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{ 1, 1, self.cfg.hidden_size }, .f16), emb_bytes));
                     var dple: zml.Buffer = undefined;
@@ -451,7 +453,7 @@ pub const Engine = struct {
             self.rarun.run(self.io, .{pb_b}, .{ &cb, &sb }, .{ .wait = true });
             try self.hist.append(self.alloc, cand);
             try self.hist.append(self.alloc, d1);
-            const emb_bytes = try gguf.pleEmbed(self.alloc, self.io, &self.files, self.loaded.ple_table.?, self.loaded.ple_meta.?, self.hist.items, @intCast(p), @intCast(p + 2));
+            const emb_bytes = try gguf.pleEmbed(self.alloc, self.io, &self.files, self.loaded.ple_table.?, self.loaded.ple_meta.?, self.hist.items, @intCast(p), @intCast(p + 2), &self.ple_cache);
             defer self.alloc.free(emb_bytes);
             var demb2 = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{ 1, 2, self.cfg.hidden_size }, .f16), emb_bytes));
             var ple1: BPle = undefined;

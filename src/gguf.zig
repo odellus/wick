@@ -1102,7 +1102,21 @@ pub fn uploadTree(comptime T: type, alloc: std.mem.Allocator, tmpl: T, slices: [
 /// + reshape_2d). The n-gram hash and IQ4_NL row dequant run on the host; only
 /// the small gathered embedding is uploaded, never the 11.5GB table. Missing
 /// or EOS predecessors reset the n-gram window to EOS (ggml set_input).
-pub fn pleEmbed(alloc: std.mem.Allocator, io: std.Io, files: []const File, table: Info, meta: PleMeta, hist: []const i32, lo: usize, hi: usize) ![]u8 {
+/// Host cache of dequantized PLE table rows (keyed by row index). The 11.5GB
+/// IQ4_NL table is read with random preads (~1.8ms/token cold); n-gram rows
+/// repeat heavily across a generation, so caching the f16 rows turns repeats
+/// into memcpy. Persists across pleEmbed calls for the whole decode.
+pub const PleCache = struct {
+    map: std.AutoHashMap(u64, [128]f16),
+    pub fn init(alloc: std.mem.Allocator) PleCache {
+        return .{ .map = std.AutoHashMap(u64, [128]f16).init(alloc) };
+    }
+    pub fn deinit(self: *PleCache) void {
+        self.map.deinit();
+    }
+};
+
+pub fn pleEmbed(alloc: std.mem.Allocator, io: std.Io, files: []const File, table: Info, meta: PleMeta, hist: []const i32, lo: usize, hi: usize, cache: ?*PleCache) ![]u8 {
     std.debug.assert(table.dtype == .iq4_nl);
     var tfile: ?File = null;
     for (files) |f| {
@@ -1145,14 +1159,28 @@ pub fn pleEmbed(alloc: std.mem.Allocator, io: std.Io, files: []const File, table
             for (0..per_gram) |g| {
                 const h = base + g;
                 const row = mixed % meta.vocabs[h] + meta.offsets[h];
-                const off = f.data_offset + table.offset + row * row_bytes;
-                const nr = try f.file.readPositionalAll(io, rowbuf[0..row_bytes], off);
-                if (nr != row_bytes) return error.ShortRead;
-                dequantN(fake, rowbuf[0..row_bytes], vals[0..hd]);
+                var fvals: [128]f16 = undefined;
+                if (cache) |c| {
+                    if (c.map.get(row)) |rv| {
+                        fvals = rv;
+                    } else {
+                        const off = f.data_offset + table.offset + row * row_bytes;
+                        const nr = try f.file.readPositionalAll(io, rowbuf[0..row_bytes], off);
+                        if (nr != row_bytes) return error.ShortRead;
+                        dequantN(fake, rowbuf[0..row_bytes], vals[0..hd]);
+                        for (0..hd) |e| fvals[e] = @floatCast(vals[e]);
+                        c.map.put(row, fvals) catch {};
+                    }
+                } else {
+                    const off = f.data_offset + table.offset + row * row_bytes;
+                    const nr = try f.file.readPositionalAll(io, rowbuf[0..row_bytes], off);
+                    if (nr != row_bytes) return error.ShortRead;
+                    dequantN(fake, rowbuf[0..row_bytes], vals[0..hd]);
+                    for (0..hd) |e| fvals[e] = @floatCast(vals[e]);
+                }
                 const dst = ((p - lo) * n_heads + h) * hd;
                 for (0..hd) |e| {
-                    const hv: f16 = @floatCast(vals[e]);
-                    std.mem.writeInt(u16, out[(dst + e) * 2 ..][0..2], @bitCast(hv), .little);
+                    std.mem.writeInt(u16, out[(dst + e) * 2 ..][0..2], @bitCast(fvals[e]), .little);
                 }
             }
         }
