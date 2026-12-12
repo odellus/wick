@@ -531,5 +531,34 @@ real win is O(1) linear-layer state.
   is the SPEC side). `Results.fill` needs slice fields pre-allocated with
   correct union tags; deinit old inputs manually (no implicit donation).
 
+## 9. Inference server (sprint 10.5)
+
+`examples/qwen4_server.zig` turns the verified decode path into an
+OpenAI-compatible endpoint. The design lesson is **encapsulating the
+state-threading driver into an `Engine`**: the bench `main` inlines weight
+load, exe compile, and the re-prefill/spec loops; the server lifts these into
+`Engine.init` (load + upload + compile once), `Engine.reset` (zero
+recurrent/KV/PLE/MTP state per request), `Engine.prefill` (T=1 step-path
+re-prefill filling state + MTP), and `Engine.specGenerate` (MTP draft + T=2
+verify, emitting committed tokens to a `TokenSink`). The sink abstraction
+(`ctx + emit fn + stop flag`) serves both non-stream (collect to a list) and
+stream (write SSE chunks to `std.http.BodyWriter`) without duplicating the
+decode loop.
+
+* **Tokenizer:** gpt2 byte-level BPE from GGUF vocab+merges (`src/tokenizer.zig`):
+  byte-encode -> pretokenize -> ranked merges -> ids; decode inverse-byte-encodes.
+  Special tokens (im_start/im_end) are inserted as single ids, content tokenized
+  as plain text (no special-token injection).
+* **HTTP:** `std.Io.net.IpAddress.listen` + `std.http.Server.init(reader,writer)`;
+  `receiveHead` routes, `readerExpectNone().readAllocAll` reads the body,
+  `respond` (non-stream) / `respondStreaming` (SSE). `created` uses the `.real`
+  (Unix epoch) clock.
+* **Shutdown:** `std.process.exit(0)` after the selftest avoids the ROCm runtime
+  `atexit` spin that the bench driver hits after its leak dump.
+* **Correctness:** `WICK_SELFTEST=1` replays the France prompt and asserts the
+  GREEDY32 stream — the same gate as the bench, so the server inherits the
+  verified numerics.
+
+
 
 

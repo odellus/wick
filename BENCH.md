@@ -264,6 +264,69 @@ llama.cpp reference on this box: the ROCm build **segfaults at init** for
 qwen4exp UD-Q4_K_M (with and without `-fa 0`); CPU (`-ngl 0 -t 32`) is the
 working llama.cpp backend here (see §2 for the 0.5B Vulkan numbers).
 
+## 8. OpenAI-compatible endpoint — Qwen4-35B-A3B on ROCm (sprint 10.5)
+
+`examples/qwen4_server.zig` serves the 35B model over an OpenAI-compatible
+HTTP API using the MTP speculative-decode path. An `Engine` encapsulates the
+weight load/upload, the per-layer T=1 decode + T=2 batched-verify executables,
+and all recurrent/KV/PLE/MTP state with `reset` / `prefill` / `specGenerate`.
+Text-only Qwen chat template (`<|im_start|>role\ncontent<|im_end|>\n` +
+`<|im_start|>assistant\n` generation prompt) and gpt2 byte-level BPE built from
+the GGUF vocab+merges (`src/tokenizer.zig`).
+
+Endpoints: `GET /v1/models`, `POST /v1/chat/completions` (non-stream JSON and
+`stream:true` SSE via `std.http.Server.respondStreaming`). `created` is Unix
+epoch (`std.Io` `.real` clock); a stop-on-disconnect sink halts generation if
+the client drops; `MAXLEN=512` context guard. Shutdown uses `std.process.exit(0)`
+to avoid the ROCm runtime `atexit` teardown spin seen in the bench driver.
+
+**Correctness gate:** `WICK_SELFTEST=1` runs the France prompt through the
+engine and checks the 32-token stream against the bench GREEDY32 array —
+**bit-identical**, 19.68 tok/s at MAXLEN=512 (the bench's 20.68 uses MAXLEN=64;
+the larger KV cache reads cost ~1 tok/s). `curl :8000/v1/models` and both
+stream/non-stream chat return valid OpenAI shapes end-to-end on the box.
+
+```
+cd zml && ./bazel.sh build @wick//examples:qwen4_server --@zml//platforms:rocm=true
+export LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib ZML_AUTOTUNE_CACHE_DIR=$HOME/.cache/zml_autotune
+WICK_SELFTEST=1 ./bazel-bin/external/wick+/examples/qwen4_server   # GREEDY32 gate
+WICK_PORT=8000 ./bazel-bin/external/wick+/examples/qwen4_server    # serve
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}],"max_tokens":32,"stream":true}'
+```
+
+Note: the checkpoint is a reasoning model — chat replies open with a think
+block; that is model behavior, not a server artifact. Prefill is the T=1
+step-path re-prefill (correct, ~58 ms/token); a batched prefill is future work.
+
+## 9. i8 weight-traffic probe — the lever to beat llama.cpp CPU (sprint 10.7)
+
+Decode is weight-traffic-bound (~256 GB/s unified). `examples/i8_probe.zig`
+measures a gemv at the lm_head shape `[1,2048]x[2048,248320]` on ROCm:
+
+| variant | ms/gemv | effective GB/s |
+|---|---|---|
+| A f16 x f16 dot | 5.30 | 192 |
+| B i8 x i8 dot (i8 accum, speed-only) | 3.00 | 169 |
+| C i8 storage + in-graph convert->f16 dot | 3.45 | 147 |
+| D i8 storage + in-graph dequant (convert+mul) + f16 dot | 3.57 | 143 |
+
+**XLA fuses the i8->f16 convert AND the per-channel scale-mul into the gemm
+operand load**, so storing weights as i8 halves the bytes read with correct
+f16 accumulation and **no zml changes** (~1.5x on the weight-bound gemv).
+Variant B is faster still but wraps i8 accumulation (needs an i32-out
+dotGeneral); D is the drop-in path. Plan: `QW{q:i8,s:f16}` weight leaves
+(param-tree reflection handles them), per-output-channel scales applied
+in-graph, `dense`/MoE dequant dispatch, loader quantize-at-load gated
+`WICK_I8=1`. Gate: Paris logit + GREEDY32 stream. Projected i8+spec ~28-32
+tok/s vs llama.cpp CPU 24.80.
+
+```
+cd zml && ./bazel.sh build @wick//examples:i8_probe --@zml//platforms:rocm=true
+export LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib ZML_AUTOTUNE_CACHE_DIR=$HOME/.cache/zml_autotune
+./bazel-bin/external/wick+/examples/i8_probe
+```
+
 ## Takeaways
 
 * **Correctness:** Wick's Qwen4 matches an independent torch implementation to
