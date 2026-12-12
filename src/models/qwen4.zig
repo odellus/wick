@@ -820,6 +820,11 @@ pub const QSA = struct {
 /// Gather the top-k selected experts' rows from a QW weight. q [E,M,C] ->
 /// [k,M,C]; s [E,1,C] -> [k,1,C] (null stays null). i8 gather halves the
 /// expert weight traffic; dequant happens after, on just the k gathered rows.
+/// Gather rows of a 1-D tensor (gatherRows is 2-D): t[A] -> t[idx[A]].
+fn gather1(t: Tensor, idx: Tensor) Tensor {
+    return t.reshape(.{ t.dim(0), 1 }).gatherRows(idx).reshape(.{idx.dim(0)});
+}
+
 fn gatherExpert(w: QW, idx: Tensor, E: i64, M: i64, C: i64) QW {
     const k = idx.dim(0);
     const q = w.q.reshape(.{ E, M * C }).gatherRows(idx).reshape(.{ k, M, C });
@@ -869,6 +874,7 @@ pub const MoE = struct {
         const sg = dense(flat, self.shared_gate_w).sigmoid();
         return routed.add(sho.mul(sg)).reshape(.{ B, T, H });
     }
+
 
     /// O(1) decode (N=1): gather ONLY the top-k selected experts' weights and
     /// compute those, instead of all E densely. Cuts expert weight traffic by
@@ -925,6 +931,65 @@ pub const MoE = struct {
         const sho = dense(sh, self.shared_down);
         const sg = dense(flat, self.shared_gate_w).sigmoid();
         return routed.add(sho.mul(sg)).reshape(.{ 1, T, H });
+    }
+
+    /// Grouped prefill MoE (large C): sort the N*k token->expert assignments
+    /// by expert, scatter tokens into a capacity-padded [E,cap,H] buffer, run
+    /// ONE bmm per expert weight (each weight read exactly once, vs C*k
+    /// redundant gathers in step2), gather back and scatter-add per token.
+    /// Assignments beyond `cap` for an expert are dropped (contribute 0);
+    /// exact whenever no expert receives more than cap tokens. Inference
+    /// only: sort/scatter are not taped for gradients.
+    pub fn grouped(self: MoE, x: Tensor, comptime cap: i64, cfg: Config) Tensor {
+        const B = x.dim(0);
+        const T = x.dim(1);
+        const H = cfg.hidden_size;
+        const E = cfg.num_experts;
+        const I = cfg.moe_intermediate_size;
+        const k: i64 = @intCast(cfg.num_experts_per_tok);
+        const N = B * T;
+        const A = N * k;
+        const flat = x.reshape(.{ N, H });
+        const probs = dense(flat, self.router_w).softmax(1);
+        const tk = probs.topk(@intCast(k));
+        var w = tk.values; // [N,k]
+        if (cfg.norm_topk_prob) w = w.div(w.sumAxis(1).broadcastTo(w.shape()));
+        const eidx = tk.indices.reshape(.{A}); // [A] expert per assignment
+        const tidx = Tensor.iota(.init(.{ N, k }, .i32), 0).reshape(.{A});
+        const perm = Tensor.fromZml(eidx.z.argsort(0, .{})); // stable
+        const se = gather1(eidx, perm); // sorted expert ids
+        const st = gather1(tidx, perm); // sorted token ids
+        const sw = gather1(w.reshape(.{A}), perm); // sorted route weights
+        // Per-expert counts -> exclusive starts (triangular matmul cumsum).
+        const eiota = Tensor.iota(.init(.{E}, .i32), 0);
+        const onehot = se.reshape(.{ A, 1 }).cmp(eiota.reshape(.{ 1, E }), .EQ).convert(.f32);
+        const counts = onehot.sumAxis(0).reshape(.{E});
+        const tri = eiota.reshape(.{ E, 1 }).cmp(eiota.reshape(.{ 1, E }), .LT).convert(.f32); // tri[a,b]=a<b -> counts@tri = exclusive prefix sum
+        const starts = bmmNd(counts.reshape(.{ 1, 1, E }), tri.reshape(.{ 1, E, E })).reshape(.{E}).convert(.i32);
+        const jota = Tensor.iota(.init(.{A}, .i32), 0);
+        const slot = jota.sub(gather1(starts, se)); // within-expert rank
+        const valid = slot.cmp(Tensor.scalar(cap, .i32), .LT);
+        const slot_safe = slot.mul(valid.convert(.i32)); // overflow -> slot 0, zeroed update
+        const vf = valid.convert(x.dtype()).reshape(.{ A, 1 });
+        // Dispatch: scatter-add token rows into [E*cap,H] (zeros elsewhere),
+        // addressed by flat_idx = expert*cap + slot (single index axis).
+        const flat_idx = se.mul(Tensor.scalar(cap, .i32)).add(slot_safe);
+        const xrows = flat.gatherRows(st).mul(vf);
+        const xpad = Tensor.scalar(0, x.dtype()).broadcastTo(.init(.{ E * cap, H }, x.dtype()));
+        const xpad2 = Tensor.fromZml(xpad.z.scatterSlices(@as([]const zml.Tensor, &.{flat_idx.z}), xrows.z, .{ .update_fn = zml.Tensor.ScatterOpts.increment })).reshape(.{ E, cap, H });
+        // Expert compute: each weight matrix read once.
+        const gu = bmmNd(xpad2, self.gate_up.dequant()); // [E,cap,2I]
+        const act = gu.slice1d(2, 0, I).silu().mul(gu.slice1d(2, I, I));
+        const eo = bmmNd(act, self.down.dequant()); // [E,cap,H]
+        // Combine: gather each assignment's result, weight, scatter-add per token.
+        const yrows = eo.reshape(.{ E * cap, H }).gatherRows(flat_idx);
+        const contrib = yrows.mul(sw.reshape(.{ A, 1 })).mul(vf);
+        const out0 = Tensor.scalar(0, x.dtype()).broadcastTo(.init(.{ N, H }, x.dtype()));
+        const routed = Tensor.fromZml(out0.z.scatterSlices(@as([]const zml.Tensor, &.{st.z}), contrib.z, .{ .update_fn = zml.Tensor.ScatterOpts.increment }));
+        const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
+        const sho = dense(sh, self.shared_down);
+        const sg = dense(flat, self.shared_gate_w).sigmoid();
+        return routed.add(sho.mul(sg)).reshape(.{ B, T, H });
     }
 };
 
@@ -1106,6 +1171,28 @@ pub const Mtp = struct {
         return .{ .h_next = h_next, .st = r.st };
     }
 
+
+    /// N-token batched trunk (prefill catch-up): identical math to N
+    /// sequential trunk calls in one graph. emb [1,N,H] = next-token
+    /// embeddings, h_prev [1,N,hc*H] = main-model residual rows; MoE grouped
+    /// (weights read once). Returns all N residuals + the FINAL KV state.
+    pub fn trunkN(self: Mtp, comptime N: usize, emb: Tensor, h_prev: Tensor, st: FullState, cosN: Tensor, sinN: Tensor, pos: Tensor, comptime cap: i64, cfg: Config) struct { h_next: Tensor, st: FullState } {
+        const H = cfg.hidden_size;
+        const hc = cfg.hc_count;
+        const e = rmsNorm(emb, self.enorm, cfg.rms_norm_eps); // [1,N,H]
+        const et = e.reshape(.{ 1, N, 1, H }).broadcastTo(.init(.{ 1, N, hc, H }, e.dtype()));
+        const hn = groupNorm(h_prev, self.hnorm, cfg).reshape(.{ 1, N, hc, H });
+        const cat = Tensor.concat(&.{ et, hn }, 3); // [1,N,hc,2H]
+        const res = dense(cat, self.eh_proj).reshape(.{ 1, N, hc * H });
+        const a = self.layer.attn_hc.forward(res, cfg);
+        const r = self.layer.mixer.full.stepN(N, a.mixed, cosN, sinN, st, pos, cfg);
+        const h = inject(a.hyper, r.out, a.inject, cfg);
+        const m = self.layer.mlp_hc.forward(h, cfg);
+        const mo = self.layer.moe.grouped(m.mixed, cap, cfg);
+        const h_next = inject(m.hyper, mo, m.inject, cfg);
+        return .{ .h_next = h_next, .st = r.sts[N - 1] };
+    }
+
     pub fn step(self: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor, lm_head: QW, cfg: Config) struct { logits: Tensor, h_next: Tensor, st: FullState } {
         const t = self.trunk(emb, h_prev, st, cos, sin, pos, cfg);
         const cur = self.head.mix(t.h_next, cfg);
@@ -1119,6 +1206,17 @@ pub fn MtpCatchF(comptime cfg: Config) type {
     return struct {
         pub fn f(mtp: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor) struct { h_next: Tensor, st: FullState } {
             const t = mtp.trunk(emb, h_prev, st, cos, sin, pos, cfg);
+            return .{ .h_next = t.h_next, .st = t.st };
+        }
+    };
+}
+
+
+/// Batched MTP catch-up over N committed tokens (state sync, no lm_head).
+pub fn MtpCatchN(comptime cfg: Config, comptime N: usize, comptime cap: i64) type {
+    return struct {
+        pub fn f(mtp: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cosN: Tensor, sinN: Tensor, pos: Tensor) struct { h_next: Tensor, st: FullState } {
+            const t = mtp.trunkN(N, emb, h_prev, st, cosN, sinN, pos, cap, cfg);
             return .{ .h_next = t.h_next, .st = t.st };
         }
     };
@@ -1399,6 +1497,34 @@ pub const Model = struct {
             pub fn f(ple: Ple, emb: Tensor, hyper: Tensor, st: Ple.State) struct { hyper: Tensor, st: Ple.State } {
                 const r = ple.stepN(C, emb, hyper, st, cfg);
                 return .{ .hyper = r.out, .st = r.sts[C - 1] };
+            }
+        };
+    }
+
+    /// Grouped-MoE prefill variants: identical mixer/state math, but the MoE
+    /// reads each expert weight once (capacity-padded dispatch) instead of
+    /// C*k redundant gathers. cap must exceed the max tokens per expert.
+    pub fn GdnPrefillG(comptime cfg: Config, comptime C: usize, comptime cap: i64) type {
+        return struct {
+            pub fn f(layer: Layer, hyper: Tensor, st: LinearState) struct { hyper: Tensor, st: LinearState } {
+                const a = layer.attn_hc.forward(hyper, cfg);
+                const r = layer.mixer.linear.stepN(C, a.mixed, st, cfg);
+                const h = inject(a.hyper, r.out, a.inject, cfg);
+                const m = layer.mlp_hc.forward(h, cfg);
+                const o = inject(m.hyper, layer.moe.grouped(m.mixed, cap, cfg), m.inject, cfg);
+                return .{ .hyper = o, .st = r.sts[C - 1] };
+            }
+        };
+    }
+    pub fn QsaPrefillG(comptime cfg: Config, comptime C: usize, comptime cap: i64) type {
+        return struct {
+            pub fn f(layer: Layer, hyper: Tensor, st: FullState, cosC: Tensor, sinC: Tensor, pos: Tensor) struct { hyper: Tensor, st: FullState } {
+                const a = layer.attn_hc.forward(hyper, cfg);
+                const r = layer.mixer.full.stepN(C, a.mixed, cosC, sinC, st, pos, cfg);
+                const h = inject(a.hyper, r.out, a.inject, cfg);
+                const m = layer.mlp_hc.forward(h, cfg);
+                const o = inject(m.hyper, layer.moe.grouped(m.mixed, cap, cfg), m.inject, cfg);
+                return .{ .hyper = o, .st = r.sts[C - 1] };
             }
         };
     }
