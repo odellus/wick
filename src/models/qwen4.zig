@@ -424,6 +424,13 @@ pub const GatedDeltaNet = struct {
     /// the conv window covers both tokens, and the delta-rule scan is unrolled
     /// over the pair. st1 = state after token 0 only (speculative rollback).
     pub fn step2(self: GatedDeltaNet, x: Tensor, st: LinearState, cfg: Config) struct { out: Tensor, st1: LinearState, st2: LinearState } {
+        const r = self.stepN(2, x, st, cfg);
+        return .{ .out = r.out, .st1 = r.sts[0], .st2 = r.sts[1] };
+    }
+
+    /// T=N batched step: one per-layer exe reads each weight once for N tokens,
+    /// returning the state snapshot after every token (rollback points).
+    pub fn stepN(self: GatedDeltaNet, comptime N: usize, x: Tensor, st: LinearState, cfg: Config) struct { out: Tensor, sts: [N]LinearState } {
         const B = x.dim(0);
         const nk = cfg.linear_num_key_heads;
         const nv = cfg.linear_num_value_heads;
@@ -434,21 +441,21 @@ pub const GatedDeltaNet = struct {
         const conv_dim = 2 * key_dim + value_dim;
         const K = cfg.linear_conv_kernel_dim;
 
-        const qkv2 = dense(x, self.in_proj_qkv); // [B,2,conv_dim]
-        const win = Tensor.concat(&.{ st.conv, qkv2 }, 1); // [B,K+1,conv_dim]
+        const qkv2 = dense(x, self.in_proj_qkv); // [B,N,conv_dim]
+        const win = Tensor.concat(&.{ st.conv, qkv2 }, 1); // [B,K-1+N,conv_dim]
         const cw = if (self.conv_w.dtype() != x.dtype()) self.conv_w.convert(x.dtype()) else self.conv_w;
-        const z2 = dense(x, self.in_proj_z).reshape(.{ B, 2, nv, dv });
-        const beta2 = dense(x, self.in_proj_b).sigmoid().reshape(.{ B, 2, nv });
+        const z2 = dense(x, self.in_proj_z).reshape(.{ B, N, nv, dv });
+        const beta2 = dense(x, self.in_proj_b).sigmoid().reshape(.{ B, N, nv });
         const dtb = if (self.dt_bias.dtype() != x.dtype()) self.dt_bias.convert(x.dtype()) else self.dt_bias;
         const alg = if (self.A_log.dtype() != x.dtype()) self.A_log.convert(x.dtype()) else self.A_log;
-        const g2 = dense(x, self.in_proj_a).add(dtb).softplus().mul(alg.exp()).neg().reshape(.{ B, 2, nv });
+        const g2 = dense(x, self.in_proj_a).add(dtb).softplus().mul(alg.exp()).neg().reshape(.{ B, N, nv });
 
         const reps = @divExact(nv, nk);
         var S = st.S;
-        var S1: Tensor = undefined;
-        var norms: [2]Tensor = undefined;
-        var convs: [2]Tensor = undefined;
-        inline for (0..2) |t| {
+        var norms: [N]Tensor = undefined;
+        var convs: [N]Tensor = undefined;
+        var sts: [N]LinearState = undefined;
+        inline for (0..N) |t| {
             var acc: ?Tensor = null;
             for (0..@intCast(K)) |j| {
                 const wj = cw.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, conv_dim });
@@ -470,17 +477,13 @@ pub const GatedDeltaNet = struct {
             const kv_mem = S.mul(kt).sumAxis(2).reshape(.{ B, nv, dv });
             const delta = vt.sub(kv_mem).mul(bt);
             S = S.add(kt.mul(delta.reshape(.{ B, nv, 1, dv })));
-            if (t == 0) S1 = S;
             const ot = S.mul(qt).sumAxis(2).reshape(.{ B, nv, dv }).scale(1.0 / @sqrt(@as(f64, @floatFromInt(dv))));
             norms[t] = rmsNormGated(ot, self.norm_w, z2.slice1d(1, t, 1).reshape(.{ B, nv, dv }), cfg.rms_norm_eps).reshape(.{ B, 1, value_dim });
             convs[t] = win.slice1d(1, t + 1, K - 1);
+            sts[t] = .{ .S = S, .conv = convs[t] };
         }
         const out = dense(Tensor.concat(&norms, 1), self.out_proj);
-        return .{
-            .out = out,
-            .st1 = .{ .S = S1, .conv = convs[0] },
-            .st2 = .{ .S = S, .conv = convs[1] },
-        };
+        return .{ .out = out, .sts = sts };
     }
 };
 
@@ -737,6 +740,11 @@ pub const QSA = struct {
     /// token 1's key). cos2/sin2 are [2,rot] per-token tables. st1 = after
     /// token 0 only (speculative rollback point).
     pub fn step2(self: QSA, x: Tensor, cos2: Tensor, sin2: Tensor, st: FullState, pos: Tensor, cfg: Config) struct { out: Tensor, st1: FullState, st2: FullState } {
+        const r = self.stepN(2, x, cos2, sin2, st, pos, cfg);
+        return .{ .out = r.out, .st1 = r.sts[0], .st2 = r.sts[1] };
+    }
+
+    pub fn stepN(self: QSA, comptime N: usize, x: Tensor, cos2: Tensor, sin2: Tensor, st: FullState, pos: Tensor, cfg: Config) struct { out: Tensor, sts: [N]FullState } {
         const B = x.dim(0);
         const heads = cfg.num_attention_heads;
         const kv = cfg.num_key_value_heads;
@@ -745,35 +753,48 @@ pub const QSA = struct {
         const eps = cfg.rms_norm_eps;
         const L = st.K.dim(2);
 
-        const qg = dense(x, self.q_proj).reshape(.{ B, 2, heads, 2 * hd });
+        const qg = dense(x, self.q_proj).reshape(.{ B, N, heads, 2 * hd });
         const q = qg.slice1d(3, 0, hd);
-        const gate = qg.slice1d(3, hd, hd).reshape(.{ B, 2, heads * hd });
-        const qn = rmsNorm(q, self.q_norm_w, eps).transpose(.{ 0, 2, 1, 3 }); // [B,heads,2,hd]
-        const kn = rmsNorm(dense(x, self.k_proj).reshape(.{ B, 2, kv, hd }), self.k_norm_w, eps).transpose(.{ 0, 2, 1, 3 });
-        const vv = dense(x, self.v_proj).reshape(.{ B, 2, kv, hd }).transpose(.{ 0, 2, 1, 3 });
-        const cos4 = cos2.reshape(.{ 1, 1, 2, rot });
-        const sin4 = sin2.reshape(.{ 1, 1, 2, rot });
+        const gate = qg.slice1d(3, hd, hd).reshape(.{ B, N, heads * hd });
+        const qn = rmsNorm(q, self.q_norm_w, eps).transpose(.{ 0, 2, 1, 3 }); // [B,heads,N,hd]
+        const kn = rmsNorm(dense(x, self.k_proj).reshape(.{ B, N, kv, hd }), self.k_norm_w, eps).transpose(.{ 0, 2, 1, 3 });
+        const vv = dense(x, self.v_proj).reshape(.{ B, N, kv, hd }).transpose(.{ 0, 2, 1, 3 });
+        const cos4 = cos2.reshape(.{ 1, 1, N, rot });
+        const sin4 = sin2.reshape(.{ 1, 1, N, rot });
         const qr = rope(qn, cos4, sin4, rot);
         const kr = rope(kn, cos4, sin4, rot);
 
-        const pos2 = pos.add(Tensor.scalar(1, .i32));
-        const K1 = writeRow(st.K, kr.slice1d(2, 0, 1), pos);
-        const V1 = writeRow(st.V, vv.slice1d(2, 0, 1), pos);
-        const K2 = writeRow(K1, kr.slice1d(2, 1, 1), pos2);
-        const V2 = writeRow(V1, vv.slice1d(2, 1, 1), pos2);
-
-        const ir1 = self.indexer.step(x.slice1d(1, 0, 1), cos2.slice1d(0, 0, 1), sin2.slice1d(0, 0, 1), st.kgr, st.psum, pos, cfg);
-        const ir2 = self.indexer.step(x.slice1d(1, 1, 1), cos2.slice1d(0, 1, 1), sin2.slice1d(0, 1, 1), ir1.kgr, ir1.psum, pos2, cfg);
+        var Ks: [N]Tensor = undefined;
+        var Vs: [N]Tensor = undefined;
+        var idxs: [N]Tensor = undefined;
+        var kgrs: [N]Tensor = undefined;
+        var psums: [N]Tensor = undefined;
+        var Kcur = st.K;
+        var Vcur = st.V;
+        var kgr = st.kgr;
+        var psum = st.psum;
+        inline for (0..N) |t| {
+            const post = pos.add(Tensor.scalar(@as(i32, @intCast(t)), .i32));
+            Kcur = writeRow(Kcur, kr.slice1d(2, t, 1), post);
+            Vcur = writeRow(Vcur, vv.slice1d(2, t, 1), post);
+            const ir = self.indexer.step(x.slice1d(1, t, 1), cos2.slice1d(0, t, 1), sin2.slice1d(0, t, 1), kgr, psum, post, cfg);
+            kgr = ir.kgr;
+            psum = ir.psum;
+            Ks[t] = Kcur;
+            Vs[t] = Vcur;
+            idxs[t] = ir.idx;
+            kgrs[t] = kgr;
+            psums[t] = psum;
+        }
 
         const rep = @divExact(heads, kv);
         const kvpos = Tensor.iota(.init(.{L}, .i32), 0).reshape(.{ 1, 1, 1, L });
-        var att_outs: [2]Tensor = undefined;
-        inline for (0..2) |t| {
-            const ir = if (t == 0) ir1 else ir2;
-            const Kt = if (t == 0) K1 else K2;
-            const Vt = if (t == 0) V1 else V2;
-            const S = ir.idx.dim(2);
-            const member = ir.idx.reshape(.{ B, 1, S, 1 }).cmp(kvpos, .EQ);
+        var att_outs: [N]Tensor = undefined;
+        inline for (0..N) |t| {
+            const Kt = Ks[t];
+            const Vt = Vs[t];
+            const S = idxs[t].dim(2);
+            const member = idxs[t].reshape(.{ B, 1, S, 1 }).cmp(kvpos, .EQ);
             const allowed = member.convert(.i32).sumAxis(2).reshape(.{ B, 1, L }).cmp(Tensor.scalar(0, .i32), .GT);
             const zero_f = Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, 1, 1, L }, .f32));
             const neginf = Tensor.scalar(-1e9, .f32).broadcastTo(.init(.{ B, 1, 1, L }, .f32));
@@ -784,13 +805,13 @@ pub const QSA = struct {
             const att = bmmNd(qt, kr2.transpose(.{ 0, 1, 3, 2 })).scale(1.0 / @sqrt(@as(f64, @floatFromInt(hd)))).add(mask_add).softmax(3);
             att_outs[t] = bmmNd(att, vv2).transpose(.{ 0, 2, 1, 3 }).reshape(.{ B, 1, heads * hd });
         }
-        const out2 = Tensor.concat(&att_outs, 1); // [B,2,heads*hd]
+        const out2 = Tensor.concat(&att_outs, 1); // [B,N,heads*hd]
         const o = dense(out2.mul(gate.sigmoid()), self.o_proj);
-        return .{
-            .out = o,
-            .st1 = .{ .K = K1, .V = V1, .kgr = ir1.kgr, .psum = ir1.psum },
-            .st2 = .{ .K = K2, .V = V2, .kgr = ir2.kgr, .psum = ir2.psum },
-        };
+        var sts: [N]FullState = undefined;
+        inline for (0..N) |t| {
+            sts[t] = .{ .K = Ks[t], .V = Vs[t], .kgr = kgrs[t], .psum = psums[t] };
+        }
+        return .{ .out = o, .sts = sts };
     }
 };
 
@@ -1022,6 +1043,11 @@ pub const Ple = struct {
     /// conv-history snapshots (after token 0 / after token 1) are slices of
     /// the padded window.
     pub fn step2(self: Ple, emb: Tensor, hidden: Tensor, st: State, cfg: Config) struct { out: Tensor, st1: State, st2: State } {
+        const r = self.stepN(2, emb, hidden, st, cfg);
+        return .{ .out = r.out, .st1 = r.sts[0], .st2 = r.sts[1] };
+    }
+
+    pub fn stepN(self: Ple, comptime N: usize, emb: Tensor, hidden: Tensor, st: State, cfg: Config) struct { out: Tensor, sts: [N]State } {
         const p = self.prep(emb, hidden, cfg);
         const K = cfg.ple_conv_kernel;
         const dil = cfg.ple_ngram_size;
@@ -1029,22 +1055,22 @@ pub const Ple = struct {
         const C = p.normed.dim(2);
         // History-aware dilated causal conv over the pair (NOT zero-padded:
         // the left context comes from st.conv, exactly as in the T=1 step).
-        const padded = Tensor.concat(&.{ st.conv, p.normed }, 1); // [1,hist+2,C]
+        const padded = Tensor.concat(&.{ st.conv, p.normed }, 1); // [1,hist+N,C]
         const wg = if (self.conv_w.dtype() != p.normed.dtype()) self.conv_w.convert(p.normed.dtype()) else self.conv_w;
         var acc: ?Tensor = null;
         for (0..@intCast(K)) |j| {
             const start = hist - (K - 1 - @as(i64, @intCast(j))) * dil;
-            const win = padded.slice1d(1, start, 2); // [1,2,C]
+            const win = padded.slice1d(1, start, N); // [1,N,C]
             const wj = wg.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, C });
             const term = win.mul(wj);
             acc = if (acc) |a| a.add(term) else term;
         }
         const conv = acc.?.silu();
-        return .{
-            .out = hidden.add(p.gated).add(conv),
-            .st1 = .{ .conv = padded.slice1d(1, 1, hist) },
-            .st2 = .{ .conv = padded.slice1d(1, 2, hist) },
-        };
+        var sts: [N]State = undefined;
+        inline for (0..N) |t| {
+            sts[t] = .{ .conv = padded.slice1d(1, t + 1, hist) };
+        }
+        return .{ .out = hidden.add(p.gated).add(conv), .sts = sts };
     }
 };
 
@@ -1269,7 +1295,43 @@ pub const Model = struct {
             }
         };
     }
-    /// Slice one token row out of a [1,2,hc*H] verify residual (MTP h_prev).
+    /// T=3 verify step (depth-2 MTP draft chain): same per-layer structure as
+    /// Step2 with three rollback snapshots.
+    pub fn GdnStep3(comptime cfg: Config) type {
+        return struct {
+            pub fn f(layer: Layer, hyper: Tensor, st: LinearState) struct { hyper: Tensor, st1: LinearState, st2: LinearState, st3: LinearState } {
+                const a = layer.attn_hc.forward(hyper, cfg);
+                const r = layer.mixer.linear.stepN(3, a.mixed, st, cfg);
+                const h = inject(a.hyper, r.out, a.inject, cfg);
+                const m = layer.mlp_hc.forward(h, cfg);
+                const o = inject(m.hyper, layer.moe.step2(m.mixed, cfg), m.inject, cfg);
+                return .{ .hyper = o, .st1 = r.sts[0], .st2 = r.sts[1], .st3 = r.sts[2] };
+            }
+        };
+    }
+    pub fn QsaStep3(comptime cfg: Config) type {
+        return struct {
+            pub fn f(layer: Layer, hyper: Tensor, st: FullState, cos_a: Tensor, sin_a: Tensor, cos_b: Tensor, sin_b: Tensor, cos_c: Tensor, sin_c: Tensor, pos: Tensor) struct { hyper: Tensor, st1: FullState, st2: FullState, st3: FullState } {
+                const a = layer.attn_hc.forward(hyper, cfg);
+                const cos3 = Tensor.concat(&.{ cos_a, cos_b, cos_c }, 0);
+                const sin3 = Tensor.concat(&.{ sin_a, sin_b, sin_c }, 0);
+                const r = layer.mixer.full.stepN(3, a.mixed, cos3, sin3, st, pos, cfg);
+                const h = inject(a.hyper, r.out, a.inject, cfg);
+                const m = layer.mlp_hc.forward(h, cfg);
+                const o = inject(m.hyper, layer.moe.step2(m.mixed, cfg), m.inject, cfg);
+                return .{ .hyper = o, .st1 = r.sts[0], .st2 = r.sts[1], .st3 = r.sts[2] };
+            }
+        };
+    }
+    pub fn PleStep3(comptime cfg: Config) type {
+        return struct {
+            pub fn f(ple: Ple, emb: Tensor, hyper: Tensor, st: Ple.State) struct { hyper: Tensor, st1: Ple.State, st2: Ple.State, st3: Ple.State } {
+                const r = ple.stepN(3, emb, hyper, st, cfg);
+                return .{ .hyper = r.out, .st1 = r.sts[0], .st2 = r.sts[1], .st3 = r.sts[2] };
+            }
+        };
+    }
+    /// Slice one token row out of a [1,N,hc*H] verify residual (MTP h_prev).
     pub fn RowF(comptime row: i64) type {
         return struct {
             pub fn f(hyper: Tensor) Tensor {
