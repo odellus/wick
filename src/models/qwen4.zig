@@ -30,6 +30,12 @@ const zml = @import("zml");
 const Tensor = @import("../tensor.zig").Tensor;
 const tape = @import("../tape.zig");
 const affine = @import("../affine.zig");
+const i8wmma = @import("../i8wmma.zig");
+/// WICK_I8WMMA=1: grouped prefill uses the fly integer-WMMA Q4_K kernel with
+/// fused silu*up (11.11); implies affine packing. WICK_AFFINE stays the A/B.
+fn useI8Wmma() bool {
+    return std.c.getenv("WICK_I8WMMA") != null;
+}
 
 const MAX_RANK = tape.MAX_RANK;
 
@@ -986,14 +992,20 @@ pub const MoE = struct {
         const xpad2 = Tensor.fromZml(xpad.z.scatterSlices(@as([]const zml.Tensor, &.{flat_idx.z}), xrows.z, .{ .update_fn = zml.Tensor.ScatterOpts.increment })).reshape(.{ E, cap, H });
         // Expert compute: each weight matrix read once. Affine-int4 packed
         // gate_up (when present) dequants in the Triton kernel; else f16 QW.
+        const i8w = useI8Wmma();
+        const fused = i8w and self.gu_q != null;
         const gu = if (self.gu_q) |gq| blk: {
             const xa = if (xpad2.dtype() != .f16) xpad2.convert(.f16) else xpad2;
-            const ya = affine.batched(cap, 2 * I, H, E, xa, gq, self.gu_sc.?, self.gu_mn.?);
+            const ya = if (i8w) blk2: {
+                const q8 = i8wmma.quantize(E, cap, H, xa);
+                break :blk2 i8wmma.gateUp(E, cap, I, H, true, q8.xq, q8.xd, q8.xs, gq, self.gu_sc.?, self.gu_mn.?);
+            } else affine.batched(cap, 2 * I, H, E, xa, gq, self.gu_sc.?, self.gu_mn.?);
             // bmmNd returns the activation dtype; match it so downstream
             // route-weight math (f32 in the server) sees the same dtype.
             break :blk if (ya.dtype() != x.dtype()) ya.convert(x.dtype()) else ya;
         } else bmmNd(xpad2, self.gate_up.dequant()); // [E,cap,2I]
-        const act = gu.slice1d(2, 0, I).silu().mul(gu.slice1d(2, I, I));
+        // i8wmma fuse=true already applies silu(gate)*up -> [E,cap,I].
+        const act = if (fused) gu else gu.slice1d(2, 0, I).silu().mul(gu.slice1d(2, I, I));
         const eo = bmmNd(act, self.down.dequant()); // [E,cap,H]
         // Combine: gather each assignment's result, weight, scatter-add per token.
         const yrows = eo.reshape(.{ E * cap, H }).gatherRows(flat_idx);

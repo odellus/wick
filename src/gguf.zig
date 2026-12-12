@@ -933,7 +933,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
         .io = io,
         .files = files,
         .i8 = use_i8,
-        .affine = std.c.getenv("WICK_AFFINE") != null,
+        .affine = std.c.getenv("WICK_AFFINE") != null or std.c.getenv("WICK_I8WMMA") != null,
         .scratch = try alloc.alloc(f32, @intCast(V * H)),
         .rawbuf = try alloc.alloc(u8, @intCast(@divTrunc(V * H, 32) * 34 + 4096)),
     };

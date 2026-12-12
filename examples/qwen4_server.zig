@@ -1078,7 +1078,7 @@ pub fn main(init: std.process.Init) !void {
         try eng.reset();
         try eng.prefillT1(&long_prompt);
         try eng.specGenerate(16, TokenSink{ .ctx = &ctxB, .emit = CollectCtx.emit });
-        if (init.environ_map.get("WICK_AFFINE") != null) {
+        if (init.environ_map.get("WICK_AFFINE") != null or init.environ_map.get("WICK_I8WMMA") != null) {
             // Quantized grouped prefill: quant noise can flip greedy argmax,
             // so bit-exact is the wrong gate. Tolerance = token-match rate
             // vs the f16 T=1 reference (>=75%), streams logged for coherence.
@@ -1106,8 +1106,8 @@ pub fn main(init: std.process.Init) !void {
         // first token + top logit (direct prefill readout) and both decoded
         // continuations; full-stream match is informational. In affine mode
         // the reference is f16 GROUPED (same capacity-drop), measured below.
-        const aff_mode = init.environ_map.get("WICK_AFFINE") != null;
-        const mode_tag: []const u8 = if (aff_mode) "affine" else "f16";
+        const aff_mode = init.environ_map.get("WICK_AFFINE") != null or init.environ_map.get("WICK_I8WMMA") != null;
+        const mode_tag: []const u8 = if (init.environ_map.get("WICK_I8WMMA") != null) "i8wmma" else if (aff_mode) "affine" else "f16";
         const diverse = "The quick brown fox jumps over the lazy dog. In physics, the speed of light in vacuum is approximately 299792 kilometers per second. The theory of general relativity, published by Albert Einstein in 1915, describes gravity as the curvature of spacetime caused by mass and energy. Water boils at 100 degrees Celsius at standard atmospheric pressure, and freezes at 0 degrees. The mitochondrion is often called the powerhouse of the cell because it generates most of the chemical energy needed to power the cell's biochemical reactions. Shakespeare wrote Hamlet, Macbeth, and King Lear during the early seventeenth century. The Pacific Ocean is the largest and deepest ocean on Earth, covering more area than all of the landmasses combined. Photosynthesis converts carbon dioxide and water into glucose and oxygen using sunlight. The French Revolution began in 1789 and reshaped the political landscape of Europe. A prime number is a natural number greater than 1 that has no positive divisors other than 1 and itself. The periodic table organizes chemical elements by atomic number, with rows called periods and columns called groups. Mount Everest, at 8849 meters above sea level, is the highest mountain on Earth, located in the Himalayas on the border between Nepal and China. The human brain contains roughly 86 billion neurons, each forming thousands of synaptic connections with other cells.";
         const div_ids = try tk.encodeAlloc(diverse);
         defer alloc.free(div_ids);
