@@ -1041,3 +1041,75 @@ failure (found 0). zml/core suite now 212 passed / 0 failed on gfx1151.
 immediate FMA affine-min correction + fused silu*mul), not XLA backend work.
 
 
+
+## 26. Fly integer-WMMA Q4_K gate_up — kernel built, tuned, integrated (11.11)
+
+The 11.11 kernel is written in ZML's **fly DSL** (`src/i8wmma.zig`, probe
+`examples/q4k_moe_fly.zig`) — no XLA C++, no GPL code. Two kernels:
+`quantize` (Q8 per-32: amax/127, round-half-away, group sum) and `gateUp`
+(i8xi8->i32 gfx11 WMMA + analytic affine-min correction, optional fused
+silu(gate)*up). Weights are the SAME affine-int4 pack as §22 (q[E,2I,H/2]
+nibbles + f16 sc/mn), so `WICK_I8WMMA=1` reuses the `WICK_AFFINE` loader path.
+
+**Speed diagnosis journey (M16/expert, E256/I512/K2048; rel_RMS vs Q8 ref
+0.000210 throughout):**
+
+| variant | ms | note |
+|---|---|---|
+| naive per-group loop | 10.6 | 30 GB/s; unpipelined scattered weight loads |
+| + split gate/up acc passes | 10.1 | register pressure NOT the bottleneck |
+| + ILP unroll-4 | 4.9 | 68 GB/s — load pipelining was the bottleneck |
+| + ILP unroll-8 | 3.75 | 89.5 GB/s = affine parity (first form) |
+| + ILP unroll-16 | 6.9 | spills, worse |
+| inkspren-style restructure | 3.45 | 97 GB/s best absolute (see clock caveat) |
+
+**Inkspren-style restructure (021db4b):** A=weights (M=channel), B=activations
+(N=token); activations LDS-staged once per 256-K block by all 128 threads
+(xq layout [gl][ks][tok][16B] = conflict-free b128 lane reads; xd/xs
+alongside), each xq fragment feeds BOTH gate and up WMMA; plane-split weight
+loads (lanes 0-15/16-31 read complementary 4B halves, joined by
+`gpu.shuffle xor 16` — fly `Value.shuffleXor`); nibble unpack stays in the i8
+domain; correction needs ONE dx/qsum per lane (its own token) + 32 scale
+shuffles/group (`gpu.shuffle idx`, i32 offsets required).
+
+**Clock caveat:** the GPU idles at **609 MHz sclk** between short probe runs;
+§25's 2.33 ms was a boosted-clock measurement. Re-measured back-to-back at
+equal (idle) clocks: **fly 4.4-4.5 ms vs inkspren HIP 4.8-4.9 ms vs affine-f16
+3.5-3.7 ms** — the fly kernel now MATCHES/BEATS the inkspren reference;
+affine-f16 still leads ~1.2x (Triton stages weights through LDS with coalesced
+loads + num_stages pipelining; our weight loads stay per-lane scattered).
+Use the fly/affine RATIO, not absolute ms, across runs.
+
+**Dead ends measured:** LDS staging WITHOUT ILP (12.5 ms, barrier exposed);
+waves_per_eu=4 (8.2 ms, forced VGPR cap spills); per-block vectorized scale
+loads (4.2 ms, 32 f16 live across the unrolled body spills); unroll-4 with
+staging (5.7 ms); unroll-16 with 16-group staging (10 KB LDS, 256 threads)
+STILL spills (11.2 ms). fastmath neutral. Raw `ds_bpermute_b32` inline asm
+returned identity (operand lowering issue) — `gpu.shuffle` is the supported
+cross-lane path. GU_UNROLL=8 / 128 threads / 8-group staging is the sweet spot.
+
+**Model integration (08d4461, `WICK_I8WMMA=1`):** gguf Loader.affine also set
+by WICK_I8WMMA; MoE.grouped emits quantize+gateUp(fuse=true) -> [E,cap,I]
+already activated (the XLA silu*mul pass disappears); same gu_q/gu_sc/gu_mn
+?Tensor leaves and pcga/pcqa exe variants as §23 (decode exes untouched,
+decodeBufs strips gu_*). Server selftest gates extended to WICK_I8WMMA.
+
+**Full-model selftest, real UD-Q4_K_M weights, ALL GREEN:**
+- GREEDY32 bit-exact; decode 21.87 tok/s (unchanged)
+- France 300-tok chunked stream == f16 T=1: **16/16**
+- diverse 288-tok top logit **15.4219** vs f16-grouped ref 15.7109 (Δ0.289 < 0.5;
+  i8wmma Q8 noise slightly larger than affine's Δ0.05, still in gate)
+- **TTFT 256 tok: 944 ms = 271 tok/s** (affine 925 ms / 276, f16 967 ms / 263)
+- wick unit tests 71/71
+
+Net TTFT ~ affine parity: the fused epilogue saves the XLA silu*mul pass,
+offsetting the kernel's ~1.2x gate_up gap vs affine-f16. Next levers:
+coalesced weight LDS staging (close the gap), down-expert Q5_K integer path
+(down is ~half the MoE weight traffic and still f16-dequanted), decode path.
+
+Reproduce: `cd zml && ./bazel.sh build @wick//examples:q4k_moe_fly
+--@zml//platforms:rocm=true && LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib
+ZML_AUTOTUNE_CACHE_DIR=$HOME/.cache/zml_autotune
+./bazel-bin/external/wick+/examples/q4k_moe_fly`; full gates:
+`WICK_SELFTEST=1 WICK_I8WMMA=1 ./bazel-bin/external/wick+/examples/qwen4_server`.
+

@@ -157,5 +157,15 @@ standalone HIP must run against the ZML sandbox lib.
    separate silu*mul pass eliminated; down-expert Q5_K integer path is the
    follow-on (inkspren routed_down_q8.hip is the reference technique).
 
+**STATUS (11.11 DONE, BENCH §26):** items 1-2-4-5 complete in fly DSL (not
+HIP): src/i8wmma.zig + WICK_I8WMMA=1 MoE.grouped swap, all gates green
+(GREEDY32 bit-exact, France 16/16, diverse logit 15.4219 Δ0.289, TTFT 944ms
+= 271 tok/s, 71/71). Item 3 CHANGED: kept the affine-int4 repack (same
+gu_* leaves as WICK_AFFINE) instead of raw Q4_K residency — the kernel
+consumes q/sc/mn identically, loader work zero, A/B trivial. Kernel at
+equal idle clocks beats the inkspren HIP reference (4.4 vs 4.9ms); affine
+leads ~1.2x via coalesced weight LDS staging. NEXT (11.12): weight LDS
+staging, down-expert Q5_K integer path, decode path, >=600 tok/s decision.
+
 
 
