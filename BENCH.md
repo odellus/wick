@@ -376,14 +376,40 @@ projections (attention/GDN/HC/shared/MTP, experts f16) fuses and is faster
 Germany), the same argmax-flip failure as expert i8. Dense i8 buys ~0.7 tok/s
 for broken facts — rejected.
 
-**Conclusion:** i8 requantization of q4_K weights loses greedy-decode quality
-on this model *regardless of subset* (routed experts, dense projections); the
-only bit-exact subset is lm_head alone, which is speed-neutral. `WICK_I8` now
-means **lm_head-only per-channel i8** (bit-exact, −0.5 GB resident); dense and
-expert weights stay f16 (`QW{s=null}` identity). The GREEDY32 gate is full
-bit-exact in both modes. The speed target (llama.cpp CPU 24.8) needs a
-non-quantization lever: deeper MTP spec chain, cheaper verify, or host-overhead
-trimming.
+**10.8c — group-32 via bmm-decomposition (i8_probe E/F).** A grouped dequant
+can avoid `repeatInterleave`: split the reduction axis into scale groups and
+run one bmm with the scale broadcast *inside* the operand
+(`y = sum_G bmm(x_G, q_G*s_G)`). At lm_head shape this **fuses**:
+
+| lm_head [1,2048]x[2048,248320] | ms/gemv |
+|---|---|
+| A f16xf16 | 6.35 |
+| D per-channel i8 dequant+dot | 3.69 |
+| E group-32 bmm-decomp | **3.43** |
+| F group-32 repeatInterleave | 12.74 |
+
+But end-to-end the trick does not generalize:
+
+| config (WICK_I8, T=2 spec) | tok/s warm | layers2 ms | GREEDY32 |
+|---|---|---|---|
+| group-32 experts + dense | 12.19 | 124.6 | FAIL @tok24 (routing flip) |
+| group-32 dense ONLY (experts f16) | 13.46 | 99.3 | **bit-exact PASS** |
+
+The (expert,group) bmm is a batch of ~1024 tiny [1,32]x[32,1024] gemms —
+slower than f16; mid-width dense gemms (out 2048–8192) also lose to f16.
+Only lm_head-width (out 248320) bmm-decomp fuses profitably. Dense group-32
+*does* preserve quality (0.15%-class error, bit-exact stream) — the quality
+failure of per-channel i8 is granularity, not subset — but it is 35% slower.
+
+**Conclusion:** on ZML/ROCm, i8 requantization of q4_K cannot buy speed with
+quality preserved: per-channel fuses but flips greedy argmax (experts AND
+dense, @tok12); group-32 preserves quality on dense but the dequant only fuses
+at lm_head width, and is slower everywhere else. `WICK_I8` therefore means
+**lm_head-only per-channel i8** (bit-exact, speed-neutral, −0.5 GB resident);
+dense and expert weights stay f16 (`QW{s=null}` identity). The GREEDY32 gate is
+full bit-exact in both modes. The speed target (llama.cpp CPU 24.8) needs a
+non-quantization lever: cheaper verify (async layer chaining / launch-overhead
+trimming), deeper MTP spec chain, or host-overhead reduction.
 
 
 ```
