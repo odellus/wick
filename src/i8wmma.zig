@@ -61,6 +61,51 @@ pub fn quantize(comptime E: i64, comptime M: i64, comptime K: i64, x: Tensor) st
 /// q[E,2I,K/2] i8 packed nibbles (low=even k), sc/mn[E,2I,K/32] f16.
 /// fuse=false: y[E,M,2I] f16 (gate rows 0..I, up rows I..2I), drop-in for affine.batched.
 /// fuse=true:  y[E,M,I] f16 = silu(gate)*up.
+const interleave32 = blk: {
+    var a: [32]i64 = undefined;
+    for (0..16) |i| { a[2 * i] = i; a[2 * i + 1] = 16 + i; }
+    break :blk a;
+};
+const split_lo = blk: { var a: [16]i64 = undefined; for (0..16) |i| a[i] = i; break :blk a; };
+const split_hi = blk: { var a: [16]i64 = undefined; for (0..16) |i| a[i] = 16 + i; break :blk a; };
+const GU_UNROLL = 8;
+
+/// One gate-or-up accumulation pass: a single f32 accumulator carried through
+/// the group loop (halves peak register pressure vs interleaving gate+up).
+fn accPass(b: *fly.Builder, args: anytype, atom: fly.Value, xq_row: fly.Value, q_row: fly.Value, sc_row: fly.Value, token_base: fly.Value, half: fly.Value, e: fly.Value, comptime M: i64, comptime G: i64) fly.Value {
+    const fzero = b.constant(.f32, 0.0);
+    const izero = b.constant(.i32, 0);
+    var loop = b.openFor(b.constant(.i64, 0), b.constant(.i64, G), b.constant(.i64, GU_UNROLL), .{fzero.splat(8)});
+    {
+        const g0 = loop.iv;
+        var acc = loop.carried[0];
+        inline for (0..GU_UNROLL) |u| {
+            const g = g0.add(u);
+            const sc_g = args.sc.emitIter().addOffset(sc_row.add(g)).ptrLoad().to(.f32);
+            const mn_g = args.mn.emitIter().addOffset(sc_row.add(g)).ptrLoad().to(.f32);
+            var xd_vec = fzero.splat(8);
+            var xs_vec = izero.splat(8);
+            inline for (0..8) |v| {
+                const tok = token_base.add(v * 2).add(half);
+                const so = e.mul(M).add(tok).mul(G).add(g);
+                xd_vec = xd_vec.insert(v, args.xd.emitIter().addOffset(so).ptrLoad());
+                xs_vec = xs_vec.insert(v, args.xs.emitIter().addOffset(so).ptrLoad());
+            }
+            const bg32 = args.q.emitIter().addOffset(q_row.add(g.mul(16))).view(fly.L(16, 1)).load().toUnsigned(.i32);
+            const cg32 = bg32.bitAnd(15).shuffleVector(bg32.shrU(4).bitAnd(15), &interleave32).to(.i8);
+            var idot = izero.splat(8);
+            inline for (0..2) |ks| {
+                const a_frag = args.xq.emitIter().addOffset(xq_row.add(g.mul(32)).add(ks * 16)).view(fly.L(16, 1)).load();
+                const b_frag = cg32.shuffleVector(cg32, if (ks == 0) &split_lo else &split_hi);
+                idot = b.mmaAtomCall(atom, a_frag, b_frag, idot);
+            }
+            acc = acc.add(xd_vec.mul(sc_g.mul(idot.to(.f32)).sub(mn_g.mul(xs_vec.to(.f32)))));
+        }
+        loop.yield(.{acc});
+    }
+    return loop.results[0];
+}
+
 pub fn gateUp(comptime E: i64, comptime M: i64, comptime I: i64, comptime K: i64, comptime fuse: bool, xq: Tensor, xd: Tensor, xs: Tensor, q: Tensor, sc: Tensor, mn: Tensor) Tensor {
     const G = @divExact(K, 32);
     const N = 2 * I;
@@ -91,51 +136,8 @@ pub fn gateUp(comptime E: i64, comptime M: i64, comptime I: i64, comptime K: i64
             const sc_row = e.mul(N).add(chan).mul(G);
             const sc_row_u = e.mul(N).add(up_chan).mul(G);
             const atom = b.mmaAtom(fly.MmaFlavor.gfx11_wmma_i8.atomType(b.ctx));
-            const fzero = b.constant(.f32, 0.0);
-            const izero = b.constant(.i32, 0);
-            const acc_g0 = fzero.splat(8);
-            const acc_u0 = fzero.splat(8);
-            var loop = b.openFor(b.constant(.i64, 0), b.constant(.i64, G), b.constant(.i64, 1), .{ acc_g0, acc_u0 });
-            {
-                const g = loop.iv;
-                const sc_g = args.sc.emitIter().addOffset(sc_row.add(g)).ptrLoad().to(.f32);
-                const mn_g = args.mn.emitIter().addOffset(sc_row.add(g)).ptrLoad().to(.f32);
-                const sc_u = args.sc.emitIter().addOffset(sc_row_u.add(g)).ptrLoad().to(.f32);
-                const mn_u = args.mn.emitIter().addOffset(sc_row_u.add(g)).ptrLoad().to(.f32);
-                // Per-token activation scale/sum for this lane's 8 C rows (M=v*2+half).
-                var xd_vec = fzero.splat(8);
-                var xs_vec = izero.splat(8);
-                inline for (0..8) |v| {
-                    const tok = token_base.add(v * 2).add(half);
-                    const so = e.mul(M).add(tok).mul(G).add(g);
-                    xd_vec = xd_vec.insert(v, args.xd.emitIter().addOffset(so).ptrLoad());
-                    xs_vec = xs_vec.insert(v, args.xs.emitIter().addOffset(so).ptrLoad());
-                }
-                var idot_g = izero.splat(8);
-                var idot_u = izero.splat(8);
-                inline for (0..2) |ks| {
-                    const koff = g.mul(32).add(ks * 16);
-                    const a_frag = args.xq.emitIter().addOffset(xq_row.add(koff)).view(fly.L(16, 1)).load();
-                    const bg_bytes = args.q.emitIter().addOffset(q_row_g.add(g.mul(16)).add(ks * 8)).view(fly.L(8, 1)).load();
-                    const bu_bytes = args.q.emitIter().addOffset(q_row_u.add(g.mul(16)).add(ks * 8)).view(fly.L(8, 1)).load();
-                    var b_g = b.constant(.i8, 0).splat(16);
-                    var b_u = b.constant(.i8, 0).splat(16);
-                    inline for (0..16) |v| {
-                        const cg = bg_bytes.extract(v / 2).to(.i32).shrU(4 * (v % 2)).bitAnd(15);
-                        const cu = bu_bytes.extract(v / 2).to(.i32).shrU(4 * (v % 2)).bitAnd(15);
-                        b_g = b_g.insert(v, cg.to(.i8));
-                        b_u = b_u.insert(v, cu.to(.i8));
-                    }
-                    idot_g = b.mmaAtomCall(atom, a_frag, b_g, idot_g);
-                    idot_u = b.mmaAtomCall(atom, a_frag, b_u, idot_u);
-                }
-                const xsf = xs_vec.to(.f32);
-                const corr_g = xd_vec.mul(sc_g.mul(idot_g.to(.f32)).sub(mn_g.mul(xsf)));
-                const corr_u = xd_vec.mul(sc_u.mul(idot_u.to(.f32)).sub(mn_u.mul(xsf)));
-                loop.yield(.{ loop.carried[0].add(corr_g), loop.carried[1].add(corr_u) });
-            }
-            const gate = loop.results[0];
-            const up = loop.results[1];
+            const gate = accPass(b, args, atom, xq_row, q_row_g, sc_row, token_base, half, e, M, G);
+            const up = accPass(b, args, atom, xq_row, q_row_u, sc_row_u, token_base, half, e, M, G);
             inline for (0..8) |v| {
                 const tok = token_base.add(v * 2).add(half);
                 const row = e.mul(M).add(tok);
