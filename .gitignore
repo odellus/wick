@@ -9,3 +9,10 @@
 # Python cache
 __pycache__/
 *.pyc
+bench/inkspren_q4/gpu_compat.h
+bench/inkspren_q4/decode_common.h
+bench/inkspren_q4/routed_*.h
+bench/inkspren_q4/routed_q4.hip
+bench/inkspren_q4/q4_wmma_probe
+bench/inkspren_q4/*.f32
+bench/inkspren_q4/*.q4k

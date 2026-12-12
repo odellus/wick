@@ -816,6 +816,11 @@ swap + decode path are the remaining integration.
 
 ## 21. Sprint 11.8 kernel R&D — integer-WMMA (inkspren PR#2) measured verdict
 
+> **SUPERSEDED by §25**: this measured a naive Triton strawman. The REAL
+> hand-scheduled inkspren HIP kernel beats affine-f16 (1.56x M16 / 1.15x M32)
+> with FMA contraction. The per-group-correction analysis below still holds;
+> the "i8 does not win" conclusion does not.
+
 User chose option (b) further kernel R&D and pointed at
 https://github.com/orual/inkspren/pull/2 (gfx1151 Strix Halo support, native
 gfx11 WMMA). Read the code: `gpu_compat.h` (gfx11 replicated-fragment WMMA
@@ -951,4 +956,75 @@ bit-parity test is probably too stringent": it is — for a quantized path the
 gate must be logit-closeness + coherence, since greedy argmax flips on near-ties
 are expected, not errors. All gates green: GREEDY32 bit-exact, France 16/16,
 diverse logit-closeness, TTFT 925 ms (276 tok/s).
+
+## 25. The REAL inkspren integer-WMMA kernel on gfx1151 — §21 verdict CORRECTED (11.10)
+
+§21 measured a naive Triton port and declared i8-WMMA 2.6x slower. That verdict
+was wrong about the technique: it measured the strawman, not inkspren's
+hand-scheduled HIP kernel (PR#2, merge `0c3db63`, GPL-3.0 — sources fetched at
+runtime by `bench/inkspren_q4/fetch_and_run.sh`, never vendored). Built the
+ACTUAL `routed_q4.hip` + `gpu_compat.h` gfx11 WMMA plumbing verbatim in a
+standalone hipcc harness; only `decode_common.h` model constants patched
+(E 2304->2048, FF 1152->512, NEXP 128->256). Real blk.8 Q4_K gate/up weights
+(302 MB, raw gguf bytes interleaved [expert][gate rows; up rows]), Q8
+activations, device-side counting-sort routing, fused silu(g)*u epilogue
+(beta=1e6 tanh softcap -> identity, lbeta=0).
+
+**Two environment bugs found and resolved (cost most of the session):**
+1. System `/opt/rocm-7.1.1` libhsa SEGFAULTS at first queue creation on gfx1151
+   (even a 10-line hipMalloc+memset program): kernel KFD and ROCm hsakmt
+   disagree on the gfx1151 VGPR file size (0x60000 vs 0x40000 fallback),
+   CREATE_QUEUE returns EINVAL, ROCr derefs a half-built ScratchInfo. ZML's
+   bazel ROCm (`+rocm_packages+libzml_rocm/sandbox/lib`) carries the fix — run
+   standalone HIP with `LD_LIBRARY_PATH` pointing there. This is why ZML always
+   worked while raw hipcc binaries died.
+2. inkspren's `gu_lo/gu_hi` is an OFFSET relative to the `weights` kernel arg,
+   not an absolute address (`expert = weights + base`). Passing the device
+   pointer in both double-adds it -> HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION.
+
+**ISA (their methodology: inspect before benchmarking):** k_q4_route_matrix =
+104 VGPRs, 5120 B LDS, **0 spills** (strawman Triton spilled). quantize = 17
+VGPRs. plan = 10 VGPRs / 4 KiB LDS.
+
+**Parity (T=1024, 32 tok/expert, uniform routing, 512 tiles, 0 sparse):**
+kernel vs numpy Q8-dequant f32 ref: **rel_RMS 0.000022**, max_abs 0.0054.
+vs true-f32-x ref: 0.007518 — ALL of it Q8 activation quantization noise
+(identical with/without FMA contraction). The integer kernel is numerically
+exact; i8-WMMA + analytic affine-min correction loses nothing.
+
+**Speed (matrix kernel, 20 iters, event-timed; uniq-W = 302 MB raw Q4_K):**
+
+| shape | inkspren HIP i8 (ffp=off) | inkspren HIP i8 (ffp=fast) | affine-f16 Triton | XLA f16 bmm |
+|---|---|---|---|---|
+| M16/expert (T=512, 256 tiles) | 3.70 ms (81.5 GB/s) | **2.33 ms (129.6 GB/s)** | 3.63 ms (92.6) | 5.48 ms (196) |
+| M32/expert (T=1024, 512 tiles) | 6.36 ms (47.5) | **3.41 ms (88.6)** | 3.935 ms (85.3) | 5.69 ms (118) |
+
+grid_y sweep 16..1024: <=15% spread (not DRAM-bound; MALL dedups the 2nd tile
+of each expert at M32: 604 MB actual / 3.41 ms = 177 GB/s actual).
+
+**CORRECTED VERDICT: integer-WMMA BEATS affine-f16 on our shapes — 1.56x at
+M16, 1.15x at M32 — with FMA contraction (`-ffp-contract=fast`; inkspren ships
+`off` for cross-vendor bit-parity, which costs them ~1.6x on the VALU-bound
+per-group correction).** Plus two structural wins the table understates:
+(a) silu*mul is FUSED into the gate_up epilogue (our affine path pays a separate
+[E,CAP,2I] round-trip for it); (b) weights are RAW Q4_K gguf bytes at 0.5625
+B/wt — no affine repack (0.625 B/wt), 10% less residency, zero loader work.
+§21's structural analysis was half right: the per-group affine correction IS
+the dominant VALU cost, but hand-scheduling (LDS-staged Q8 activations,
+per-lane dword weight fragments, immediate FMA correction into ONE f32 acc,
+__launch_bounds__, 0 spills) hides it almost entirely. The strawman's remaining
+sins: recomputed qsum via cross-lane reduction per group (64 reductions/tile)
+and sdiv for nibble unpack.
+
+**Triton re-port with the fixes (precomputed xsum i32 input + shrui unpack,
+examples/q4k_moe_i8.zig): 9.33 -> 5.09 ms (1.83x), parity unchanged (rel_RMS
+0.000210), correction now ~free (no-corr 5.40 vs corr 5.09). But the per-group
+K=32 dot structure still caps at ~66 GB/s (BN128/warps8 worse: 5.63). Triton
+cannot express inkspren's schedule; the HIP kernel is 2.2x faster than the best
+Triton i8 variant. Integration must be the HIP kernel itself (XLA custom-call
+target, `__gpu$xla.gpu.triton`-style registration in the ROCm backend), not
+another Triton iteration.**
+
+Reproduce: `bench/inkspren_q4/fetch_and_run.sh [T] [grid_y] [iters]`.
+
 

@@ -114,4 +114,45 @@ integrated) remains the best quality-preserving lever. The prefill>=600 wall and
 the GREEDY32-bit-exact-vs-quant-noise gate criterion still need the user's (a/c)
 quality/target decision; option (b) via this technique is now measured-exhausted.
 
+> **11.10 UPDATE: "measured-exhausted" was WRONG — it rested on the strawman.
+> The real HIP kernel wins (BENCH §25). Option (b) is reopened and proven; the
+> remaining work is integration (11.11), not technique search.**
+
+### Sprint 11.10 — the REAL inkspren kernel measured; §21 verdict corrected
+
+Built inkspren PR#2's actual routed_q4.hip + gfx11 WMMA plumbing verbatim in a
+standalone hipcc harness at Qwen4 blk.8 shapes (only model constants patched).
+BENCH §25: parity rel_RMS 2.2e-5 vs Q8-dequant f32 ref (all 0.75% error vs true
+f32 is Q8 activation noise); 104 VGPRs / 5120B LDS / 0 spills. With FMA
+contraction: M16 2.33ms = 1.56x faster than affine-f16, M32 3.41ms = 1.15x,
+PLUS fused silu*mul epilogue PLUS raw Q4_K bytes (0.5625 B/wt, no repack).
+§21's "i8 is 2.6x slower" was a strawman verdict: the per-group correction is
+VALU-bound but hand-scheduling + FMA hides it. Triton re-port with precomputed
+xsum + shift unpack improved 9.33->5.09ms yet caps at ~66 GB/s — the schedule
+(LDS staging, per-lane fragments, immediate single-acc FMA correction) is not
+expressible in ZML Triton today. Environment: system ROCm 7.1.1 segfaults at
+gfx1151 queue creation (VGPR-size mismatch, fixed in ZML's bundled ROCm);
+standalone HIP must run against the ZML sandbox lib.
+
+### Sprint 11.11 plan — HIP integer-WMMA into the model path (next)
+
+1. Scope XLA custom-call registration: `__gpu$xla.gpu.triton` target lives in
+   XLA C++ (third_party/xla GPU runtime); find where triton kernels are loaded
+   (hsaco) + launched, add a `wick.q4_wmma` target with a C-ABI launcher.
+2. Write a Wick-native HIP kernel implementing the technique (NOT a copy —
+   inkspren is GPL-3.0): Q8 per-32 quantize (amax/127, d, qsum), i8x i8->i32
+   gfx11 WMMA on unpacked nibbles, immediate FMA affine-min correction into one
+   f32 acc, LDS-staged activations, fused silu*mul, counting-sort routing or
+   our existing grouped permutation. Validate vs the probe (2.33/3.41ms) and
+   numpy Q8 ref (rel_RMS < 1e-4).
+3. Weight residency: raw Q4_K gguf bytes per expert [2I,H] (gate;up interleave),
+   no affine repack; loader emits q4k raw + scales stay in-block.
+4. MoE.grouped swap under WICK_I8WMMA=1 (keep WICK_AFFINE path for A/B); exe
+   signature handling per §23 (gated ?Tensor leaves, per-layer variants).
+5. Gates: CPU 71/71; selftest GREEDY32 + France 16/16 + diverse logit-closeness
+   <0.5 to f16-grouped (15.7109) + TTFT. Expect gate_up 3.9->3.4ms AND the
+   separate silu*mul pass eliminated; down-expert Q5_K integer path is the
+   follow-on (inkspren routed_down_q8.hip is the reference technique).
+
+
 
