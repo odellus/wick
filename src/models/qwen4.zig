@@ -95,16 +95,15 @@ pub fn dense(x: Tensor, w: Tensor) Tensor {
     // the activation dtype. No-op when dtypes already match (f32 parity tests).
     const xdt = x.dtype();
     const wdt = w.dtype();
-    // Compute in the ACTIVATION dtype (f32): convert the weight up, not the
-    // activation down. f16 gemm on ROCm autotunes to different reduction orders
-    // per compile, and the tiny per-layer deltas compound chaotically over 40
-    // layers into a wrong token. f32 gemm is stable. Per-layer executables keep
-    // the f32 weight temporary bounded to one layer.
-    const wm = if (wdt != xdt) w.convert(xdt) else w;
-    const y = x.reshape(.{ n, in }).matmul(wm);
+    // Compute in the WEIGHT dtype (f16 resident): convert the activation down,
+    // gemm in f16 (f32 accumulate on GPU), return to the activation dtype. This
+    // avoids materializing a full f32 copy of the weights every call — the
+    // dominant decode memory traffic (e.g. lm_head 509M params -> 2GB f32 temp).
+    const xm = if (xdt != wdt) x.convert(wdt) else x;
+    const y = xm.reshape(.{ n, in }).matmul(w);
     var d = dimsCopy(x);
     d[x.rank() - 1] = w.dim(1);
-    return y.reshape(d[0..x.rank()]);
+    return y.convert(xdt).reshape(d[0..x.rank()]);
 }
 
 /// Batched matmul over any leading dims: a[..., m, k] @ b[..., k, n].
@@ -117,16 +116,16 @@ fn bmmNd(a: Tensor, b: Tensor) Tensor {
     const lead: i64 = @intCast(@divExact(a.count(), @as(usize, @intCast(m * k))));
     const adt = a.dtype();
     const bdt = b.dtype();
-    const bm = if (bdt != adt) b.convert(adt) else b;
-    const af = a.reshape(.{ lead, m, k });
+    const am = if (adt != bdt) a.convert(bdt) else a;
+    const af = am.reshape(.{ lead, m, k });
     var bd = dimsCopy(a);
     bd[a.rank() - 2] = k;
     bd[a.rank() - 1] = n;
-    const bf = bm.broadcastTo(.init(bd[0..a.rank()], adt)).reshape(.{ lead, k, n });
+    const bf = b.broadcastTo(.init(bd[0..a.rank()], bdt)).reshape(.{ lead, k, n });
     const y = af.bmm(bf);
     var d = dimsCopy(a);
     d[a.rank() - 1] = n;
-    return y.reshape(d[0..a.rank()]);
+    return y.convert(adt).reshape(d[0..a.rank()]);
 }
 
 /// RMSNorm over the last axis with plain gain w (llama.cpp build_norm: cur*w).

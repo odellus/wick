@@ -32,15 +32,6 @@ const BLinear = zml.meta.MapType(Tensor, zml.Buffer).map(q4.LinearState);
 const BFull = zml.meta.MapType(Tensor, zml.Buffer).map(q4.FullState);
 const BPle = zml.meta.MapType(Tensor, zml.Buffer).map(q4.Ple.State);
 
-/// Device->host->device copy to a fresh buffer (runner output handles are
-/// reused across calls; threading them back as input aliases). Unified memory
-/// makes this a cheap memcpy.
-fn copyBuf(alloc: std.mem.Allocator, io: std.Io, plat: *const zml.Platform, buf: zml.Buffer) !zml.Buffer {
-    const s = try buf.toSliceAlloc(alloc, io);
-    defer s.free(alloc);
-    return zml.Buffer.fromSlice(io, plat, s);
-}
-
 fn deinitLinear(s: *BLinear) void {
     s.S.deinit();
     s.conv.deinit();
@@ -393,6 +384,11 @@ pub fn main(init: std.process.Init) !void {
     var pos_val: i32 = 0;
     var t_gen: std.Io.Timestamp = .now(io, .awake);
     const total_steps = T + GEN;
+    var acc_er: i96 = 0;
+    var acc_layers: i96 = 0;
+    const acc_hcopy: i96 = 0;
+    var acc_ple: i96 = 0;
+    var acc_head: i96 = 0;
     for (0..total_steps) |step_i| {
         const tok: i32 = if (step_i < T) PROMPT[step_i] else argmaxSlice(last_logits);
         if (step_i >= T) gen_tokens[step_i - T] = tok;
@@ -401,14 +397,18 @@ pub fn main(init: std.process.Init) !void {
 
         var ib = try idsBuf(io, platform, tok);
         var pos_b = try zml.Buffer.scalar(io, platform, pos_val, .i32);
+        const t_er: std.Io.Timestamp = .now(io, .awake);
         var dh: zml.Buffer = undefined;
         e1run.run(io, .{ wbufs.embed, ib }, .{&dh}, .{ .wait = true });
         var dcos: zml.Buffer = undefined;
         var dsin: zml.Buffer = undefined;
         rarun.run(io, .{pos_b}, .{ &dcos, &dsin }, .{ .wait = true });
+        acc_er += t_er.untilNow(io, .awake).toNanoseconds();
 
+        const t_ly: std.Io.Timestamp = .now(io, .awake);
         for (loaded.spec.layers, 0..) |_, i| {
             if (has_ple and i == ple_layer) {
+                const t_pl: std.Io.Timestamp = .now(io, .awake);
                 const emb_bytes = try gguf.pleEmbed(alloc, io, &files, loaded.ple_table.?, loaded.ple_meta.?, hist.items, step_i, step_i + 1);
                 defer alloc.free(emb_bytes);
                 var demb = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(.init(.{ 1, 1, cfg.hidden_size }, .f16), emb_bytes));
@@ -416,12 +416,11 @@ pub fn main(init: std.process.Init) !void {
                 var ple_st_out: BPle = undefined;
                 p1run.run(io, .{ ple_wbufs, demb, dh, ple_conv_b }, .{ &dple, &ple_st_out }, .{ .wait = true });
                 demb.deinit();
-                const nh = try copyBuf(alloc, io, platform, dple);
-                dple.deinit();
                 dh.deinit();
-                dh = nh;
+                dh = dple;
                 ple_conv_b.deinit();
                 ple_conv_b = ple_st_out.conv;
+                acc_ple += t_pl.untilNow(io, .awake).toNanoseconds();
             }
             var dout: zml.Buffer = undefined;
             if (cfg.isFullAttention(i)) {
@@ -435,11 +434,11 @@ pub fn main(init: std.process.Init) !void {
                 deinitLinear(&st.layers[i].linear);
                 st.layers[i].linear = out_lin;
             }
-            const nh = try copyBuf(alloc, io, platform, dout);
-            dout.deinit();
             dh.deinit();
-            dh = nh;
+            dh = dout;
         }
+        acc_layers += t_ly.untilNow(io, .awake).toNanoseconds();
+        const t_hd: std.Io.Timestamp = .now(io, .awake);
         var dlog: zml.Buffer = undefined;
         h1run.run(io, .{ wbufs.final_mix, wbufs.lm_head, dh }, .{&dlog}, .{ .wait = true });
         dh.deinit();
@@ -451,6 +450,7 @@ pub fn main(init: std.process.Init) !void {
         @memcpy(last_logits, sl.bytes[0..row_bytes]);
         sl.free(alloc);
         dlog.deinit();
+        acc_head += t_hd.untilNow(io, .awake).toNanoseconds();
         pos_val += 1;
         if (step_i == T - 1) {
             const nt = argmaxSlice(last_logits);
@@ -464,5 +464,14 @@ pub fn main(init: std.process.Init) !void {
     const gen_ns = t_gen.untilNow(io, .awake).toNanoseconds();
     const tok_s = @as(f64, @floatFromInt(GEN)) / (@as(f64, @floatFromInt(gen_ns)) / 1e9);
     log.info("decode {d} tokens: {any}  ({d:.2} tok/s)", .{ GEN, gen_tokens, tok_s });
+    const n: f64 = @floatFromInt(total_steps);
+    log.info("per-token ms: embed+rope={d:.2} layers={d:.2} (hypercopy={d:.2} ple={d:.2} compute={d:.2}) head={d:.2}", .{
+        @as(f64, @floatFromInt(acc_er)) / n / 1e6,
+        @as(f64, @floatFromInt(acc_layers)) / n / 1e6,
+        @as(f64, @floatFromInt(acc_hcopy)) / n / 1e6,
+        @as(f64, @floatFromInt(acc_ple)) / n / 1e6,
+        @as(f64, @floatFromInt(acc_layers - acc_hcopy - acc_ple)) / n / 1e6,
+        @as(f64, @floatFromInt(acc_head)) / n / 1e6,
+    });
     log.info("OK: real Qwen4-35B-A3B prefill + O(1) per-layer decode on {s}", .{@tagName(platform.target)});
 }
