@@ -283,6 +283,41 @@ fn scaleMinK4(j: usize, q: []const u8) struct { d: u8, m: u8 } {
 
 const iq4nl = [16]i8{ -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
 
+/// Convert Q4_K raw superblocks to the affine-int4 packed layout consumed by the
+/// custom Triton GEMM (examples/q4k_gemm_probe.zig): packed 4-bit q in [0,15]
+/// (consecutive element pairs per byte, low nibble = even index) + f16 scale/min
+/// per 32 along the last axis. Q4_K is natively affine: w = (d*d_sub)*q - (min*m_sub);
+/// this only repacks nibbles (Q4_K pairs elements l and l+32) and rounds scale/min
+/// to f16. `n` = out_sc.len*32 (multiple of 256); out_q.len = n/2.
+pub fn q4kAffine(raw: []const u8, out_q: []u8, out_sc: []f16, out_mn: []f16) void {
+    const n = out_sc.len * 32;
+    std.debug.assert(n % 256 == 0);
+    std.debug.assert(out_q.len == n / 2);
+    std.debug.assert(out_mn.len == out_sc.len);
+    std.debug.assert(raw.len == n / 256 * 144);
+    @memset(out_q, 0);
+    for (0..n / 256) |b| {
+        const blk = raw[b * 144 ..][0..144];
+        const d = half(blk, 0);
+        const min = half(blk, 2);
+        const scales = blk[4..16];
+        const qs = blk[16..144];
+        for (0..8) |kg| {
+            const sm = scaleMinK4(kg, scales);
+            out_sc[b * 8 + kg] = @floatCast(d * @as(f32, @floatFromInt(sm.d)));
+            out_mn[b * 8 + kg] = @floatCast(min * @as(f32, @floatFromInt(sm.m)));
+            const g = kg / 2;
+            const hi = kg % 2;
+            for (0..32) |l| {
+                const byte = qs[g * 32 + l];
+                const qv: u8 = if (hi == 0) byte & 0xF else byte >> 4;
+                const e = b * 256 + kg * 32 + l;
+                if (e % 2 == 0) out_q[e / 2] |= qv else out_q[e / 2] |= qv << 4;
+            }
+        }
+    }
+}
+
 /// Dequantize `info` (raw bytes) into `out` (f32, info.count() elements).
 pub fn dequant(info: Info, raw: []const u8, out: []f32) void {
     dequantRange(info, raw, out, 0, out.len);

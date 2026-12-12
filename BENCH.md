@@ -720,6 +720,31 @@ alone gives ~1.2x at MoE expert shapes (M=cap=32).** Committed probe shape:
 M=32,N=8192,K=2048 (bandwidth regime). Next: 11.3 affine-int4 loader, then
 integrate into grouped MoE / dense and measure end-to-end.
 
+## 17. Sprint 11.3 — Q4_K -> affine-int4 loader verified on real weights
+
+`src/gguf.zig:q4kAffine(raw, out_q, out_sc, out_mn)` converts Q4_K superblocks
+straight to the kernel's affine-int4 layout. Q4_K is *natively* affine:
+`w = (d*d_sub)*q - (min*m_sub)`, q in [0,15] per 32-group — the loader only
+repacks nibbles (Q4_K pairs elements l and l+32 per byte; the kernel pairs
+consecutive elements) and rounds the per-32 scale/min to f16. No requant grid
+mismatch (unlike mxfp4, BENCH §15): the 4-bit codes are preserved exactly.
+
+`examples/q4k_loader.zig` loads **all 48 Q4_K tensors** from both UD-Q4_K_M
+shards (12,884,901,888 elements), reconstructs `w = q*f16(scale) - f16(min)` and
+compares to the f32 Q4_K dequant:
+
+- **worst rel RMS = 0.000692 < 0.001 criterion — PASS** (f16 scale/min rounding,
+  matches the 11.2 numpy estimate 0.068%).
+- resident bytes: **Q4_K raw 7.25 GB | affine-int4 8.05 GB | f16 25.77 GB**.
+- **affine vs f16 compression = 3.20x** (0.625 vs 2.0 bytes/wt).
+
+Honest note: affine-int4 (0.625 B/wt = 4-bit + 2xf16/32) is slightly *larger*
+than Q4_K raw (0.5625 B/wt = 144/256) — the win is vs the **f16 residency** Wick
+currently dequants to (25.77 GB for these tensors), not vs the on-disk Q4_K. The
+Q4_K gate/up experts are the bulk of the MoE weights; down/dense (Q5_K/Q6_K/Q8_0)
+need their own format decision before full-model residency drops to ~22 GB.
+Exit-time SafeAllocator leak reports are the usual noise (File.header/infos).
+
 
 
 
