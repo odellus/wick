@@ -56,6 +56,17 @@ zig_binary(
 )
 
 zig_binary(
+    name = "triton_probe",
+    main = "triton_probe.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:wick",
+        "@zml//bazel",
+        "@zml//zml",
+    ],
+)
+
+zig_binary(
     name = "qwen4_lora",
     main = "qwen4_lora.zig",
     visibility = ["//visibility:public"],

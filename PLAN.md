@@ -59,7 +59,7 @@ ZML kernel test gate: cd zml && ./bazel.sh test //zml/kernels/moe:integration_te
 Run env: export LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib; export ZML_AUTOTUNE_CACHE_DIR=$HOME/.cache/zml_autotune. Never two GPU jobs concurrently. Server startup ~5-8 min; ~570 gguf leak reports at exit are noise.
 Trajectory: 11.1 → 11.2 → 11.3 → 11.4 → 11.5 → 11.6 → 11.7.
 
-- [ ] 11.1 Feasibility: run the rocm-only Triton MoE test first (--test_arg=--test-filter="Triton MoE prefill launch buckets fit shared memory"), then the full Triton compatibility matrix. Criteria: PASS on gfx1151 or a written diagnosis. If XLA cannot compile TTIR custom calls on AMD, pivot to another ZML kernel path BEFORE writing any kernel.
+- [x] 11.1 (verified: triton_probe PASS bf16+mxfp4 on gfx1151, close_frac 1.0) Feasibility: run the rocm-only Triton MoE test first (--test_arg=--test-filter="Triton MoE prefill launch buckets fit shared memory"), then the full Triton compatibility matrix. Criteria: PASS on gfx1151 or a written diagnosis. If XLA cannot compile TTIR custom calls on AMD, pivot to another ZML kernel path BEFORE writing any kernel.
 - [ ] 11.2 Format decision: requant sim Q4_K -> {mxfp4, fp8_block32, fp8_per_channel} on real weight tensors (remote torch venv ~/src/pytorch-test/.venv); measure size + error + quality probe. Criteria: decision + numbers in BENCH; chosen scheme keeps Paris logit within tolerance and GREEDY32 intact (or an explicitly accepted, documented quality trade).
 - [ ] 11.3 Loader: requantize at load, packed residency. Criteria: resident bytes measured; round-trip error bounded by 11.2.
 - [ ] 11.4 Dense path: Wick declares quantized weights, ZML executes (forwardQuantized or triton q-gemm). Criteria: layer parity + bandwidth numbers.
