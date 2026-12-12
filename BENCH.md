@@ -797,6 +797,23 @@ E128 where f16 only reached 148). BK256 hurts the dot kernel (LDS/register
 pressure, unlike the GEMV §18). This is the gate_up half of the MoE expert
 traffic; down experts are Q5_K/Q6_K (need their own loader). Committed E=256.
 
+## 20. Sprint 11.5 integration — affine MoE gate_up consumed by Wick (real weights)
+
+`src/affine.zig:batched(M,N,K,E,x,q,sc,mn)` lifts the proven batched expert GEMM
+(§19) into a reusable Wick Tensor op (ZML Triton custom_call in the trace).
+`examples/q4k_moe_layer.zig` loads real blk.8 gate/up experts (Q4_K; blk.0 is Q6_K
+in UD-Q4_K_M), packs via gguf.q4kAffine + concat along I -> [E,2I,H] (the GGUF
+[E,I,H] layout matches the kernel [E,N,K] with K=H last — no transpose), and runs
+wick.affine.batched through wick.jit, comparing to the f16 bmm path:
+
+- **parity affine vs f16: max_abs 0.00244, rel_RMS 0.000895** (< 0.001, 11.2 tol).
+- **gate_up 1-layer (E256, cap32): affine 4.119 ms vs f16 5.752 ms = 1.40x.**
+
+The custom ZML quantized MoE path is now consumed by Wick on real weights. cap=32
+(M=32) is nearer the compute roofline knee than the M=16 probe (§19, 1.71x), so
+the bandwidth win is 1.40x. Down experts (Q5_K/Q6_K) still f16; full MoE.grouped
+swap + decode path are the remaining integration.
+
 
 
 
