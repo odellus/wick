@@ -792,7 +792,9 @@ pub fn main(init: std.process.Init) !void {
     defer platform.deinit(alloc, io);
     log.info("platform target = {s}", .{@tagName(platform.target)});
 
-    var eng = try Engine.init(alloc, io, platform, init.environ_map.get("WICK_I8") != null);
+    // Server always speculates (T=2): lm_head i8 default-on; WICK_I8=0 forces f16.
+    const use_i8 = if (init.environ_map.get("WICK_I8")) |v| !std.mem.eql(u8, v, "0") else true;
+    var eng = try Engine.init(alloc, io, platform, use_i8);
     defer eng.deinit();
     var tk = try wick.tokenizer.Gpt2.init(alloc, eng.file.tokens, eng.file.merges, eng.file.eos_id, eng.file.bos_id, eng.file.pad_id);
     defer tk.deinit();

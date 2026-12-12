@@ -176,8 +176,11 @@ pub fn main(init: std.process.Init) !void {
     defer file2.close(io);
     const files = [_]gguf.File{ file, file2 };
 
+    // lm_head i8: default-on in spec mode (bit-exact, ~1.5 ms/cycle saved).
+    // WICK_I8=0 forces f16; WICK_I8=1 forces i8 even without spec.
+    const use_i8 = if (init.environ_map.get("WICK_I8")) |v| !std.mem.eql(u8, v, "0") else init.environ_map.get("WICK_SPEC") != null;
     const t_load: std.Io.Timestamp = .now(io, .awake);
-    const loaded = try gguf.loadQwen4(alloc, io, &files, cfg, init.environ_map.get("WICK_I8") != null);
+    const loaded = try gguf.loadQwen4(alloc, io, &files, cfg, use_i8);
     const load_ns = t_load.untilNow(io, .awake).toNanoseconds();
     log.info("loaded {d} params, {d:.2} GB f16 resident, in {d:.1} s", .{ loaded.total_params, @as(f64, @floatFromInt(loaded.total_bytes)) / 1e9, @as(f64, @floatFromInt(load_ns)) / 1e9 });
 
