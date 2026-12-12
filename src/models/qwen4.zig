@@ -1357,6 +1357,52 @@ pub const Model = struct {
         };
     }
 
+    /// RoPE tables for C consecutive decode positions starting at pos.
+    pub fn RopeSpanF(comptime cfg: Config, comptime C: i64) type {
+        return struct {
+            pub fn f(pos: Tensor) struct { cos: Tensor, sin: Tensor } {
+                const r = ropeTablesAt(pos.convert(.f32), C, cfg);
+                return .{ .cos = r.cos, .sin = r.sin };
+            }
+        };
+    }
+
+    /// C-token prefill chunks: same math as StepN(C) but only the FINAL
+    /// state is returned — prefill commits every token, so the rollback
+    /// snapshots spec decode needs would be dead output buffers here.
+    pub fn GdnPrefill(comptime cfg: Config, comptime C: usize) type {
+        return struct {
+            pub fn f(layer: Layer, hyper: Tensor, st: LinearState) struct { hyper: Tensor, st: LinearState } {
+                const a = layer.attn_hc.forward(hyper, cfg);
+                const r = layer.mixer.linear.stepN(C, a.mixed, st, cfg);
+                const h = inject(a.hyper, r.out, a.inject, cfg);
+                const m = layer.mlp_hc.forward(h, cfg);
+                const o = inject(m.hyper, layer.moe.step2(m.mixed, cfg), m.inject, cfg);
+                return .{ .hyper = o, .st = r.sts[C - 1] };
+            }
+        };
+    }
+    pub fn QsaPrefill(comptime cfg: Config, comptime C: usize) type {
+        return struct {
+            pub fn f(layer: Layer, hyper: Tensor, st: FullState, cosC: Tensor, sinC: Tensor, pos: Tensor) struct { hyper: Tensor, st: FullState } {
+                const a = layer.attn_hc.forward(hyper, cfg);
+                const r = layer.mixer.full.stepN(C, a.mixed, cosC, sinC, st, pos, cfg);
+                const h = inject(a.hyper, r.out, a.inject, cfg);
+                const m = layer.mlp_hc.forward(h, cfg);
+                const o = inject(m.hyper, layer.moe.step2(m.mixed, cfg), m.inject, cfg);
+                return .{ .hyper = o, .st = r.sts[C - 1] };
+            }
+        };
+    }
+    pub fn PlePrefill(comptime cfg: Config, comptime C: usize) type {
+        return struct {
+            pub fn f(ple: Ple, emb: Tensor, hyper: Tensor, st: Ple.State) struct { hyper: Tensor, st: Ple.State } {
+                const r = ple.stepN(C, emb, hyper, st, cfg);
+                return .{ .hyper = r.out, .st = r.sts[C - 1] };
+            }
+        };
+    }
+
     /// embed + hyper-connection tiling: ids[T] -> hyper[1,T,hc*H].
     pub fn embedHyper(self: Model, ids: Tensor) Tensor {
         const T = ids.dim(0);
