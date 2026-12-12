@@ -67,3 +67,35 @@ Trajectory: 11.1 → 11.2 → 11.3 → 11.4 → 11.5 → 11.6 → 11.7.
 - [ ] 11.6 Server: all selftest gates + TTFT. Criteria: prefill >=600 tok/s target, decode >=24 tok/s, gates green.
 - [ ] 11.7 Docs + commit/push/pull sync. Criteria: files match measured reality; origin==local==remote.
 
+### Sprint 11 status & decision needed (measured, this session)
+
+DONE & verified: 11.1 (Triton-on-gfx1151), 11.2 (affine-int4 format, 0.068% RMS),
+11.3 (loader, 3.20x vs f16 on all 48 Q4_K tensors), 11.4 (tiled GEMM 1.18x@M32 +
+decode GEMV 2.19x@M1), 11.5 kernel + Wick integration on real blk.8 weights
+(src/affine.zig, parity rel_RMS 0.000895, gate_up 1-layer 1.40x). Commits
+8fe6932..4a06a1c.
+
+WALL (why 11.6 prefill >=600 is not reachable with this approach): the
+quality-preserving affine-int4 format dequants in-kernel via VALU (nibble unpack
++ per-32 scale/min broadcast + f16 mul/sub), which competes with MFMA issue on
+RDNA3 and caps throughput ~105 GB/s (batched) / ~50 GB/s (GEMV) vs the 256 GB/s
+peak. XLA's f16 bmm itself reaches 196 GB/s at E256, so the affine lever is
+1.4-2.2x, NOT the 3.2x bandwidth ratio. Prefill is only partly gate_up-bound
+(down experts Q5_K/Q6_K stay f16; routing/attention/shared unchanged), so the
+end-to-end prefill ceiling is ~300-450 tok/s, below 600. Reaching 600 needs the
+kernel to SATURATE bandwidth, which requires one of:
+  (a) accept mxfp4 quality loss (11.8% RMS, REJECTED in 11.2) to use hardware
+      block-scaled MFMA (no VALU dequant) — a quality/speed trade only the user
+      can accept;
+  (b) further kernel R&D (split-K + async-copy + cheaper dequant) to push affine
+      toward 256 GB/s — uncertain payoff, the VALU cap is fundamental;
+  (c) revise the prefill target to the achievable ~400-450 tok/s.
+Also: the 11.6 "gates green" includes GREEDY32 BIT-EXACT, which is incompatible
+with quantization noise (rel_RMS ~0.0009 diverges the greedy stream); a quantized
+path needs a tolerance-based quality gate, not bit-exact — a criteria decision.
+
+Remaining engineering (full MoE.grouped model-path swap + down Q5_K/Q6_K loader +
+decode path + server gates) is tractable but cannot meet the stated numeric
+criteria without the decisions above. Blocked pending user direction on (a/b/c)
+and the quality-gate criterion.
+
