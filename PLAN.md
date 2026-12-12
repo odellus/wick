@@ -31,9 +31,9 @@ Reference ground truth: HF `Qwen/Qwen4-35B-A3B` config.json + transformers `mode
 
 ## Phase 10 — Wick-native qwen4 inference server on ROCm (sprint 4) — COMPLETE
 
-All items closed. Final state: OpenAI endpoint + T=2 MTP spec decode at ~24 tok/s (bit-exact GREEDY32), llama.cpp CPU parity-class; residual gap is ZML ROCm kernel efficiency (out of scope). See BENCH §11.
+All items closed. Final state: OpenAI endpoint + T=2 MTP spec decode at ~23-24 tok/s (bit-exact GREEDY32), llama.cpp CPU parity-class; C=8 chunked prefill gives 3.0x TTFT (16.4 ms/tok). Residual decode gap is ZML ROCm kernel efficiency (out of scope). See BENCH §11-12.
 
-Current trajectory: 10.1 → 10.2 → 10.3 → 10.4b → 10.5 → 10.6 → 10.7 → 10.8b/c → 10.8 (DONE, ~24 tok/s). 10.1 is the GATING foundation (GPU execution); if ROCm won't load on gfx1151, diagnose before anything else.
+Current trajectory: 10.1 → 10.2 → 10.3 → 10.4b → 10.5 → 10.6 → 10.7 → 10.8b/c → 10.8 (~24 tok/s) → 10.9 (chunked prefill, 3x TTFT). ALL DONE. 10.1 is the GATING foundation (GPU execution); if ROCm won't load on gfx1151, diagnose before anything else.
 
 ROCm build flag: `--@zml//platforms:rocm=true` (platforms/BUILD.bazel bool_flag; Platform.auto prefers rocm>cuda>cpu). ROCm platform loads a PJRT plugin (platforms/rocm). gfx1151 = RDNA3.5 Strix Halo, unofficial ROCm; rocminfo shows agents gfx1151 + gfx11-generic. torch 2.8+rocm works on the box (LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib). Templates: ~/src/inkspren (docs/rocm-architecture.md, rocm-optimization-notes.md) + chrispatil/qwen4-35b-a3b-metal-kernel-tuning.
 
@@ -48,3 +48,4 @@ ROCm build flag: `--@zml//platforms:rocm=true` (platforms/BUILD.bazel bool_flag;
 - [x] 10.8b dense per-channel i8: IMPLEMENTED + MEASURED + REJECTED. 21.38 tok/s warm but FAIL quality gate (diverges @tok12 like expert i8). Reverted dense to f16 QW{s=null}; WICK_I8 = lm_head-only i8 (bit-exact, speed-neutral, -0.5GB). Full GREEDY32 gate both modes. LESSON: i8 requant of q4_K loses quality regardless of subset; speed needs a non-quantization lever.
 - [x] 10.8c group-32 i8 via bmm-decomp: probe E FUSES at lm_head width (3.43ms vs 12.7 repeatInterleave) but end-to-end rejected: experts+dense 12.19 tok/s FAIL @tok24; dense-only 13.46 tok/s BIT-EXACT but 35% slower (mid-width bmm loses to f16). Quantization CLOSED as speed lever; WICK_I8 stays lm_head-only.
 - [x] 10.8 Speed lever: DONE ~24 tok/s (24.69/23.38 warm, GREEDY32 bit-exact) via async layer chaining (5bc90d1) + lm_head i8 spec + PLE row cache/overlap (632088f). Depth-2 chain (WICK_SPEC=2, stepN 54830c0) bit-exact but 43% d2 accept -> 22.2 tie, rejected as fast path. Straddles llama.cpp CPU 24.80; residual gap is ZML ROCm kernel efficiency (~62% of bandwidth floor) — out of scope. BENCH §11.
+- [x] 10.9 Batched chunk prefill: DONE (755808f). TTFT 3.0x (53.1->16.4 ms/tok @128 tok), server decode 20.91->23.08 tok/s (async spec ported). All gates green incl. chunked-vs-T1 equivalence + HTTP smoke. BENCH §12.

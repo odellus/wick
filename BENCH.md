@@ -464,6 +464,45 @@ Closing that gap requires better ZML ROCm kernels — out of scope for Wick
 ~6 ms single exe, catchup ~2 ms). ~24 tok/s is the honest ceiling on this
 stack, straddling the llama.cpp CPU tg32 target of 24.80.
 
+## 12. Server TTFT: C=8 chunked prefill + async spec chaining (sprint 10.9)
+
+The decode stack (§11) was bench-only; the server still prefill'd prompts at
+T=1 sync (~53-58 ms/tok) and ran its spec loop synchronously. Two changes,
+both reusing proven pieces:
+
+**Chunked prefill.** `q4.Model.{Gdn,Qsa,Ple}Prefill(C)` are `stepN(C)`-derived
+exes returning only the FINAL state — prefill commits every token, so the
+rollback snapshots spec decode needs would be dead output buffers (each
+FullState snapshot is ~16 MB; N snapshots x 10 layers x C would be GBs).
+`Engine.prefill` runs full C=8 chunks (one weight read per chunk, async layer
+chaining, PLE gather for the whole chunk with the row cache) plus a T=1 tail;
+MTP catch-up stays per-token via the existing `MtpCatchF` exe (token gi+1's
+embedding + row gi of the chunk residual — identical semantics to T=1).
+`prefillOne` also skips intermediate heads (logits unused before the last
+token). `prefillT1` is kept as the reference path.
+
+**Async spec chaining.** The §11 `wait=false` layer / single head-sync pattern
+applied to the server's `specGenerate` (it had never been ported from the bench).
+
+Measured on coast-after-3 ROCm, warm, lm_head i8 default-on:
+
+| metric | before | after |
+|---|---|---|
+| TTFT, 128-token prompt | 6803 ms (53.1 ms/tok) | **2104 ms (16.4 ms/tok) = 3.0x** |
+| decode (selftest GREEDY32) | 20.91 tok/s | **23.08 tok/s** |
+| GREEDY32 stream | bit-exact | bit-exact |
+
+Gates: 71/71 parity; GREEDY32 bit-exact; NEW equivalence gate — chunked vs T=1
+prefill on a 20-token prompt (2 chunks + 4 tail) produce identical 16-token
+greedy streams after reset; HTTP smoke test (18-token prompt = 2 chunks + tail)
+returns a coherent answer with correct usage counts.
+
+**Why C=8:** MoE expert traffic scales with C (each token routes its own top-8,
+~2 GB/token), so the chunk cost is ~144 ms at C=8 (~65% of the bandwidth floor,
+same kernel-efficiency regime as §11). C=16 would amortize dense weights further
+but buy only ~30% more TTFT at double the compile-workspace risk. Batching the
+MTP catch-up (~16 ms/chunk) via an `Mtp.stepN` is the remaining marginal lever.
+
 ## Takeaways
 
 * **Correctness:** Wick's Qwen4 matches an independent torch implementation to
@@ -477,7 +516,8 @@ stack, straddling the llama.cpp CPU tg32 target of 24.80.
 * **35B decode at the CPU-llama.cpp target:** Qwen4-35B-A3B (UD-Q4_K_M, f16
   resident) decodes at ~24 tok/s on ROCm gfx1151 with T=2 MTP speculation,
   async layer chaining, lm_head i8 and PLE row caching — bit-exact greedy,
-  vs llama.cpp CPU tg32 24.80 (§11). The residual gap is ZML kernel efficiency.
+  vs llama.cpp CPU tg32 24.80 (§11); the server adds C=8 chunked prefill for 3.0x
+  time-to-first-token (§12). The residual decode gap is ZML kernel efficiency.
 * **Decode gap closed:** the early prefill-only design (0.63 tok/s) was replaced
   by compiled per-layer decode with recurrent/KV state (§6) and then MTP
   speculation (§8, §11): 17.07 plain -> ~24 tok/s spec on the 35B model.
