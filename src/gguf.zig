@@ -527,6 +527,7 @@ const Loader = struct {
     total_bytes: usize = 0,
     total_params: usize = 0,
     i8: bool = false,
+    affine: bool = false,
 
     fn find(self: *Loader, name: []const u8) Info {
         for (self.files) |f| {
@@ -788,8 +789,29 @@ const Loader = struct {
         return bytes;
     }
 
+    /// Affine-int4 packed gate_up host bytes (11.9): q [E,2I,H/2] i8 codes
+    /// 0..15, sc/mn f16 [E,2I,H/32]. Emitted after the MoE literal so slice
+    /// order matches MoE declaration order (gu_q/gu_sc/gu_mn are last).
+    const AffPack = struct { q: []u8, sc: []u8, mn: []u8 };
+
+    /// Affine-int4 pack of one Q4_K expert tensor [E,I,H].
+    fn affPackOne(self: *Loader, info: Info, n: usize) !struct { q: []u8, sc: []u8, mn: []u8 } {
+        const raw = try self.alloc.alloc(u8, info.byteSize());
+        defer self.alloc.free(raw);
+        self.findFile(info).readRaw(self.io, info, raw) catch |e|
+            std.debug.panic("read {s}: {}", .{ info.name, e });
+        const q = try self.alloc.alloc(u8, n / 2);
+        const sc = try self.alloc.alloc(f16, n / 32);
+        const mn = try self.alloc.alloc(f16, n / 32);
+        q4kAffine(raw, q, sc, mn);
+        return .{ .q = q, .sc = std.mem.sliceAsBytes(sc), .mn = std.mem.sliceAsBytes(mn) };
+    }
+
     /// Fused gate|up experts: GGUF (H, I, E) each -> Wick [E, H, 2I].
-    fn expertsGU(self: *Loader, ng: []const u8, nu: []const u8, E: i64, H: i64, I: i64) !q4.QW {
+    /// When affine is set and both tensors are Q4_K, also packs affine-int4
+    /// [E,2I,H] into aff (caller emits after the MoE literal).
+    fn expertsGU(self: *Loader, ng: []const u8, nu: []const u8, E: i64, H: i64, I: i64, aff: *?AffPack) !q4.QW {
+        aff.* = null;
         const n: usize = @intCast(E * H * I);
         const dg = self.deq(ng);
         const bg = try self.castF16(dg[0..n]);
@@ -824,7 +846,30 @@ const Loader = struct {
             }
         };
         parallelChunks(Ctx, .{ .bg = bg, .bu = bu, .bytes = bytes, .h = @intCast(H), .i = @intCast(I) }, @intCast(E), 1, W.f);
-        return .{ .q = try self.emit(.init(.{ E, H, 2 * I }, .f16), bytes), .s = null };
+        const qw: q4.QW = .{ .q = try self.emit(.init(.{ E, H, 2 * I }, .f16), bytes), .s = null };
+        if (self.affine) {
+            const ig = self.find(ng);
+            const iu = self.find(nu);
+            if (ig.dtype == .q4_K and iu.dtype == .q4_K) {
+                const ag = try self.affPackOne(ig, n);
+                const au = try self.affPackOne(iu, n);
+                const qp = try self.alloc.alloc(u8, n); // E*2I*H/2
+                const sp = try self.alloc.alloc(u8, n / 8); // E*2I*H/32*2
+                const mp = try self.alloc.alloc(u8, n / 8);
+                const qb: usize = @intCast(@divTrunc(I * H, 2));
+                const sb: usize = @intCast(@divTrunc(I * H, 16));
+                for (0..@intCast(E)) |e| {
+                    @memcpy(qp[e * 2 * qb ..][0..qb], ag.q[e * qb ..][0..qb]);
+                    @memcpy(qp[e * 2 * qb + qb ..][0..qb], au.q[e * qb ..][0..qb]);
+                    @memcpy(sp[e * 2 * sb ..][0..sb], ag.sc[e * sb ..][0..sb]);
+                    @memcpy(sp[e * 2 * sb + sb ..][0..sb], au.sc[e * sb ..][0..sb]);
+                    @memcpy(mp[e * 2 * sb ..][0..sb], ag.mn[e * sb ..][0..sb]);
+                    @memcpy(mp[e * 2 * sb + sb ..][0..sb], au.mn[e * sb ..][0..sb]);
+                }
+                aff.* = .{ .q = qp, .sc = sp, .mn = mp };
+            }
+        }
+        return qw;
     }
 
     /// Down experts: GGUF (I, H, E) -> Wick [E, I, H].
@@ -888,6 +933,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
         .io = io,
         .files = files,
         .i8 = use_i8,
+        .affine = std.c.getenv("WICK_AFFINE") != null,
         .scratch = try alloc.alloc(f32, @intCast(V * H)),
         .rawbuf = try alloc.alloc(u8, @intCast(@divTrunc(V * H, 32) * 34 + 4096)),
     };
@@ -940,15 +986,21 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
                 .out_proj = try ld.t2(N(&nb2, p, "ssm_out.weight"), value_dim, H),
             } };
         }
+        var guaff: ?Loader.AffPack = null;
         layer.moe = .{
             .router_w = try ld.t2t(N(&nb2, p, "ffn_gate_inp.weight"), H, E),
-            .gate_up = try ld.expertsGU(N(&nb2, p, "ffn_gate_exps.weight"), N(&nb3, p, "ffn_up_exps.weight"), E, H, I),
+            .gate_up = try ld.expertsGU(N(&nb2, p, "ffn_gate_exps.weight"), N(&nb3, p, "ffn_up_exps.weight"), E, H, I, &guaff),
             .down = try ld.expertsDown(N(&nb2, p, "ffn_down_exps.weight"), E, I, H),
             .shared_gate = try ld.t2(N(&nb2, p, "ffn_gate_shexp.weight"), H, Is),
             .shared_up = try ld.t2(N(&nb2, p, "ffn_up_shexp.weight"), H, Is),
             .shared_down = try ld.t2(N(&nb2, p, "ffn_down_shexp.weight"), Is, H),
             .shared_gate_w = try ld.direct(N(&nb2, p, "ffn_gate_inp_shexp.weight"), .init(.{ H, 1 }, .f16)),
         };
+        if (guaff) |a| {
+            layer.moe.gu_q = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 2) }, .i8), a.q);
+            layer.moe.gu_sc = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 32) }, .f16), a.sc);
+            layer.moe.gu_mn = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 32) }, .f16), a.mn);
+        }
         layer.attn_hc = .{
             .norm_w = try ld.direct(N(&nb2, p, "hc_attn_norm.weight"), .init(.{hc * H}, .f16)),
             .mix_down = try ld.t2part(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, 0, lr),
@@ -1037,15 +1089,21 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
                     .k_norm_w = try ld.direct(N(&nb2, p, "indexer.k_norm.weight"), .init(.{idh}, .f16)),
                 },
             } };
+            var mguaff: ?Loader.AffPack = null;
             ml.moe = .{
                 .router_w = try ld.t2t(N(&nb2, p, "ffn_gate_inp.weight"), H, E),
-                .gate_up = try ld.expertsGU(N(&nb2, p, "ffn_gate_exps.weight"), N(&nb3, p, "ffn_up_exps.weight"), E, H, I),
+                .gate_up = try ld.expertsGU(N(&nb2, p, "ffn_gate_exps.weight"), N(&nb3, p, "ffn_up_exps.weight"), E, H, I, &mguaff),
                 .down = try ld.expertsDown(N(&nb2, p, "ffn_down_exps.weight"), E, I, H),
                 .shared_gate = try ld.t2(N(&nb2, p, "ffn_gate_shexp.weight"), H, Is),
                 .shared_up = try ld.t2(N(&nb2, p, "ffn_up_shexp.weight"), H, Is),
                 .shared_down = try ld.t2(N(&nb2, p, "ffn_down_shexp.weight"), Is, H),
                 .shared_gate_w = try ld.direct(N(&nb2, p, "ffn_gate_inp_shexp.weight"), .init(.{ H, 1 }, .f16)),
             };
+            if (mguaff) |a| {
+                ml.moe.gu_q = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 2) }, .i8), a.q);
+                ml.moe.gu_sc = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 32) }, .f16), a.sc);
+                ml.moe.gu_mn = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 32) }, .f16), a.mn);
+            }
             ml.attn_hc = .{
                 .norm_w = try ld.direct(N(&nb2, p, "hc_attn_norm.weight"), .init(.{hc * H}, .f16)),
                 .mix_down = try ld.t2part(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, 0, lr),

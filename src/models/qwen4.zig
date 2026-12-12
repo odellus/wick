@@ -29,6 +29,7 @@ const std = @import("std");
 const zml = @import("zml");
 const Tensor = @import("../tensor.zig").Tensor;
 const tape = @import("../tape.zig");
+const affine = @import("../affine.zig");
 
 const MAX_RANK = tape.MAX_RANK;
 
@@ -843,6 +844,12 @@ pub const MoE = struct {
     shared_up: QW,
     shared_down: QW, // [I_shared, H]
     shared_gate_w: Tensor, // [H, 1]
+    // Affine-int4 packed gate_up (11.9): when set, grouped prefill dequants
+    // in-kernel (0.625 B/wt vs 2 B/wt f16). q [E,2I,H/2] i8 codes 0..15;
+    // sc/mn f16 [E,2I,H/32]. Null => f16 QW path (default, byte-identical).
+    gu_q: ?Tensor = null,
+    gu_sc: ?Tensor = null,
+    gu_mn: ?Tensor = null,
 
     pub fn forward(self: MoE, x: Tensor, cfg: Config) Tensor {
         const B = x.dim(0);
@@ -940,7 +947,7 @@ pub const MoE = struct {
     /// Assignments beyond `cap` for an expert are dropped (contribute 0);
     /// exact whenever no expert receives more than cap tokens. Inference
     /// only: sort/scatter are not taped for gradients.
-    pub fn grouped(self: MoE, x: Tensor, comptime cap: i64, cfg: Config) Tensor {
+    pub fn grouped(self: MoE, x: Tensor, comptime cap: i64, comptime cfg: Config) Tensor {
         const B = x.dim(0);
         const T = x.dim(1);
         const H = cfg.hidden_size;
@@ -977,8 +984,15 @@ pub const MoE = struct {
         const xrows = flat.gatherRows(st).mul(vf);
         const xpad = Tensor.scalar(0, x.dtype()).broadcastTo(.init(.{ E * cap, H }, x.dtype()));
         const xpad2 = Tensor.fromZml(xpad.z.scatterSlices(@as([]const zml.Tensor, &.{flat_idx.z}), xrows.z, .{ .update_fn = zml.Tensor.ScatterOpts.increment })).reshape(.{ E, cap, H });
-        // Expert compute: each weight matrix read once.
-        const gu = bmmNd(xpad2, self.gate_up.dequant()); // [E,cap,2I]
+        // Expert compute: each weight matrix read once. Affine-int4 packed
+        // gate_up (when present) dequants in the Triton kernel; else f16 QW.
+        const gu = if (self.gu_q) |gq| blk: {
+            const xa = if (xpad2.dtype() != .f16) xpad2.convert(.f16) else xpad2;
+            const ya = affine.batched(cap, 2 * I, H, E, xa, gq, self.gu_sc.?, self.gu_mn.?);
+            // bmmNd returns the activation dtype; match it so downstream
+            // route-weight math (f32 in the server) sees the same dtype.
+            break :blk if (ya.dtype() != x.dtype()) ya.convert(x.dtype()) else ya;
+        } else bmmNd(xpad2, self.gate_up.dequant()); // [E,cap,2I]
         const act = gu.slice1d(2, 0, I).silu().mul(gu.slice1d(2, I, I));
         const eo = bmmNd(act, self.down.dequant()); // [E,cap,H]
         // Combine: gather each assignment's result, weight, scatter-add per token.
@@ -1176,7 +1190,7 @@ pub const Mtp = struct {
     /// sequential trunk calls in one graph. emb [1,N,H] = next-token
     /// embeddings, h_prev [1,N,hc*H] = main-model residual rows; MoE grouped
     /// (weights read once). Returns all N residuals + the FINAL KV state.
-    pub fn trunkN(self: Mtp, comptime N: usize, emb: Tensor, h_prev: Tensor, st: FullState, cosN: Tensor, sinN: Tensor, pos: Tensor, comptime cap: i64, cfg: Config) struct { h_next: Tensor, st: FullState } {
+    pub fn trunkN(self: Mtp, comptime N: usize, emb: Tensor, h_prev: Tensor, st: FullState, cosN: Tensor, sinN: Tensor, pos: Tensor, comptime cap: i64, comptime cfg: Config) struct { h_next: Tensor, st: FullState } {
         const H = cfg.hidden_size;
         const hc = cfg.hc_count;
         const e = rmsNorm(emb, self.enorm, cfg.rms_norm_eps); // [1,N,H]

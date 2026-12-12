@@ -888,3 +888,37 @@ Timing (E256, cap32, H2048, I512): gate_up affine 3.935ms vs f16 5.694ms
 projection is shared by both paths and dilutes the gate_up win). Error grows
 ~1.4x through the nonlinearity+down but stays 8x under the gate. PASS.
 
+
+## 23. Full-model Q4-resident grouped MoE — affine prefill end-to-end (11.9)
+
+The honest answer to "have you actually tried the q4 model weights on
+anything?": until now, no — affine ran one projection on random activations.
+Now the REAL Q4_K weights (affine-int4 repack, 0.625 B/wt) run the full
+grouped-MoE prefill path of the 35B model end-to-end.
+
+Integration (gated, WICK_AFFINE=1; default off = byte-identical):
+- MoE gains gu_q/gu_sc/gu_mn ?Tensor leaves; grouped traces affine.batched
+  when set, else the f16 QW bmm. bmmNd returns the ACTIVATION dtype (f32 in
+  the server) — the affine f16 output is converted to match (a dtype-assert
+  panic in route-weight math was the bug this convention fixed).
+- Loader packs affine per layer ONLY when both gate/up are Q4_K: blk.8-39
+  (32 layers) + MTP nextn; blk.0-7 Q6_K stay f16 (mixed quant handled).
+- Exes are compiled once per layer TYPE and reused across layers, so the
+  affine leaves change the signature: decode exes keep the null-gu spec and
+  decodeBufs() strips affine leaves at those call sites (step/step2 never
+  read them); grouped prefill gets affine variants (pcga/pcqa, compiled with
+  layers[8]/layers[11]) selected per layer by gu_q != null.
+- +8.05GB affine residency alongside f16 (decode still f16-resident).
+
+Selftest gates (coast-after-3, gfx1151):
+- GREEDY32 France: BIT-EXACT (5-tok prompt is T=1 only — affine never traced).
+- 300-token prompt, 16-token generation: affine chunked stream == f16 T=1
+  stream, 16/16 token match (tolerance gate >=75%; bit-exact is the wrong
+  gate for a quantized path — quant noise can flip greedy argmax).
+- TTFT 256 tokens: affine chunked 925 ms (276 tok/s) vs f16 967 ms (265
+  tok/s) = 1.05x. Modest: gate_up is only part of prefill traffic (down
+  experts/dense/attn still f16) and the affine kernel achieves ~105 GB/s vs
+  XLA f16 ~196 GB/s — the 3.2x byte reduction is partly spent on lower
+  achieved bandwidth (BENCH §18/21 ceiling).
+- CPU 71/71 tests pass; default (affine off) selftest re-verified.
+

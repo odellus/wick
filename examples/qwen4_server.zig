@@ -140,6 +140,12 @@ pub const Engine = struct {
     h2exe: zml.Exe, r0exe: zml.Exe, r1exe: zml.Exe, cexe: zml.Exe,
     pce_exe: zml.Exe, pcg_exe: zml.Exe, pcq_exe: zml.Exe, pcp_exe: zml.Exe, pcra_exe: zml.Exe,
     pcl_exe: zml.Exe, mce_exe: zml.Exe, mc_exe: zml.Exe, mcra_exe: zml.Exe,
+    // Affine grouped-prefill variants (11.9): compiled with a Q4_K-affine
+    // layer spec; selected per layer when gu_q is set (blk.8+). Null when
+    // WICK_AFFINE is off. Decode exes keep the null-gu signature; decodeBufs
+    // strips affine leaves from the weight tree at those call sites.
+    pcga_exe: ?zml.Exe, pcqa_exe: ?zml.Exe,
+    pcga_run: ?zml.Exe.Runner, pcqa_run: ?zml.Exe.Runner,
     pce_run: zml.Exe.Runner, pcg_run: zml.Exe.Runner, pcq_run: zml.Exe.Runner, pcp_run: zml.Exe.Runner,
     pcra_run: zml.Exe.Runner, pcl_run: zml.Exe.Runner,
     mce_run: zml.Exe.Runner, mc_run: zml.Exe.Runner, mcra_run: zml.Exe.Runner,
@@ -291,6 +297,16 @@ pub const Engine = struct {
         errdefer mc_exe.deinit();
         var mcra_exe = try wick.jit(q4.Model.RopeSpanF(cfg, CATCH_N).f).compile(alloc, io, platform, .{posC_spec}, .{});
         errdefer mcra_exe.deinit();
+        // Affine grouped-prefill variants: layers[8] (GDN) / layers[11] (QSA)
+        // are the first Q4_K-affine layers of each type.
+        var pcga_exe: ?zml.Exe = null;
+        var pcqa_exe: ?zml.Exe = null;
+        if (loaded.spec.layers[8].moe.gu_q != null) {
+            pcga_exe = try wick.jit(q4.Model.GdnPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[8]), hyperC, wick.lower(st_spec.layers[0].linear) }, .{});
+            errdefer if (pcga_exe) |*e| e.deinit();
+            pcqa_exe = try wick.jit(q4.Model.QsaPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[11]), hyperC, wick.lower(st_spec.layers[3].full), cosC, sinC, posC_spec }, .{});
+            errdefer if (pcqa_exe) |*e| e.deinit();
+        }
         log.info("compiled decode + T=2 spec + C={d} grouped prefill + catch-up executables", .{PREFILL_C});
 
         const self: Engine = .{
@@ -305,6 +321,9 @@ pub const Engine = struct {
             .h2exe = h2exe, .r0exe = r0exe, .r1exe = r1exe, .cexe = cexe,
             .pce_exe = pce_exe, .pcg_exe = pcg_exe, .pcq_exe = pcq_exe, .pcp_exe = pcp_exe,
             .pcra_exe = pcra_exe, .pcl_exe = pcl_exe, .mce_exe = mce_exe, .mc_exe = mc_exe, .mcra_exe = mcra_exe,
+            .pcga_exe = pcga_exe, .pcqa_exe = pcqa_exe,
+            .pcga_run = if (pcga_exe) |e| try e.runner(alloc) else null,
+            .pcqa_run = if (pcqa_exe) |e| try e.runner(alloc) else null,
             .e1run = try e1exe.runner(alloc), .rarun = try raexe.runner(alloc),
             .gsrun = try gsexe.runner(alloc), .qsrun = try qsexe.runner(alloc),
             .h1run = try h1exe.runner(alloc), .p1run = try p1exe.runner(alloc),
@@ -355,6 +374,10 @@ pub const Engine = struct {
         self.pce_exe.deinit(); self.pcg_exe.deinit(); self.pcq_exe.deinit(); self.pcp_exe.deinit();
         self.pcra_exe.deinit(); self.pcl_exe.deinit();
         self.mce_exe.deinit(); self.mc_exe.deinit(); self.mcra_exe.deinit();
+        if (self.pcga_run) |*r| r.deinit(self.alloc);
+        if (self.pcqa_run) |*r| r.deinit(self.alloc);
+        if (self.pcga_exe) |*e| e.deinit();
+        if (self.pcqa_exe) |*e| e.deinit();
         self.resid.deinit(self.alloc);
         deinitState(&self.st);
         self.ple_conv_b.deinit();
@@ -469,6 +492,17 @@ pub const Engine = struct {
         }
     }
 
+    /// Weight tree for decode exes (compiled with a null-gu spec): strip
+    /// affine leaves so the signature matches on Q4_K-affine layers. The
+    /// decode paths (step/step2) never read gu_* — only grouped does.
+    fn decodeBufs(self: *Engine, i: usize) gguf.BufTree(q4.Layer) {
+        var t = self.wbufs.layers[i];
+        t.moe.gu_q = null;
+        t.moe.gu_sc = null;
+        t.moe.gu_mn = null;
+        return t;
+    }
+
     /// One C-token prefill chunk at global position start (= pos_val).
     fn prefillChunk(self: *Engine, tokens: []const i32, start: usize, is_last: bool) !void {
         const C = PREFILL_C;
@@ -498,14 +532,17 @@ pub const Engine = struct {
                 self.ple_conv_b = ple_st_out.conv;
             }
             var dout: zml.Buffer = undefined;
+            const aff = self.wbufs.layers[i].moe.gu_q != null;
             if (self.cfg.isFullAttention(i)) {
                 var out_full: BFull = undefined;
-                self.pcq_run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].full, dcos, dsin, pos_b }, .{ &dout, &out_full }, .{ .wait = last_layer });
+                var run = if (aff) self.pcqa_run.? else self.pcq_run;
+                run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].full, dcos, dsin, pos_b }, .{ &dout, &out_full }, .{ .wait = last_layer });
                 deinitFull(&self.st.layers[i].full);
                 self.st.layers[i].full = out_full;
             } else {
                 var out_lin: BLinear = undefined;
-                self.pcg_run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].linear }, .{ &dout, &out_lin }, .{ .wait = last_layer });
+                var run = if (aff) self.pcga_run.? else self.pcg_run;
+                run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].linear }, .{ &dout, &out_lin }, .{ .wait = last_layer });
                 deinitLinear(&self.st.layers[i].linear);
                 self.st.layers[i].linear = out_lin;
             }
@@ -566,12 +603,12 @@ pub const Engine = struct {
             const sync = last_layer and !is_last;
             if (self.cfg.isFullAttention(i)) {
                 var out_full: BFull = undefined;
-                self.qsrun.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].full, dcos, dsin, pos_b }, .{ &dout, &out_full }, .{ .wait = sync });
+                self.qsrun.run(self.io, .{ self.decodeBufs(i), dh, self.st.layers[i].full, dcos, dsin, pos_b }, .{ &dout, &out_full }, .{ .wait = sync });
                 deinitFull(&self.st.layers[i].full);
                 self.st.layers[i].full = out_full;
             } else {
                 var out_lin: BLinear = undefined;
-                self.gsrun.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].linear }, .{ &dout, &out_lin }, .{ .wait = sync });
+                self.gsrun.run(self.io, .{ self.decodeBufs(i), dh, self.st.layers[i].linear }, .{ &dout, &out_lin }, .{ .wait = sync });
                 deinitLinear(&self.st.layers[i].linear);
                 self.st.layers[i].linear = out_lin;
             }
@@ -668,13 +705,13 @@ pub const Engine = struct {
                 if (self.cfg.isFullAttention(i)) {
                     var s1: BFull = undefined;
                     var s2: BFull = undefined;
-                    self.q2run.run(self.io, .{ self.wbufs.layers[i], dh2, self.st.layers[i].full, ca, sa, cb, sb, pa_b }, .{ &dout2, &s1, &s2 }, .{ .wait = false });
+                    self.q2run.run(self.io, .{ self.decodeBufs(i), dh2, self.st.layers[i].full, ca, sa, cb, sb, pa_b }, .{ &dout2, &s1, &s2 }, .{ .wait = false });
                     st1s[i] = .{ .full = s1 };
                     st2s[i] = .{ .full = s2 };
                 } else {
                     var s1: BLinear = undefined;
                     var s2: BLinear = undefined;
-                    self.g2run.run(self.io, .{ self.wbufs.layers[i], dh2, self.st.layers[i].linear }, .{ &dout2, &s1, &s2 }, .{ .wait = false });
+                    self.g2run.run(self.io, .{ self.decodeBufs(i), dh2, self.st.layers[i].linear }, .{ &dout2, &s1, &s2 }, .{ .wait = false });
                     st1s[i] = .{ .linear = s1 };
                     st2s[i] = .{ .linear = s2 };
                 }
@@ -1041,11 +1078,28 @@ pub fn main(init: std.process.Init) !void {
         try eng.reset();
         try eng.prefillT1(&long_prompt);
         try eng.specGenerate(16, TokenSink{ .ctx = &ctxB, .emit = CollectCtx.emit });
-        if (!std.mem.eql(i32, listA.items, listB.items)) {
+        if (init.environ_map.get("WICK_AFFINE") != null) {
+            // Quantized grouped prefill: quant noise can flip greedy argmax,
+            // so bit-exact is the wrong gate. Tolerance = token-match rate
+            // vs the f16 T=1 reference (>=75%), streams logged for coherence.
+            var match: usize = 0;
+            for (listA.items, listB.items) |a, b| {
+                if (a == b) match += 1;
+            }
+            log.info("affine chunked stream: {any}", .{listA.items});
+            log.info("f16 T=1 stream:        {any}", .{listB.items});
+            log.info("affine vs f16 token match: {d}/{d}", .{ match, listB.items.len });
+            if (listA.items.len != listB.items.len or match * 4 < listB.items.len * 3) {
+                log.err("FAIL: affine prefill token match < 75%", .{});
+                return error.WrongToken;
+            }
+            log.info("OK: affine grouped prefill within tolerance (>=75% token match)", .{});
+        } else if (!std.mem.eql(i32, listA.items, listB.items)) {
             log.err("FAIL: chunked prefill stream {any} != T=1 {any}", .{ listA.items, listB.items });
             return error.WrongToken;
+        } else {
+            log.info("OK: chunked prefill == T=1 prefill (300-token prompt, 16-token stream)", .{});
         }
-        log.info("OK: chunked prefill == T=1 prefill (300-token prompt, 16-token stream)", .{});
         // TTFT: 256-token prompt, chunked vs T=1 (chunk exes warm by now).
         var ttft_prompt: [256]i32 = undefined;
         for (0..51) |k| @memcpy(ttft_prompt[k * 5 ..][0..5], &prompt);
