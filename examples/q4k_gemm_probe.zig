@@ -11,12 +11,12 @@ const Shape = zml.Shape;
 pub const std_options: std.Options = .{ .log_level = .info };
 const log = std.log.scoped(.q4k_gemm);
 
-const M: i64 = 64;
-const N: i64 = 2048;
+const M: i64 = 32;
+const N: i64 = 8192;
 const K: i64 = 2048;
 
 pub const Q4kGemm = struct {
-    pub const Cfg = struct { BM: i32 = 64, BN: i32 = 64, BK: i32 = 64, M: i32 = M, N: i32 = N, K: i32 = K };
+    pub const Cfg = struct { BM: i32 = 16, BN: i32 = 64, BK: i32 = 128, M: i32 = M, N: i32 = N, K: i32 = K };
     pub const Kernel = tri.Kernel(Cfg, .{
         .name = "q4k_gemm",
         .inputs = &.{ "x_ptr", "q_ptr", "s_ptr", "m_ptr" },
@@ -25,15 +25,18 @@ pub const Q4kGemm = struct {
     });
     fn run(b: *tri.Builder, cfg: Cfg) tri.FinishError!void {
         const a = try b.declareArgs(.{
-            .x_ptr = .{ .ptr = .bf16 }, .q_ptr = .{ .ptr = .i8 },
+            .x_ptr = .{ .ptr = .f16 }, .q_ptr = .{ .ptr = .i8 },
             .s_ptr = .{ .ptr = .f16 }, .m_ptr = .{ .ptr = .f16 },
-            .y_ptr = .{ .ptr = .bf16 },
+            .y_ptr = .{ .ptr = .f16 },
         });
         const BM = cfg.BM; const BN = cfg.BN; const BK = cfg.BK;
         const NN = cfg.N; const KK = cfg.K;
         const BKP = @divExact(BK, 2); const BKS = @divExact(BK, 32);
         const pid_m = b.programId(.x); const pid_n = b.programId(.y);
         const offs_m = pid_m.mul(BM).add(b.arange(0, BM, .i32));
+        const mask_m = offs_m.lt(cfg.M);
+        const xmask = b.broadcastTo(b.expandDims(mask_m, 1), &.{ BM, BK });
+        const ymask = b.broadcastTo(b.expandDims(mask_m, 1), &.{ BM, BN });
         const offs_n = pid_n.mul(BN).add(b.arange(0, BN, .i32));
         const offs_k = b.arange(0, BK, .i32);
         const offs_kp = b.arange(0, BKP, .i32);
@@ -55,16 +58,16 @@ pub const Q4kGemm = struct {
         {
             const ap = loop.carried[0]; const bp = loop.carried[1];
             const sp = loop.carried[2]; const mp = loop.carried[3]; const ac = loop.carried[4];
-            const av = b.load(ap).to(.bf16);
+            const av = b.loadOpts(ap, .{ .mask = xmask, .other = b.zeros(&.{ BM, BK }, .f16) });
             const qp = b.load(bp).to(.i32).bitAnd(0xff);
             const codes = b.join(qp.bitAnd(15), qp.div(16));
-            const q = b.reshape(codes, &.{ BN, BK }).to(.f32);
-            const sc = b.load(sp).to(.f32);
-            const mn = b.load(mp).to(.f32);
+            const q = b.reshape(codes, &.{ BN, BK }).to(.f16);
+            const sc = b.load(sp);
+            const mn = b.load(mp);
             const qg = b.reshape(q, &.{ BN, BKS, 32 });
             const sce = b.broadcastTo(b.expandDims(sc, 2), &.{ BN, BKS, 32 });
             const mne = b.broadcastTo(b.expandDims(mn, 2), &.{ BN, BKS, 32 });
-            const w = b.reshape(qg.mul(sce).sub(mne), &.{ BN, BK }).to(.bf16);
+            const w = b.reshape(qg.mul(sce).sub(mne), &.{ BN, BK });
             const nac = b.dot(av, b.trans(w, &.{ 1, 0 }), ac);
             loop.yield(.{
                 ap.addPtr(b.splat(BK, &.{ BM, BK })),
@@ -78,15 +81,15 @@ pub const Q4kGemm = struct {
         const ym = b.broadcastTo(b.expandDims(offs_m, 1).mul(NN), &.{ BM, BN });
         const yn = b.broadcastTo(b.expandDims(offs_n, 0), &.{ BM, BN });
         const y_ptrs = a.y_ptr.addPtr(ym.add(yn));
-        b.store(y_ptrs, accf.to(.bf16));
+        b.storeOpts(y_ptrs, accf.to(.f16), .{ .mask = ymask });
     }
 };
 
 fn forward(x: Tensor, q: Tensor, s: Tensor, m: Tensor) Tensor {
     return Q4kGemm.Kernel.call(
         .{ .x_ptr = x, .q_ptr = q, .s_ptr = s, .m_ptr = m },
-        .{ .y = .init(.{ M, N }, .bf16) },
-        .{ .cfg = .{}, .grid = .{ @divExact(M, 64), @divExact(N, 64), 1 }, .num_warps = 4, .num_stages = 2 },
+        .{ .y = .init(.{ M, N }, .f16) },
+        .{ .cfg = .{}, .grid = .{ (M + 16 - 1) / 16, @divExact(N, 64), 1 }, .num_warps = 4, .num_stages = 3 },
     ).y;
 }
 
@@ -137,19 +140,19 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
-    const x = try allocator.alloc(zml.floats.BFloat16, M * K);
+    const x = try allocator.alloc(f16, M * K);
     defer allocator.free(x);
-    for (x) |*v| v.* = .fromF32(rnd.float(f32) - 0.5);
+    for (x) |*v| v.* = @floatCast(rnd.float(f32) - 0.5);
     // f32 reference y = x @ Wd^T
     const ref = try allocator.alloc(f32, M * N);
     defer allocator.free(ref);
     for (0..M) |i| for (0..N) |n| {
         var acc: f32 = 0;
-        for (0..K) |k| acc += x[i * K + k].toF32() * Wd[n * K + k];
+        for (0..K) |k| acc += @as(f32, @floatCast(x[i * K + k])) * Wd[n * K + k];
         ref[i * N + n] = acc;
     };
 
-    const xs: Tensor = .init(.{ .m = M, .k = K }, .bf16);
+    const xs: Tensor = .init(.{ .m = M, .k = K }, .f16);
     const qs: Tensor = .init(.{ N, K / 2 }, .i8);
     const ss: Tensor = .init(.{ N, K / 32 }, .f16);
     const ms: Tensor = .init(.{ N, K / 32 }, .f16);
@@ -171,8 +174,8 @@ pub fn main(init: std.process.Init) !void {
     const ys = try yb.toSliceAlloc(allocator, io);
     defer ys.free(allocator);
     var max_abs: f32 = 0; var close: usize = 0;
-    for (ys.constItems(zml.floats.BFloat16), 0..) |yv, i| {
-        const d = @abs(yv.toF32() - ref[i]);
+    for (ys.constItems(f16), 0..) |yv, i| {
+        const d = @abs(@as(f32, @floatCast(yv)) - ref[i]);
         max_abs = @max(max_abs, d);
         if (d <= 0.02 or d <= 0.02 * @abs(ref[i])) close += 1;
     }
@@ -190,12 +193,12 @@ pub fn main(init: std.process.Init) !void {
     const aff_bytes: f64 = @as(f64, @floatFromInt(N * K)) * 0.625;
     log.info("affine-int4: {d:.4} ms/iter  weight-read {d:.1} GB/s", .{ aff_ms, aff_bytes / (aff_ms / 1e3) / 1e9 });
 
-    const wf: Tensor = .init(.{ .n = N, .k = K }, .bf16);
+    const wf: Tensor = .init(.{ .n = N, .k = K }, .f16);
     var mexe = try platform.compileFn(allocator, io, mm16, .{ xs, wf }, .{});
     defer mexe.deinit();
-    const Wdb = try allocator.alloc(zml.floats.BFloat16, N * K);
+    const Wdb = try allocator.alloc(f16, N * K);
     defer allocator.free(Wdb);
-    for (Wdb, 0..) |*v, i| v.* = .fromF32(Wd[i]);
+    for (Wdb, 0..) |*v, i| v.* = @floatCast(Wd[i]);
     var wbuf = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(wf.shape(), std.mem.sliceAsBytes(Wdb)));
     defer wbuf.deinit();
     var mrunner = try mexe.runner(allocator);
@@ -207,7 +210,7 @@ pub fn main(init: std.process.Init) !void {
     const mm_ns: f64 = @floatFromInt(t1.untilNow(io, .awake).toNanoseconds());
     const mm_ms = mm_ns / 1e6 / @as(f64, @floatFromInt(ITERS));
     const mm_bytes: f64 = @as(f64, @floatFromInt(N * K)) * 2.0;
-    log.info("bf16 matmul: {d:.4} ms/iter  weight-read {d:.1} GB/s", .{ mm_ms, mm_bytes / (mm_ms / 1e3) / 1e9 });
-    log.info("affine speedup vs bf16: {d:.2}x", .{mm_ms / aff_ms});
+    log.info("f16 matmul (XLA): {d:.4} ms/iter  weight-read {d:.1} GB/s", .{ mm_ms, mm_bytes / (mm_ms / 1e3) / 1e9 });
+    log.info("affine speedup vs f16 XLA: {d:.2}x", .{mm_ms / aff_ms});
     log.info("AFFINE-INT4 TRITON GEMM ON GFX1151: PASS", .{});
 }

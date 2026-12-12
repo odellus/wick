@@ -687,8 +687,38 @@ swizzle / split-K) is correct and beats bf16 at the small underutilized shape
 shape XLA's tuned bf16 gemm reaches 88 GB/s and the naive kernel lags (dequant
 overhead + untuned tiling). **The bandwidth lever is real but must be earned by
 kernel tuning + decode (M=1) masking** — packed weights only win when the read
-dominates and the kernel saturates. Next: tune tiles/warps/stages + group-M
-swizzle, add M-masking for decode, then integrate into the grouped MoE / dense.
+dominates and the kernel saturates.
+
+**Tuning sweep (f16-throughout kernel + M-masking, ROCm gfx1151, warm 200 iters).**
+Converted the whole kernel to f16 (x/w/dot/y f16, f32 acc) — cheaper dequant than
+f32 and avoids the invalid f16->bf16 `arith.truncf` cast; correctness improved to
+max_abs 0.0084, close_frac 1.0000. Added M-masking (`mask_m = offs_m < M`, masked
+x-load / y-store) so the kernel handles decode M=1 and any M. Baseline is f16 XLA
+gemm (same 2-byte width as bf16). Sweep at N=8192,K=2048:
+
+| M | BM,BN,BK | warps,stages | affine ms | GB/s | f16 XLA ms | speedup |
+|---|---|---|---|---|---|---|
+| 64 | 64,64,128 | 8,3 | 0.375 | 28.0 | 0.382 | 1.02x |
+| 32 | 16,64,128 | 4,3 | 0.303 | 34.6 | 0.357 | **1.18x** |
+| 32 | 16,32,128 | 4,3 | 0.424 | 24.7 | 0.374 | 0.88x |
+| 32 | 32,64,128 | 4,4 | 0.441 | 23.8 | 0.366 | 0.83x |
+| 32 | 16,64,256 | 4,4 | 0.679 | 15.4 | 0.372 | 0.55x |
+| 32 | 16,64,64  | 4,2 | 0.572 | 18.3 | 0.356 | 0.62x |
+| 1  | 16,64,128 | 4,3 | 0.413 | 25.4 | 0.465 | 1.13x |
+
+**Roofline read (honest).** Best config BM16/BN64/BK128/w4/s3 tops out ~35 GB/s
+(M=32) — the dequant VALU chain (nibble unpack + per-group scale/min broadcast +
+f16 mul/sub) competes with MFMA issue ports on RDNA3, capping throughput well
+below the 256 GB/s peak. At M=64 both affine and XLA are compute-bound at the
+*same* rate (1.02x): affine reads 3.2x fewer bytes in the same time, so no win
+there. The lever pays only in the bandwidth regime (small M): M=32 ~1.2x, M=1
+~1.13x (still occupancy/latency-bound at 25 GB/s, not saturating). Smaller BN/BK
+or larger BK all hurt (dot efficiency / LDS pressure / loop overhead). **A full
+3x decode win needs a dedicated bandwidth-saturating GEMV (row-per-CTA +
+elementwise mul/reduce, no MFMA, split-K for occupancy) — the tiled dequant-GEMM
+alone gives ~1.2x at MoE expert shapes (M=cap=32).** Committed probe shape:
+M=32,N=8192,K=2048 (bandwidth regime). Next: 11.3 affine-int4 loader, then
+integrate into grouped MoE / dense and measure end-to-end.
 
 
 
