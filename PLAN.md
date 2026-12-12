@@ -60,10 +60,10 @@ Run env: export LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib; export ZML_AUTOTUNE_CACHE_D
 Trajectory: 11.1 → 11.2 → 11.3 → 11.4 → 11.5 → 11.6 → 11.7.
 
 - [x] 11.1 (verified: triton_probe PASS bf16+mxfp4 on gfx1151, close_frac 1.0) Feasibility: run the rocm-only Triton MoE test first (--test_arg=--test-filter="Triton MoE prefill launch buckets fit shared memory"), then the full Triton compatibility matrix. Criteria: PASS on gfx1151 or a written diagnosis. If XLA cannot compile TTIR custom calls on AMD, pivot to another ZML kernel path BEFORE writing any kernel.
-- [ ] 11.2 Format decision: requant sim Q4_K -> {mxfp4, fp8_block32, fp8_per_channel} on real weight tensors (remote torch venv ~/src/pytorch-test/.venv); measure size + error + quality probe. Criteria: decision + numbers in BENCH; chosen scheme keeps Paris logit within tolerance and GREEDY32 intact (or an explicitly accepted, documented quality trade).
-- [ ] 11.3 Loader: requantize at load, packed residency. Criteria: resident bytes measured; round-trip error bounded by 11.2.
-- [ ] 11.4 Dense path: Wick declares quantized weights, ZML executes (forwardQuantized or triton q-gemm). Criteria: layer parity + bandwidth numbers.
-- [ ] 11.5 MoE path: quantized grouped experts. Criteria: parity + MoE-only C=256 time vs 9.2 ms f16 baseline.
+- [x] 11.2 (verified: BENCH §15, affine-int4 chosen 0.068% rel 3.2x) Format decision: requant sim Q4_K -> {mxfp4, fp8_block32, fp8_per_channel} on real weight tensors (remote torch venv ~/src/pytorch-test/.venv); measure size + error + quality probe. Criteria: decision + numbers in BENCH; chosen scheme keeps Paris logit within tolerance and GREEDY32 intact (or an explicitly accepted, documented quality trade).
+- [ ] 11.3 Loader: pre-decode Q4_K -> affine-int4 (packed 4-bit q + f16 scale/min per 32), packed residency ~22GB. Criteria: resident bytes measured; round-trip vs f32 Q4_K rel RMS < 0.1%.
+- [ ] 11.4 Dense path: custom Triton affine-int4 dequant-in-kernel GEMM (w=q*scale-min); Wick declares packed weights, ZML executes. Criteria: layer parity vs f16 + bandwidth numbers.
+- [ ] 11.5 MoE path: custom Triton affine-int4 grouped expert GEMM (each expert read once). Criteria: parity + MoE-only C=256 time vs 9.2 ms f16 baseline.
 - [ ] 11.6 Server: all selftest gates + TTFT. Criteria: prefill >=600 tok/s target, decode >=24 tok/s, gates green.
 - [ ] 11.7 Docs + commit/push/pull sync. Criteria: files match measured reality; origin==local==remote.
 

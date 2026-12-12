@@ -622,3 +622,36 @@ MoE backend is marked available on ROCm. Sprint 11 (TODO/PLAN) pursues
 quantized-resident weights (~20 GB) with ZML kernels; target >=600 tok/s
 prefill (bandwidth parity) with the GREEDY32/quality gates intact.
 
+## 15. Sprint 11.2 — quantization format decision (measured on real UD-Q4_K_M weights)
+
+Requantization error measured on `blk.10.ffn_gate_exps.weight` [256,512,2048]
+(Q4_K, dequantized to f32 via the llama.cpp formula; weights zero-centered,
+std 0.0269). Requant simulated in numpy replicating ZML's exact algorithms
+(`quantizeMxfp4`/`roundE2m1`, e4m3 round-to-nearest-even). Remote torch venv.
+
+| format | bits/wt | rel RMS err | cos | bandwidth vs f16 | verdict |
+|---|---|---|---|---|---|
+| mxfp4 requant (e2m1+e8m0/32) | 4.25 | **11.8%** | 0.9930 | 3.4x | REJECTED |
+| fp8_per_channel (e4m3) | 8 | 2.64% | 0.99965 | 2x | partial |
+| fp8_block32 (e4m3) | 8.5 | 2.40% | 0.99971 | ~1.9x | partial |
+| **affine-int4 (Q4_K pre-decoded)** | **5** | **0.068%** | **0.9999998** | **3.2x** | **CHOSEN** |
+
+**Why mxfp4 fails:** e2m1's coarse non-uniform grid {0,.5,1,1.5,2,3,4,6} is
+mismatched to near-Gaussian weights (most |w| small); the per-32 power-of-2
+scale + loss of Q4_K's asymmetric min offset gives 11.8% rel error -> would flip
+greedy argmax. Double-quantization (Q4_K->mxfp4) is fundamentally lossy here.
+
+**Chosen: affine-int4.** Decode Q4_K's 6-bit sub-block scales/mins to f16 ON THE
+HOST at load: per 32 elements store `q in [0,15]` (4-bit) + `scale=d*d_sub` (f16)
++ `min=min*m_sub` (f16). In-kernel dequant is the clean affine `w = q*scale - min`
+(no 6-bit scale unpacking in the kernel). Round-trip vs f32 Q4_K: max 7.7e-4,
+rel RMS 0.068% = f16 noise (matches Wick's current f16 residency). Storage
+0.625 byte/wt -> ~22GB resident vs 72GB f16 = **3.2x weight-read bandwidth**.
+Preserves the exact Q4_K quality the llama.cpp Metal ~1000 tok/s reference runs.
+
+**Consequence:** a custom Triton dequant-in-kernel GEMM (affine-int4) is the
+lever — NOT requantization to a ZML fp4/fp8 scheme. Feasibility of Triton
+custom_call on gfx1151 already proven (11.1, triton_probe). Dense + MoE expert
+gemms consume packed affine-int4; Wick declares, ZML executes.
+
+
