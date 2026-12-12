@@ -210,6 +210,40 @@ cd ~/src/wick/zml
 ./bazel-bin/external/wick+/examples/qwen4_decode
 ```
 
+## 7. Qwen4-35B-A3B real weights — ROCm gfx1151 decode + MTP (sprint 10.3/10.4)
+
+Unsloth UD-Q4_K_M (2 shards, ~70 GB f16-resident after dequant), coast-after-3
+(Ryzen AI MAX+ 395, Radeon 8060S gfx1151, 124 GB unified ~256 GB/s), ROCm 7.1.1.
+Per-layer staged executables (whole-model step graph OOMs the compile workspace);
+sparse top-8 MoE gather; f16-resident gemm (f32 accumulate).
+
+| stage | decode tok/s (GEN=32) |
+|---|---|
+| per-layer baseline (copies + dense MoE) | 1.76 |
+| + sparse top-k MoE, drop state copies | 5.98 |
+| + f16-resident gemm, drop hyper copies | 16.8 |
+| stable baseline | **17.07** |
+| 4-layer period block exes (dead end, reverted) | 13.4 |
+
+Correctness: "The capital of France is" -> 11751 " Paris" rank-0 logit 17.149
+(ggml CPU gt 17.114); greedy stream coherent (France/Paris, Germany/Berlin,
+Italy/Rome, Spain/Madrid). Per-token: layers 50 ms (40 launches x 1.25 ms),
+head 6.3 ms, PLE 2.8 ms — launch-bound, not bandwidth-bound yet.
+
+**MTP (blk.40 + nextn.*)**: full QSA draft layer fed by
+eh_proj([enorm(emb(t+1)) ; hnorm(h_prev(t))]) per hc stream, own KV state,
+reuses main lm_head (semantics matched line-by-line vs ggml graph_mtp).
+`WICK_MTP=1` measures depth-1 draft acceptance against greedy:
+**30/32 = 93.8%**, generated stream bit-identical to baseline; draft overhead
+8.19 ms/token (measurement mode only — real speedup requires batched verify
+of a depth-k draft chain, in progress).
+
+```
+cd zml && ./bazel.sh build @wick//examples:qwen4_35b --@zml//platforms:rocm=true
+export LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib
+WICK_MTP=1 WICK_SKIP_PREFILL=1 ./bazel-bin/external/wick+/examples/qwen4_35b
+```
+
 ## Takeaways
 
 * **Correctness:** Wick's Qwen4 matches an independent torch implementation to

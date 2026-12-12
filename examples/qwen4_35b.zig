@@ -183,8 +183,13 @@ pub fn main(init: std.process.Init) !void {
     if (loaded.ple) |ps| {
         ple_wbufs = try gguf.uploadTree(q4.Ple, alloc, ps, loaded.slices, &cur, io, platform);
     }
+    const has_mtp = loaded.mtp != null;
+    var mtp_wbufs: gguf.BufTree(q4.Mtp) = undefined;
+    if (loaded.mtp) |ms| {
+        mtp_wbufs = try gguf.uploadTree(q4.Mtp, alloc, ms, loaded.slices, &cur, io, platform);
+    }
     alloc.free(loaded.slices);
-    log.info("uploaded {d} weight buffers (host copies freed), PLE={}", .{ cur, has_ple });
+    log.info("uploaded {d} weight buffers (host copies freed), PLE={} MTP={}", .{ cur, has_ple, has_mtp });
 
     const T = PROMPT.len;
     const rot = cfg.rotaryDim();
@@ -369,12 +374,46 @@ pub fn main(init: std.process.Init) !void {
     defer p1exe.deinit();
     var p1run = try p1exe.runner(alloc);
     defer p1run.deinit(alloc);
-    log.info("compiled per-layer decode executables", .{});
+    // MTP draft head (blk.40 + nextn.*): drafts token t+2 from emb(t+1) and the
+    // pre-final-mixer residual at t. Own QSA KV state; reuses the main lm_head.
+    const emb_row1: zml.Tensor = .init(.{ 1, 1, cfg.hidden_size }, .f32);
+    const mhyper1: zml.Tensor = .init(.{ 1, 1, hcH }, .f32);
+    const mcos1: zml.Tensor = .init(.{ 1, rot }, .f32);
+    const msin1: zml.Tensor = .init(.{ 1, rot }, .f32);
+    const mpos_spec: zml.Tensor = .init(.{}, .i32);
+    const mids1: zml.Tensor = .init(.{1}, .i32);
+    const mtp_st_spec: q4.FullState = .{
+        .K = .init(shKV(cfg).dims(), .f32),
+        .V = .init(shKV(cfg).dims(), .f32),
+        .kgr = .init(.{ 1, maxGroups(cfg), cfg.indexer_head_dim }, .f32),
+        .psum = .init(.{ 1, cfg.indexer_head_dim }, .f32),
+    };
+    var mexe = try wick.jit(q4.MtpStep(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.mtp.?), emb_row1, mhyper1, wick.lower(mtp_st_spec), mcos1, msin1, mpos_spec, wick.lower(loaded.spec.lm_head) }, .{});
+    defer mexe.deinit();
+    var mrun = try mexe.runner(alloc);
+    defer mrun.deinit(alloc);
+    var erexe = try wick.jit(q4.Model.EmbedRowF(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.embed), mids1 }, .{});
+    defer erexe.deinit();
+    var errun = try erexe.runner(alloc);
+    defer errun.deinit(alloc);
+    log.info("compiled per-layer decode executables (+MTP draft head)", .{});
 
     var st = try zeroState(io, platform, cfg);
     defer deinitState(&st);
     var ple_conv_b = try zeroBuf(io, platform, .init(.{ 1, ple_hist, hcH }, .f32));
     defer ple_conv_b.deinit();
+    var mst: BFull = .{
+        .K = try zeroBuf(io, platform, shKV(cfg)),
+        .V = try zeroBuf(io, platform, shKV(cfg)),
+        .kgr = try zeroBuf(io, platform, .init(.{ 1, maxGroups(cfg), cfg.indexer_head_dim }, .f32)),
+        .psum = try zeroBuf(io, platform, .init(.{ 1, cfg.indexer_head_dim }, .f32)),
+    };
+    defer deinitFull(&mst);
+    const use_mtp = init.environ_map.get("WICK_MTP") != null;
+    var mtp_accept: usize = 0;
+    var mtp_total: usize = 0;
+    var pending_draft: i32 = -1;
+    var acc_mtp: i96 = 0;
     const last_logits: []u8 = try alloc.alloc(u8, row_bytes);
     defer alloc.free(last_logits);
     var hist: std.ArrayList(i32) = .empty;
@@ -441,7 +480,6 @@ pub fn main(init: std.process.Init) !void {
         const t_hd: std.Io.Timestamp = .now(io, .awake);
         var dlog: zml.Buffer = undefined;
         h1run.run(io, .{ wbufs.final_mix, wbufs.lm_head, dh }, .{&dlog}, .{ .wait = true });
-        dh.deinit();
         dcos.deinit();
         dsin.deinit();
         ib.deinit();
@@ -451,6 +489,44 @@ pub fn main(init: std.process.Init) !void {
         sl.free(alloc);
         dlog.deinit();
         acc_head += t_hd.untilNow(io, .awake).toNanoseconds();
+        // MTP draft: from emb(next greedy token) + pre-head residual dh at pos,
+        // predict the token AFTER next. Runs every step (incl. re-prefill) so
+        // the MTP KV state fills consistently; acceptance counted on generated
+        // tokens only. Measurement mode (WICK_MTP=1) — no speedup yet: real
+        // gains need batched verify of a depth-k draft chain.
+        if (use_mtp and step_i + 1 < total_steps) {
+            const t_mt: std.Io.Timestamp = .now(io, .awake);
+            const nt = argmaxSlice(last_logits);
+            if (pending_draft >= 0 and step_i + 1 >= T) {
+                mtp_total += 1;
+                if (pending_draft == nt) mtp_accept += 1;
+            }
+            var mib = try idsBuf(io, platform, nt);
+            var memb: zml.Buffer = undefined;
+            errun.run(io, .{ wbufs.embed, mib }, .{&memb}, .{ .wait = true });
+            mib.deinit();
+            var mpos_b = try zml.Buffer.scalar(io, platform, pos_val + 1, .i32);
+            var mcos_b: zml.Buffer = undefined;
+            var msin_b: zml.Buffer = undefined;
+            rarun.run(io, .{mpos_b}, .{ &mcos_b, &msin_b }, .{ .wait = true });
+            var mlog: zml.Buffer = undefined;
+            var mh_next: zml.Buffer = undefined;
+            var mst_out: BFull = undefined;
+            mrun.run(io, .{ mtp_wbufs, memb, dh, mst, mcos_b, msin_b, mpos_b, wbufs.lm_head }, .{ &mlog, &mh_next, &mst_out }, .{ .wait = true });
+            const msl = try mlog.toSliceAlloc(alloc, io);
+            pending_draft = argmaxSlice(msl.bytes[0..row_bytes]);
+            msl.free(alloc);
+            mlog.deinit();
+            mh_next.deinit();
+            memb.deinit();
+            mcos_b.deinit();
+            msin_b.deinit();
+            mpos_b.deinit();
+            deinitFull(&mst);
+            mst = mst_out;
+            acc_mtp += t_mt.untilNow(io, .awake).toNanoseconds();
+        }
+        dh.deinit();
         pos_val += 1;
         if (step_i == T - 1) {
             const nt = argmaxSlice(last_logits);
@@ -473,5 +549,9 @@ pub fn main(init: std.process.Init) !void {
         @as(f64, @floatFromInt(acc_layers - acc_hcopy - acc_ple)) / n / 1e6,
         @as(f64, @floatFromInt(acc_head)) / n / 1e6,
     });
+    if (use_mtp) {
+        const pct = if (mtp_total > 0) 100.0 * @as(f64, @floatFromInt(mtp_accept)) / @as(f64, @floatFromInt(mtp_total)) else 0.0;
+        log.info("MTP draft acceptance: {d}/{d} = {d:.1}%  (draft overhead {d:.2} ms/token)", .{ mtp_accept, mtp_total, pct, @as(f64, @floatFromInt(acc_mtp)) / n / 1e6 });
+    }
     log.info("OK: real Qwen4-35B-A3B prefill + O(1) per-layer decode on {s}", .{@tagName(platform.target)});
 }

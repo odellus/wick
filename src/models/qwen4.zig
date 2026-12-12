@@ -823,6 +823,46 @@ pub const Ple = struct {
     }
 };
 
+/// Multi-Token Prediction head (blk.40.nextn): a full QSA decoder layer fed by
+/// eh_proj([enorm(emb) ; hnorm(h_prev)]) per hc stream, plus a head mixer that
+/// reuses the main lm_head. Drafts the next-next token from the candidate next
+/// token's embedding + the main model's pre-final-mixer residual.
+pub const Mtp = struct {
+    layer: Layer, // QSA (blk.40 attn + moe + hc)
+    eh_proj: Tensor, // [2H, H]
+    enorm: Tensor, // [H]
+    hnorm: Tensor, // [hc*H]
+    head: GatedResidual, // hc_head_norm/down/up, inject_w = null
+
+    pub fn step(self: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor, lm_head: Tensor, cfg: Config) struct { logits: Tensor, h_next: Tensor, st: FullState } {
+        const H = cfg.hidden_size;
+        const hc = cfg.hc_count;
+        const e = rmsNorm(emb.reshape(.{ 1, 1, H }), self.enorm, cfg.rms_norm_eps);
+        const et = e.reshape(.{ 1, 1, 1, H }).broadcastTo(.init(.{ 1, 1, hc, H }, e.dtype()));
+        const hn = groupNorm(h_prev, self.hnorm, cfg).reshape(.{ 1, 1, hc, H });
+        const cat = Tensor.concat(&.{ et, hn }, 3); // [1,1,hc,2H]
+        const res = dense(cat, self.eh_proj).reshape(.{ 1, 1, hc * H });
+        const a = self.layer.attn_hc.forward(res, cfg);
+        const r = self.layer.mixer.full.step(a.mixed, cos, sin, st, pos, cfg);
+        const h = inject(a.hyper, r.out, a.inject, cfg);
+        const m = self.layer.mlp_hc.forward(h, cfg);
+        const mo = self.layer.moe.step(m.mixed, cfg);
+        const h_next = inject(m.hyper, mo, m.inject, cfg);
+        const cur = self.head.mix(h_next, cfg);
+        const logits = dense(cur.reshape(.{ 1, H }), lm_head);
+        return .{ .logits = logits, .h_next = h_next, .st = r.st };
+    }
+};
+
+pub fn MtpStep(comptime cfg: Config) type {
+    return struct {
+        pub fn f(mtp: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor, lm_head: Tensor) struct { logits: Tensor, h_next: Tensor, st: FullState } {
+            const r = mtp.step(emb, h_prev, st, cos, sin, pos, lm_head, cfg);
+            return .{ .logits = r.logits, .h_next = r.h_next, .st = r.st };
+        }
+    };
+}
+
 // ---- Decoder layer + model ----
 
 pub const Layer = struct {
@@ -880,6 +920,14 @@ pub const Model = struct {
                 const T = ids.dim(0);
                 const emb = embed.convert(.f32).gatherRows(ids).reshape(.{ 1, T, cfg.hidden_size });
                 return tileHC(emb, cfg.hc_count);
+            }
+        };
+    }
+    /// Raw token embedding [1,1,H] (f32), untiled — MTP head input.
+    pub fn EmbedRowF(comptime cfg: Config) type {
+        return struct {
+            pub fn f(embed: Tensor, ids: Tensor) Tensor {
+                return embed.convert(.f32).gatherRows(ids).reshape(.{ 1, 1, cfg.hidden_size });
             }
         };
     }

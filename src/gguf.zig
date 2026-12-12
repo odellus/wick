@@ -452,6 +452,8 @@ pub const Loaded = struct {
     /// PLE hash constants (from GGUF metadata) + the per-layer embedding table.
     ple_meta: ?PleMeta = null,
     ple_table: ?Info = null,
+    /// MTP head spec (blk.40.nextn + QSA layer), uploaded after PLE.
+    mtp: ?q4.Mtp = null,
     /// Host f16 weight data in Model leaf order, then PLE leaves (uploadTree).
     slices: []zml.Slice,
     total_bytes: usize,
@@ -842,11 +844,83 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
             break;
         }
     }
+    // MTP head (blk.{num_layers}.nextn): a full QSA layer + eh_proj/enorm/hnorm
+    // + head mixer. Emitted AFTER PLE so uploadTree(Model), uploadTree(Ple),
+    // uploadTree(Mtp) consume the flat slice array in order.
+    var mtp_spec: ?q4.Mtp = null;
+    {
+        var nb0: [128]u8 = undefined;
+        const ehname = try std.fmt.bufPrint(&nb0, "blk.{d}.nextn.eh_proj.weight", .{cfg.num_layers});
+        var has_mtp = false;
+        for (files) |f| {
+            if (f.get(ehname) != null) has_mtp = true;
+        }
+        if (has_mtp) {
+            var nb: [128]u8 = undefined;
+            const p = try std.fmt.bufPrint(&nb, "blk.{d}.", .{cfg.num_layers});
+            const N = struct {
+                fn mk(buf: []u8, prefix: []const u8, suffix: []const u8) []const u8 {
+                    return std.fmt.bufPrint(buf, "{s}{s}", .{ prefix, suffix }) catch @panic("name too long");
+                }
+            }.mk;
+            var nb2: [128]u8 = undefined;
+            var nb3: [128]u8 = undefined;
+            var ml: q4.Layer = undefined;
+            ml.mixer = .{ .full = .{
+                .q_proj = try ld.t2(N(&nb2, p, "attn_q.weight"), H, heads * 2 * hd),
+                .k_proj = try ld.t2(N(&nb2, p, "attn_k.weight"), H, kv * hd),
+                .v_proj = try ld.t2(N(&nb2, p, "attn_v.weight"), H, kv * hd),
+                .o_proj = try ld.t2(N(&nb2, p, "attn_output.weight"), heads * hd, H),
+                .q_norm_w = try ld.direct(N(&nb2, p, "attn_q_norm.weight"), .init(.{hd}, .f16)),
+                .k_norm_w = try ld.direct(N(&nb2, p, "attn_k_norm.weight"), .init(.{hd}, .f16)),
+                .indexer = .{
+                    .qk_proj = try ld.t2cat(N(&nb2, p, "indexer.q_proj.weight"), N(&nb3, p, "indexer.k_proj.weight"), H, nq * idh, idh),
+                    .q_norm_w = try ld.direct(N(&nb2, p, "indexer.q_norm.weight"), .init(.{idh}, .f16)),
+                    .k_norm_w = try ld.direct(N(&nb2, p, "indexer.k_norm.weight"), .init(.{idh}, .f16)),
+                },
+            } };
+            ml.moe = .{
+                .router_w = try ld.t2(N(&nb2, p, "ffn_gate_inp.weight"), H, E),
+                .gate_up = try ld.expertsGU(N(&nb2, p, "ffn_gate_exps.weight"), N(&nb3, p, "ffn_up_exps.weight"), E, H, I),
+                .down = try ld.expertsDown(N(&nb2, p, "ffn_down_exps.weight"), E, I, H),
+                .shared_gate = try ld.t2(N(&nb2, p, "ffn_gate_shexp.weight"), H, Is),
+                .shared_up = try ld.t2(N(&nb2, p, "ffn_up_shexp.weight"), H, Is),
+                .shared_down = try ld.t2(N(&nb2, p, "ffn_down_shexp.weight"), Is, H),
+                .shared_gate_w = try ld.direct(N(&nb2, p, "ffn_gate_inp_shexp.weight"), .init(.{ H, 1 }, .f16)),
+            };
+            ml.attn_hc = .{
+                .norm_w = try ld.direct(N(&nb2, p, "hc_attn_norm.weight"), .init(.{hc * H}, .f16)),
+                .mix_down = try ld.t2part(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, 0, lr),
+                .mix_up = try ld.t2(N(&nb2, p, "hc_attn_up.weight"), lr, hc * H),
+                .inject_w = try ld.t2part(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, lr, hc),
+            };
+            ml.mlp_hc = .{
+                .norm_w = try ld.direct(N(&nb2, p, "hc_ffn_norm.weight"), .init(.{hc * H}, .f16)),
+                .mix_down = try ld.t2part(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, 0, lr),
+                .mix_up = try ld.t2(N(&nb2, p, "hc_ffn_up.weight"), lr, hc * H),
+                .inject_w = try ld.t2part(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, lr, hc),
+            };
+            mtp_spec = .{
+                .layer = ml,
+                .eh_proj = try ld.t2(N(&nb2, p, "nextn.eh_proj.weight"), 2 * H, H),
+                .enorm = try ld.direct(N(&nb2, p, "nextn.enorm.weight"), .init(.{H}, .f16)),
+                .hnorm = try ld.direct(N(&nb2, p, "nextn.hnorm.weight"), .init(.{hc * H}, .f16)),
+                .head = .{
+                    .norm_w = try ld.direct(N(&nb2, p, "nextn.hc_head_norm.weight"), .init(.{hc * H}, .f16)),
+                    .mix_down = try ld.t2(N(&nb2, p, "nextn.hc_head_down.weight"), hc * H, lr),
+                    .mix_up = try ld.t2(N(&nb2, p, "nextn.hc_head_up.weight"), lr, hc * H),
+                    .inject_w = null,
+                },
+            };
+            log.info("MTP head loaded (blk.{d}.nextn)", .{cfg.num_layers});
+        }
+    }
     return .{
         .spec = m,
         .ple = ple_spec,
         .ple_meta = ple_meta,
         .ple_table = ple_table,
+        .mtp = mtp_spec,
         .slices = try ld.slices.toOwnedSlice(alloc),
         .total_bytes = ld.total_bytes,
         .total_params = ld.total_params,
