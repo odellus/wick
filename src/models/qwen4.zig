@@ -1016,7 +1016,11 @@ pub const Mtp = struct {
     hnorm: Tensor, // [hc*H]
     head: GatedResidual, // hc_head_norm/down/up, inject_w = null
 
-    pub fn step(self: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor, lm_head: Tensor, cfg: Config) struct { logits: Tensor, h_next: Tensor, st: FullState } {
+    /// Layer trunk without the vocab head: advances MTP KV state and produces
+    /// the residual the next draft reads. Used for catch-up steps (state sync
+    /// after accepted tokens) where logits are not needed — skips the 1GB
+    /// lm_head read.
+    pub fn trunk(self: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor, cfg: Config) struct { h_next: Tensor, st: FullState } {
         const H = cfg.hidden_size;
         const hc = cfg.hc_count;
         const e = rmsNorm(emb.reshape(.{ 1, 1, H }), self.enorm, cfg.rms_norm_eps);
@@ -1030,11 +1034,26 @@ pub const Mtp = struct {
         const m = self.layer.mlp_hc.forward(h, cfg);
         const mo = self.layer.moe.step(m.mixed, cfg);
         const h_next = inject(m.hyper, mo, m.inject, cfg);
-        const cur = self.head.mix(h_next, cfg);
-        const logits = dense(cur.reshape(.{ 1, H }), lm_head);
-        return .{ .logits = logits, .h_next = h_next, .st = r.st };
+        return .{ .h_next = h_next, .st = r.st };
+    }
+
+    pub fn step(self: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor, lm_head: Tensor, cfg: Config) struct { logits: Tensor, h_next: Tensor, st: FullState } {
+        const t = self.trunk(emb, h_prev, st, cos, sin, pos, cfg);
+        const cur = self.head.mix(t.h_next, cfg);
+        const logits = dense(cur.reshape(.{ 1, cfg.hidden_size }), lm_head);
+        return .{ .logits = logits, .h_next = t.h_next, .st = t.st };
     }
 };
+
+/// Catch-up stage: MTP trunk only (no lm_head), for state sync after accept.
+pub fn MtpCatchF(comptime cfg: Config) type {
+    return struct {
+        pub fn f(mtp: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor) struct { h_next: Tensor, st: FullState } {
+            const t = mtp.trunk(emb, h_prev, st, cos, sin, pos, cfg);
+            return .{ .h_next = t.h_next, .st = t.st };
+        }
+    };
+}
 
 pub fn MtpStep(comptime cfg: Config) type {
     return struct {

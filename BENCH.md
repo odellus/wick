@@ -242,10 +242,13 @@ verify pass (true `step2` methods: M=2 gemms read each weight once, per-token
 causal KV snapshots, intermediate state st1 as the rejection rollback point)
 checks [candidate, draft]; accept commits both + bonus token, reject rolls
 back to st1; MTP KV kept in sync via a catch-up step on accept.
-**32-token stream bit-identical to the greedy baseline; 16/17 drafts accepted
-(94.1%); 18.76 tok/s vs 17.07 plain (1.10x).** Per-cycle: draft 7.5 ms, verify
-86.7 ms (layers 74.5 = ~50 shared-weight traffic + ~20 doubled expert
-traffic), catch-up 6.2 ms. Dead ends measured: unrolling two T=1 steps reads
+**32-token stream bit-identical to the greedy baseline; 15-16/17 drafts
+accepted (~94%); 20.68 tok/s vs 17.07 plain (1.21x).** Per-cycle: draft
+7.5 ms, verify 81.3 ms (layers 72.7 = ~50 shared-weight traffic + ~20 doubled
+expert traffic), catch-up 2.1 ms (headless `Mtp.trunk` — state sync skips the
+1 GB lm_head read). Set `ZML_AUTOTUNE_CACHE_DIR` for stable kernel selection:
+without it, T=2 layer autotune varied 72-137 ms between runs (concurrent GPU
+clients during compile poison the autotune measurements). Dead ends measured: unrolling two T=1 steps reads
 weights twice (layers 137 ms, 2.7x); applying PLE before the layer pass
 instead of inside it at ple_layer corrupts the second verify row.
 
@@ -253,8 +256,13 @@ instead of inside it at ple_layer corrupts the second verify row.
 cd zml && ./bazel.sh build @wick//examples:qwen4_35b --@zml//platforms:rocm=true
 export LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib
 WICK_MTP=1 WICK_SKIP_PREFILL=1 ./bazel-bin/external/wick+/examples/qwen4_35b
-WICK_SPEC=1 WICK_SKIP_PREFILL=1 ./bazel-bin/external/wick+/examples/qwen4_35b
+ZML_AUTOTUNE_CACHE_DIR=$HOME/.cache/zml_autotune WICK_SPEC=1 WICK_SKIP_PREFILL=1 \
+  ./bazel-bin/external/wick+/examples/qwen4_35b
 ```
+
+llama.cpp reference on this box: the ROCm build **segfaults at init** for
+qwen4exp UD-Q4_K_M (with and without `-fa 0`); CPU (`-ngl 0 -t 32`) is the
+working llama.cpp backend here (see §2 for the 0.5B Vulkan numbers).
 
 ## Takeaways
 

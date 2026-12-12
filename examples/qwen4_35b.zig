@@ -615,6 +615,15 @@ pub fn main(init: std.process.Init) !void {
         defer r1exe.deinit();
         var r1run = try r1exe.runner(alloc);
         defer r1run.deinit(alloc);
+        const cemb_spec: zml.Tensor = .init(.{ 1, 1, cfg.hidden_size }, .f32);
+        const chyp_spec: zml.Tensor = .init(.{ 1, 1, hcH }, .f32);
+        const ccos_spec: zml.Tensor = .init(.{ 1, rot }, .f32);
+        const csin_spec: zml.Tensor = .init(.{ 1, rot }, .f32);
+        const cpos_spec: zml.Tensor = .init(.{}, .i32);
+        var cexe = try wick.jit(q4.MtpCatchF(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.mtp.?), cemb_spec, chyp_spec, wick.lower(mtp_st_spec), ccos_spec, csin_spec, cpos_spec }, .{});
+        defer cexe.deinit();
+        var crun = try cexe.runner(alloc);
+        defer crun.deinit(alloc);
         log.info("compiled T=2 verify executables", .{});
 
         const st1s = blankLayers(cfg);
@@ -739,11 +748,9 @@ pub fn main(init: std.process.Init) !void {
                 var cemb: zml.Buffer = undefined;
                 errun.run(io, .{ wbufs.embed, cib }, .{&cemb}, .{ .wait = true });
                 cib.deinit();
-                var clog: zml.Buffer = undefined;
                 var chn: zml.Buffer = undefined;
                 var cst: BFull = undefined;
-                mrun.run(io, .{ mtp_wbufs, cemb, row0, mst, cb, sb, pb_b, wbufs.lm_head }, .{ &clog, &chn, &cst }, .{ .wait = true });
-                clog.deinit();
+                crun.run(io, .{ mtp_wbufs, cemb, row0, mst, cb, sb, pb_b }, .{ &chn, &cst }, .{ .wait = true });
                 chn.deinit();
                 cemb.deinit();
                 deinitFull(&mst);
