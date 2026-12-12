@@ -1291,6 +1291,15 @@ pub const Model = struct {
             }
         };
     }
+    /// Raw token embeddings [1,T,H] (f32), untiled — batched MTP catch-up.
+    pub fn EmbedRowsF(comptime cfg: Config) type {
+        return struct {
+            pub fn f(embed: Tensor, ids: Tensor) Tensor {
+                const T = ids.dim(0);
+                return embed.convert(.f32).gatherRows(ids).reshape(.{ 1, T, cfg.hidden_size });
+            }
+        };
+    }
     /// Raw token embedding [1,1,H] (f32), untiled — MTP head input.
     pub fn EmbedRowF(comptime cfg: Config) type {
         return struct {

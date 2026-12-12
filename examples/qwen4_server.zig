@@ -94,8 +94,15 @@ fn idsBuf(io: std.Io, plat: *const zml.Platform, tok: i32) !zml.Buffer {
     return zml.Buffer.fromSlice(io, plat, zml.Slice.init(.init(.{1}, .i32), std.mem.asBytes(&d)));
 }
 
-/// Prefill chunk width: one weight read per C tokens (stepN-derived exes).
-const PREFILL_C: usize = 8;
+/// Prefill chunk width: one weight read per C tokens. Grouped MoE reads each
+/// expert weight once per chunk (vs C*k redundant gathers), so large C is
+/// essential to amortize the fixed per-chunk weight read.
+const PREFILL_C: usize = 256;
+/// Grouped-MoE capacity per expert (mean tokens/expert = C*k/E = C/32; 32 = 4x
+/// headroom at C=256). Overflow assignments drop; exact when no expert > cap.
+const MOE_CAP: i64 = 32;
+/// Batched MTP catch-up width (state sync after prefill).
+const CATCH_N: usize = 32;
 
 pub const TokenSink = struct {
     ctx: *anyopaque,
@@ -132,9 +139,11 @@ pub const Engine = struct {
     e2exe: zml.Exe, g2exe: zml.Exe, q2exe: zml.Exe, p2exe: zml.Exe,
     h2exe: zml.Exe, r0exe: zml.Exe, r1exe: zml.Exe, cexe: zml.Exe,
     pce_exe: zml.Exe, pcg_exe: zml.Exe, pcq_exe: zml.Exe, pcp_exe: zml.Exe, pcra_exe: zml.Exe,
-    pcr_exe: [PREFILL_C]zml.Exe,
+    pcl_exe: zml.Exe, mce_exe: zml.Exe, mc_exe: zml.Exe, mcra_exe: zml.Exe,
     pce_run: zml.Exe.Runner, pcg_run: zml.Exe.Runner, pcq_run: zml.Exe.Runner, pcp_run: zml.Exe.Runner,
-    pcra_run: zml.Exe.Runner, pcr_run: [PREFILL_C]zml.Exe.Runner,
+    pcra_run: zml.Exe.Runner, pcl_run: zml.Exe.Runner,
+    mce_run: zml.Exe.Runner, mc_run: zml.Exe.Runner, mcra_run: zml.Exe.Runner,
+    resid: std.ArrayList(u8),
     e1run: zml.Exe.Runner, rarun: zml.Exe.Runner, gsrun: zml.Exe.Runner, qsrun: zml.Exe.Runner,
     h1run: zml.Exe.Runner, p1run: zml.Exe.Runner, mrun: zml.Exe.Runner, errun: zml.Exe.Runner,
     e2run: zml.Exe.Runner, g2run: zml.Exe.Runner, q2run: zml.Exe.Runner, p2run: zml.Exe.Runner,
@@ -260,20 +269,29 @@ pub const Engine = struct {
         const ple_embC: zml.Tensor = .init(.{ 1, PREFILL_C, cfg.hidden_size }, .f16);
         var pce_exe = try wick.jit(q4.Model.EmbedF(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.embed), idsC }, .{});
         errdefer pce_exe.deinit();
-        var pcg_exe = try wick.jit(q4.Model.GdnPrefill(cfg, PREFILL_C).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[0]), hyperC, wick.lower(st_spec.layers[0].linear) }, .{});
+        var pcg_exe = try wick.jit(q4.Model.GdnPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[0]), hyperC, wick.lower(st_spec.layers[0].linear) }, .{});
         errdefer pcg_exe.deinit();
-        var pcq_exe = try wick.jit(q4.Model.QsaPrefill(cfg, PREFILL_C).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[3]), hyperC, wick.lower(st_spec.layers[3].full), cosC, sinC, posC_spec }, .{});
+        var pcq_exe = try wick.jit(q4.Model.QsaPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[3]), hyperC, wick.lower(st_spec.layers[3].full), cosC, sinC, posC_spec }, .{});
         errdefer pcq_exe.deinit();
         var pcp_exe = try wick.jit(q4.Model.PlePrefill(cfg, PREFILL_C).f).compile(alloc, io, platform, .{ wick.lower(loaded.ple.?), ple_embC, hyperC, wick.lower(ple_st_spec) }, .{});
         errdefer pcp_exe.deinit();
         var pcra_exe = try wick.jit(q4.Model.RopeSpanF(cfg, PREFILL_C).f).compile(alloc, io, platform, .{posC_spec}, .{});
         errdefer pcra_exe.deinit();
-        var pcr_exe: [PREFILL_C]zml.Exe = undefined;
-        inline for (0..PREFILL_C) |i| {
-            pcr_exe[i] = try wick.jit(q4.Model.RowF(i).f).compile(alloc, io, platform, .{hyperC}, .{});
-            errdefer pcr_exe[i].deinit();
-        }
-        log.info("compiled decode + T=2 spec + C={d} prefill executables", .{PREFILL_C});
+        var pcl_exe = try wick.jit(q4.Model.RowF(PREFILL_C - 1).f).compile(alloc, io, platform, .{hyperC}, .{});
+        errdefer pcl_exe.deinit();
+        // Batched MTP catch-up (CATCH_N tokens): plain embed + trunk + rope span.
+        const idsN: zml.Tensor = .init(.{CATCH_N}, .i32);
+        const cembN: zml.Tensor = .init(.{ 1, CATCH_N, cfg.hidden_size }, .f32);
+        const chypN: zml.Tensor = .init(.{ 1, CATCH_N, hcH }, .f32);
+        const cosN: zml.Tensor = .init(.{ CATCH_N, rot }, .f32);
+        const sinN: zml.Tensor = .init(.{ CATCH_N, rot }, .f32);
+        var mce_exe = try wick.jit(q4.Model.EmbedRowsF(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.embed), idsN }, .{});
+        errdefer mce_exe.deinit();
+        var mc_exe = try wick.jit(q4.MtpCatchN(cfg, CATCH_N, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.mtp.?), cembN, chypN, wick.lower(mtp_st_spec), cosN, sinN, posC_spec }, .{});
+        errdefer mc_exe.deinit();
+        var mcra_exe = try wick.jit(q4.Model.RopeSpanF(cfg, CATCH_N).f).compile(alloc, io, platform, .{posC_spec}, .{});
+        errdefer mcra_exe.deinit();
+        log.info("compiled decode + T=2 spec + C={d} grouped prefill + catch-up executables", .{PREFILL_C});
 
         const self: Engine = .{
             .alloc = alloc, .io = io, .platform = platform, .cfg = cfg,
@@ -286,7 +304,7 @@ pub const Engine = struct {
             .e2exe = e2exe, .g2exe = g2exe, .q2exe = q2exe, .p2exe = p2exe,
             .h2exe = h2exe, .r0exe = r0exe, .r1exe = r1exe, .cexe = cexe,
             .pce_exe = pce_exe, .pcg_exe = pcg_exe, .pcq_exe = pcq_exe, .pcp_exe = pcp_exe,
-            .pcra_exe = pcra_exe, .pcr_exe = pcr_exe,
+            .pcra_exe = pcra_exe, .pcl_exe = pcl_exe, .mce_exe = mce_exe, .mc_exe = mc_exe, .mcra_exe = mcra_exe,
             .e1run = try e1exe.runner(alloc), .rarun = try raexe.runner(alloc),
             .gsrun = try gsexe.runner(alloc), .qsrun = try qsexe.runner(alloc),
             .h1run = try h1exe.runner(alloc), .p1run = try p1exe.runner(alloc),
@@ -297,12 +315,10 @@ pub const Engine = struct {
             .r1run = try r1exe.runner(alloc), .crun = try cexe.runner(alloc),
             .pce_run = try pce_exe.runner(alloc), .pcg_run = try pcg_exe.runner(alloc),
             .pcq_run = try pcq_exe.runner(alloc), .pcp_run = try pcp_exe.runner(alloc),
-            .pcra_run = try pcra_exe.runner(alloc),
-            .pcr_run = blk: {
-                var rs: [PREFILL_C]zml.Exe.Runner = undefined;
-                for (&pcr_exe, 0..) |*e, i| rs[i] = try e.runner(alloc);
-                break :blk rs;
-            },
+            .pcra_run = try pcra_exe.runner(alloc), .pcl_run = try pcl_exe.runner(alloc),
+            .mce_run = try mce_exe.runner(alloc), .mc_run = try mc_exe.runner(alloc),
+            .mcra_run = try mcra_exe.runner(alloc),
+            .resid = .empty,
             .st = try zeroState(io, platform, cfg),
             .ple_conv_b = try zeroBuf(io, platform, .init(.{ 1, ple_hist, hcH }, .f32)),
             .mst = .{
@@ -334,11 +350,12 @@ pub const Engine = struct {
         self.h2exe.deinit(); self.r0exe.deinit(); self.r1exe.deinit(); self.cexe.deinit();
         self.pce_run.deinit(self.alloc); self.pcg_run.deinit(self.alloc);
         self.pcq_run.deinit(self.alloc); self.pcp_run.deinit(self.alloc);
-        self.pcra_run.deinit(self.alloc);
-        for (&self.pcr_run) |*rn| rn.deinit(self.alloc);
+        self.pcra_run.deinit(self.alloc); self.pcl_run.deinit(self.alloc);
+        self.mce_run.deinit(self.alloc); self.mc_run.deinit(self.alloc); self.mcra_run.deinit(self.alloc);
         self.pce_exe.deinit(); self.pcg_exe.deinit(); self.pcq_exe.deinit(); self.pcp_exe.deinit();
-        self.pcra_exe.deinit();
-        for (&self.pcr_exe) |*e| e.deinit();
+        self.pcra_exe.deinit(); self.pcl_exe.deinit();
+        self.mce_exe.deinit(); self.mc_exe.deinit(); self.mcra_exe.deinit();
+        self.resid.deinit(self.alloc);
         deinitState(&self.st);
         self.ple_conv_b.deinit();
         deinitFull(&self.mst);
@@ -366,6 +383,7 @@ pub const Engine = struct {
         if (self.dh_prev) |*b| b.deinit();
         self.dh_prev = null;
         self.hist.clearRetainingCapacity();
+        self.resid.clearRetainingCapacity();
         self.pos_val = 0;
         self.cand = 0;
     }
@@ -383,8 +401,9 @@ pub const Engine = struct {
         }
         for (tokens[start..], 0..) |tok, j| {
             const gi = start + j;
-            try self.prefillOne(tok, if (gi + 1 < T) tokens[gi + 1] else null, gi == T - 1);
+            try self.prefillOne(tok, gi == T - 1);
         }
+        try self.catchupMtp(tokens);
         self.cand = argmaxSlice(self.last_logits);
     }
 
@@ -393,15 +412,66 @@ pub const Engine = struct {
         const T = tokens.len;
         if (T + 2 > MAXLEN) return error.PromptTooLong;
         for (tokens, 0..) |tok, i| {
-            try self.prefillOne(tok, if (i + 1 < T) tokens[i + 1] else null, i == T - 1);
+            try self.prefillOne(tok, i == T - 1);
         }
+        try self.catchupMtp(tokens);
         self.cand = argmaxSlice(self.last_logits);
+    }
+
+    /// Decoupled MTP catch-up: after the whole prompt is committed, sync the
+    /// MTP KV state by consuming each committed token gi (0..T-2) with the
+    /// embedding of token gi+1 and main-model residual row gi, at position
+    /// gi+1. Full CATCH_N batches use the grouped-MoE trunk (weights read
+    /// once); the remainder runs the T=1 catch stage. Residual rows live in
+    /// self.resid (f32, hcH each), saved by the prefill drivers.
+    fn catchupMtp(self: *Engine, tokens: []const i32) !void {
+        if (!self.has_mtp) return;
+        const T = tokens.len;
+        if (T < 2) return;
+        const N = CATCH_N;
+        const row_bytes: usize = @intCast(self.hcH * 4);
+        var base: usize = 0;
+        while (base + N <= T - 1) : (base += N) {
+            var ids_b = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{N}, .i32), std.mem.sliceAsBytes(tokens[base + 1 .. base + N + 1])));
+            var emb: zml.Buffer = undefined;
+            self.mce_run.run(self.io, .{ self.wbufs.embed, ids_b }, .{&emb}, .{ .wait = false });
+            ids_b.deinit();
+            var pos_b = try zml.Buffer.scalar(self.io, self.platform, @as(i32, @intCast(base)) + 1, .i32);
+            var cos_b: zml.Buffer = undefined;
+            var sin_b: zml.Buffer = undefined;
+            self.mcra_run.run(self.io, .{pos_b}, .{ &cos_b, &sin_b }, .{ .wait = false });
+            var hp = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{ 1, N, self.hcH }, .f32), self.resid.items[base * row_bytes .. (base + N) * row_bytes]));
+            var h_next: zml.Buffer = undefined;
+            var mst_out: BFull = undefined;
+            self.mc_run.run(self.io, .{ self.mtp_wbufs, emb, hp, self.mst, cos_b, sin_b, pos_b }, .{ &h_next, &mst_out }, .{ .wait = true });
+            h_next.deinit(); emb.deinit(); hp.deinit();
+            cos_b.deinit(); sin_b.deinit(); pos_b.deinit();
+            deinitFull(&self.mst);
+            self.mst = mst_out;
+        }
+        while (base < T - 1) : (base += 1) {
+            var mib = try idsBuf(self.io, self.platform, tokens[base + 1]);
+            var memb: zml.Buffer = undefined;
+            self.errun.run(self.io, .{ self.wbufs.embed, mib }, .{&memb}, .{ .wait = false });
+            mib.deinit();
+            var mpos_b = try zml.Buffer.scalar(self.io, self.platform, @as(i32, @intCast(base)) + 1, .i32);
+            var mcos_b: zml.Buffer = undefined;
+            var msin_b: zml.Buffer = undefined;
+            self.rarun.run(self.io, .{mpos_b}, .{ &mcos_b, &msin_b }, .{ .wait = false });
+            var hp = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{ 1, 1, self.hcH }, .f32), self.resid.items[base * row_bytes .. (base + 1) * row_bytes]));
+            var mh_next: zml.Buffer = undefined;
+            var mst_out: BFull = undefined;
+            self.crun.run(self.io, .{ self.mtp_wbufs, memb, hp, self.mst, mcos_b, msin_b, mpos_b }, .{ &mh_next, &mst_out }, .{ .wait = true });
+            mh_next.deinit(); memb.deinit(); hp.deinit();
+            mcos_b.deinit(); msin_b.deinit(); mpos_b.deinit();
+            deinitFull(&self.mst);
+            self.mst = mst_out;
+        }
     }
 
     /// One C-token prefill chunk at global position start (= pos_val).
     fn prefillChunk(self: *Engine, tokens: []const i32, start: usize, is_last: bool) !void {
         const C = PREFILL_C;
-        const T = tokens.len;
         const p = self.pos_val;
         const pu: usize = @intCast(p);
         try self.hist.appendSlice(self.alloc, tokens[start .. start + C]);
@@ -442,35 +512,16 @@ pub const Engine = struct {
             dh.deinit();
             dh = dout;
         }
-        // MTP catch-up: consume each committed token (same semantics as the
-        // T=1 path: token gi+1's embedding + row gi of the chunk residual).
-        if (self.has_mtp) {
-            for (0..C) |t| {
-                const gi = pu + t;
-                if (gi + 1 >= T) break;
-                var hrow: zml.Buffer = undefined;
-                self.pcr_run[t].run(self.io, .{dh}, .{&hrow}, .{ .wait = false });
-                var mib = try idsBuf(self.io, self.platform, tokens[gi + 1]);
-                var memb: zml.Buffer = undefined;
-                self.errun.run(self.io, .{ self.wbufs.embed, mib }, .{&memb}, .{ .wait = false });
-                mib.deinit();
-                var mpos_b = try zml.Buffer.scalar(self.io, self.platform, @as(i32, @intCast(gi)) + 1, .i32);
-                var mcos_b: zml.Buffer = undefined;
-                var msin_b: zml.Buffer = undefined;
-                self.rarun.run(self.io, .{mpos_b}, .{ &mcos_b, &msin_b }, .{ .wait = false });
-                var mh_next: zml.Buffer = undefined;
-                var mst_out: BFull = undefined;
-                const last_catch = t == C - 1 or gi + 2 >= T;
-                self.crun.run(self.io, .{ self.mtp_wbufs, memb, hrow, self.mst, mcos_b, msin_b, mpos_b }, .{ &mh_next, &mst_out }, .{ .wait = last_catch });
-                mh_next.deinit(); memb.deinit(); hrow.deinit();
-                mcos_b.deinit(); msin_b.deinit(); mpos_b.deinit();
-                deinitFull(&self.mst);
-                self.mst = mst_out;
-            }
+        // Save chunk residual rows (f32, hcH each) for decoupled batched MTP
+        // catch-up, which runs once after the whole prompt is committed.
+        {
+            const sl = try dh.toSliceAlloc(self.alloc, self.io);
+            try self.resid.appendSlice(self.alloc, sl.bytes);
+            sl.free(self.alloc);
         }
         if (is_last) {
             var hlast: zml.Buffer = undefined;
-            self.pcr_run[C - 1].run(self.io, .{dh}, .{&hlast}, .{ .wait = true });
+            self.pcl_run.run(self.io, .{dh}, .{&hlast}, .{ .wait = true });
             var dlog: zml.Buffer = undefined;
             self.h1run.run(self.io, .{ self.wbufs.final_mix, self.wbufs.lm_head, hlast }, .{&dlog}, .{ .wait = true });
             const sl = try dlog.toSliceAlloc(self.alloc, self.io);
@@ -486,7 +537,7 @@ pub const Engine = struct {
 
     /// One T=1 prefill step (tail tokens / short prompts). Async layer
     /// chaining; head only on the last token (intermediate logits unused).
-    fn prefillOne(self: *Engine, tok: i32, next: ?i32, is_last: bool) !void {
+    fn prefillOne(self: *Engine, tok: i32, is_last: bool) !void {
         const step_i: usize = @intCast(self.pos_val);
         try self.hist.append(self.alloc, tok);
         var ib = try idsBuf(self.io, self.platform, tok);
@@ -536,25 +587,10 @@ pub const Engine = struct {
             dlog.deinit();
         }
         dcos.deinit(); dsin.deinit(); ib.deinit(); pos_b.deinit();
-        if (self.has_mtp) {
-            if (next) |nt| {
-                var mib = try idsBuf(self.io, self.platform, nt);
-                var memb: zml.Buffer = undefined;
-                self.errun.run(self.io, .{ self.wbufs.embed, mib }, .{&memb}, .{ .wait = true });
-                mib.deinit();
-                var mpos_b = try zml.Buffer.scalar(self.io, self.platform, self.pos_val + 1, .i32);
-                var mcos_b: zml.Buffer = undefined;
-                var msin_b: zml.Buffer = undefined;
-                self.rarun.run(self.io, .{mpos_b}, .{ &mcos_b, &msin_b }, .{ .wait = true });
-                var mlog: zml.Buffer = undefined;
-                var mh_next: zml.Buffer = undefined;
-                var mst_out: BFull = undefined;
-                self.mrun.run(self.io, .{ self.mtp_wbufs, memb, dh, self.mst, mcos_b, msin_b, mpos_b, self.wbufs.lm_head }, .{ &mlog, &mh_next, &mst_out }, .{ .wait = true });
-                mlog.deinit(); mh_next.deinit(); memb.deinit();
-                mcos_b.deinit(); msin_b.deinit(); mpos_b.deinit();
-                deinitFull(&self.mst);
-                self.mst = mst_out;
-            }
+        {
+            const sl = try dh.toSliceAlloc(self.alloc, self.io);
+            try self.resid.appendSlice(self.alloc, sl.bytes);
+            sl.free(self.alloc);
         }
         if (is_last) {
             self.dh_prev = dh;
@@ -947,6 +983,15 @@ fn serve(eng: *Engine, tk: *wick.tokenizer.Gpt2, io: std.Io, alloc: std.mem.Allo
 
 pub fn main(init: std.process.Init) !void {
     @setEvalBranchQuota(1_000_000);
+    // Engine.init traces the C=256 grouped-prefill exes; the unrolled stepN
+    // scan recurses deeper than the default 8MB stack. Raise RLIMIT_STACK so
+    // the main-thread stack can grow during compilation (PJRT/IO are
+    // thread-affine, so init must stay on the main thread).
+    {
+        const lim = try std.posix.getrlimit(.STACK);
+        const want: u64 = @min(64 * 1024 * 1024, lim.max);
+        if (lim.cur < want) try std.posix.setrlimit(.STACK, .{ .cur = want, .max = lim.max });
+    }
     const alloc = init.gpa;
     const io = init.io;
     _ = &zml.bazel.runfiles;
@@ -982,8 +1027,8 @@ pub fn main(init: std.process.Init) !void {
         log.info("OK: server engine reproduces GREEDY32 (spec decode correct)", .{});
         // Long-prompt gate: chunked prefill must match the T=1 reference
         // path token-for-token (exercises prefillChunk + tail + MTP catchup).
-        var long_prompt: [20]i32 = undefined;
-        for (0..4) |k| @memcpy(long_prompt[k * 5 ..][0..5], &prompt);
+        var long_prompt: [300]i32 = undefined;
+        for (0..60) |k| @memcpy(long_prompt[k * 5 ..][0..5], &prompt);
         var listA: std.ArrayList(i32) = .empty;
         defer listA.deinit(alloc);
         var ctxA = CollectCtx{ .list = &listA, .alloc = alloc };
@@ -1000,11 +1045,11 @@ pub fn main(init: std.process.Init) !void {
             log.err("FAIL: chunked prefill stream {any} != T=1 {any}", .{ listA.items, listB.items });
             return error.WrongToken;
         }
-        log.info("OK: chunked prefill == T=1 prefill (20-token prompt, 16-token stream)", .{});
-        // TTFT: 128-token prompt, chunked vs T=1 (chunk exes warm by now).
-        var ttft_prompt: [128]i32 = undefined;
-        for (0..25) |k| @memcpy(ttft_prompt[k * 5 ..][0..5], &prompt);
-        @memcpy(ttft_prompt[125..128], prompt[0..3]);
+        log.info("OK: chunked prefill == T=1 prefill (300-token prompt, 16-token stream)", .{});
+        // TTFT: 256-token prompt, chunked vs T=1 (chunk exes warm by now).
+        var ttft_prompt: [256]i32 = undefined;
+        for (0..51) |k| @memcpy(ttft_prompt[k * 5 ..][0..5], &prompt);
+        @memcpy(ttft_prompt[255..256], prompt[0..1]);
         try eng.reset();
         const t1: std.Io.Timestamp = .now(io, .awake);
         try eng.prefillT1(&ttft_prompt);
@@ -1015,7 +1060,7 @@ pub fn main(init: std.process.Init) !void {
         const ns_pc = t2.untilNow(io, .awake).toNanoseconds();
         const ms_t1 = @as(f64, @floatFromInt(ns_t1)) / 1e6;
         const ms_pc = @as(f64, @floatFromInt(ns_pc)) / 1e6;
-        log.info("TTFT 128 tokens: T=1 {d:.0} ms ({d:.1} ms/tok) vs chunked {d:.0} ms ({d:.1} ms/tok) = {d:.1}x", .{ ms_t1, ms_t1 / 128.0, ms_pc, ms_pc / 128.0, ms_t1 / ms_pc });
+        log.info("TTFT 256 tokens: T=1 {d:.0} ms ({d:.1} ms/tok) vs chunked {d:.0} ms ({d:.1} ms/tok) = {d:.1}x", .{ ms_t1, ms_t1 / 256.0, ms_pc, ms_pc / 256.0, ms_t1 / ms_pc });
         std.process.exit(0);
     }
 
