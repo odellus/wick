@@ -42,6 +42,12 @@ fn deinitFull(s: *BFull) void {
     s.kgr.deinit();
     s.psum.deinit();
 }
+fn deinitLayer(ls: *BLayer) void {
+    switch (ls.*) {
+        .linear => |*s| deinitLinear(s),
+        .full => |*s| deinitFull(s),
+    }
+}
 
 fn convDim(c: q4.Config) i64 {
     return 2 * c.linear_num_key_heads * c.linear_key_head_dim + c.linear_num_value_heads * c.linear_value_head_dim;
@@ -409,7 +415,10 @@ pub fn main(init: std.process.Init) !void {
         .psum = try zeroBuf(io, platform, .init(.{ 1, cfg.indexer_head_dim }, .f32)),
     };
     defer deinitFull(&mst);
-    const use_mtp = init.environ_map.get("WICK_MTP") != null;
+    const use_spec = init.environ_map.get("WICK_SPEC") != null;
+    // In spec mode the same block fills MTP KV state during re-prefill (no
+    // acceptance counting there); the spec loop owns drafting afterwards.
+    const use_mtp = init.environ_map.get("WICK_MTP") != null or use_spec;
     var mtp_accept: usize = 0;
     var mtp_total: usize = 0;
     var pending_draft: i32 = -1;
@@ -422,7 +431,8 @@ pub fn main(init: std.process.Init) !void {
     var gen_tokens: [GEN]i32 = undefined;
     var pos_val: i32 = 0;
     var t_gen: std.Io.Timestamp = .now(io, .awake);
-    const total_steps = T + GEN;
+    const total_steps = T + (if (use_spec) @as(usize, 0) else GEN);
+    var dh_last: zml.Buffer = undefined;
     var acc_er: i96 = 0;
     var acc_layers: i96 = 0;
     const acc_hcopy: i96 = 0;
@@ -496,7 +506,9 @@ pub fn main(init: std.process.Init) !void {
         // gains need batched verify of a depth-k draft chain.
         if (use_mtp and step_i + 1 < total_steps) {
             const t_mt: std.Io.Timestamp = .now(io, .awake);
-            const nt = argmaxSlice(last_logits);
+            // MTP must track COMMITTED tokens: during re-prefill that is the
+            // actual next prompt token, not the greedy prediction.
+            const nt = if (step_i + 1 < T) PROMPT[step_i + 1] else argmaxSlice(last_logits);
             if (pending_draft >= 0 and step_i + 1 >= T) {
                 mtp_total += 1;
                 if (pending_draft == nt) mtp_accept += 1;
@@ -526,7 +538,11 @@ pub fn main(init: std.process.Init) !void {
             mst = mst_out;
             acc_mtp += t_mt.untilNow(io, .awake).toNanoseconds();
         }
-        dh.deinit();
+        if (use_spec and step_i + 1 == total_steps) {
+            dh_last = dh;
+        } else {
+            dh.deinit();
+        }
         pos_val += 1;
         if (step_i == T - 1) {
             const nt = argmaxSlice(last_logits);
@@ -537,9 +553,11 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
-    const gen_ns = t_gen.untilNow(io, .awake).toNanoseconds();
-    const tok_s = @as(f64, @floatFromInt(GEN)) / (@as(f64, @floatFromInt(gen_ns)) / 1e9);
-    log.info("decode {d} tokens: {any}  ({d:.2} tok/s)", .{ GEN, gen_tokens, tok_s });
+    if (!use_spec) {
+        const gen_ns = t_gen.untilNow(io, .awake).toNanoseconds();
+        const tok_s = @as(f64, @floatFromInt(GEN)) / (@as(f64, @floatFromInt(gen_ns)) / 1e9);
+        log.info("decode {d} tokens: {any}  ({d:.2} tok/s)", .{ GEN, gen_tokens, tok_s });
+    }
     const n: f64 = @floatFromInt(total_steps);
     log.info("per-token ms: embed+rope={d:.2} layers={d:.2} (hypercopy={d:.2} ple={d:.2} compute={d:.2}) head={d:.2}", .{
         @as(f64, @floatFromInt(acc_er)) / n / 1e6,
@@ -549,7 +567,241 @@ pub fn main(init: std.process.Init) !void {
         @as(f64, @floatFromInt(acc_layers - acc_hcopy - acc_ple)) / n / 1e6,
         @as(f64, @floatFromInt(acc_head)) / n / 1e6,
     });
-    if (use_mtp) {
+    // ---- Speculative decode: MTP draft + T=2 batched verify (WICK_SPEC=1) ----
+    // Each cycle: MTP drafts token p+1 from (emb(cand@p), residual(p-1)); one
+    // T=2 per-layer pass verifies [cand, draft] at positions p,p+1 (weights read
+    // once, 40 launches for 2 tokens). Accept -> commit both + bonus y2, keep
+    // st2; reject -> commit cand only, roll back to the st1 snapshot. MTP KV is
+    // kept in sync with committed positions (catch-up step on accept).
+    if (use_spec) {
+        const ids2: zml.Tensor = .init(.{2}, .i32);
+        const hyper2_g: zml.Tensor = .init(.{ 1, 2, hcH }, .f32);
+        const hyper2_q: zml.Tensor = .init(.{ 1, 2, hcH }, .f32);
+        const hyper2_p: zml.Tensor = .init(.{ 1, 2, hcH }, .f32);
+        const hyper2_h: zml.Tensor = .init(.{ 1, 2, hcH }, .f32);
+        const hyper2_r0: zml.Tensor = .init(.{ 1, 2, hcH }, .f32);
+        const hyper2_r1: zml.Tensor = .init(.{ 1, 2, hcH }, .f32);
+        const cos2a: zml.Tensor = .init(.{ 1, rot }, .f32);
+        const sin2a: zml.Tensor = .init(.{ 1, rot }, .f32);
+        const cos2b: zml.Tensor = .init(.{ 1, rot }, .f32);
+        const sin2b: zml.Tensor = .init(.{ 1, rot }, .f32);
+        const pos2_spec: zml.Tensor = .init(.{}, .i32);
+        const ple_emb2: zml.Tensor = .init(.{ 1, 2, cfg.hidden_size }, .f16);
+        var e2exe = try wick.jit(q4.Model.EmbedF(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.embed), ids2 }, .{});
+        defer e2exe.deinit();
+        var e2run = try e2exe.runner(alloc);
+        defer e2run.deinit(alloc);
+        var g2exe = try wick.jit(q4.Model.GdnStep2(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[0]), hyper2_g, wick.lower(st_spec.layers[0].linear) }, .{});
+        defer g2exe.deinit();
+        var g2run = try g2exe.runner(alloc);
+        defer g2run.deinit(alloc);
+        var q2exe = try wick.jit(q4.Model.QsaStep2(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[3]), hyper2_q, wick.lower(st_spec.layers[3].full), cos2a, sin2a, cos2b, sin2b, pos2_spec }, .{});
+        defer q2exe.deinit();
+        var q2run = try q2exe.runner(alloc);
+        defer q2run.deinit(alloc);
+        var p2exe = try wick.jit(q4.Model.PleStep2(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.ple.?), ple_emb2, hyper2_p, wick.lower(ple_st_spec) }, .{});
+        defer p2exe.deinit();
+        var p2run = try p2exe.runner(alloc);
+        defer p2run.deinit(alloc);
+        var h2exe = try wick.jit(q4.Model.HeadF(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.final_mix), wick.lower(loaded.spec.lm_head), hyper2_h }, .{});
+        defer h2exe.deinit();
+        var h2run = try h2exe.runner(alloc);
+        defer h2run.deinit(alloc);
+        var r0exe = try wick.jit(q4.Model.RowF(0).f).compile(alloc, io, platform, .{hyper2_r0}, .{});
+        defer r0exe.deinit();
+        var r0run = try r0exe.runner(alloc);
+        defer r0run.deinit(alloc);
+        var r1exe = try wick.jit(q4.Model.RowF(1).f).compile(alloc, io, platform, .{hyper2_r1}, .{});
+        defer r1exe.deinit();
+        var r1run = try r1exe.runner(alloc);
+        defer r1run.deinit(alloc);
+        log.info("compiled T=2 verify executables", .{});
+
+        const st1s = blankLayers(cfg);
+        defer std.heap.page_allocator.free(st1s);
+        const st2s = blankLayers(cfg);
+        defer std.heap.page_allocator.free(st2s);
+        var dh_prev = dh_last;
+        var cand = argmaxSlice(last_logits);
+        var ngen: usize = 0;
+        var cycles: usize = 0;
+        var accepted: usize = 0;
+        var acc_draft: i96 = 0;
+        var acc_verify: i96 = 0;
+        var acc_layers2: i96 = 0;
+        var acc_catch: i96 = 0;
+        const t_spec: std.Io.Timestamp = .now(io, .awake);
+        while (ngen < GEN) {
+            cycles += 1;
+            const p = pos_val;
+            const t_dr: std.Io.Timestamp = .now(io, .awake);
+            // 1) MTP draft of token p+1.
+            var mib = try idsBuf(io, platform, cand);
+            var memb: zml.Buffer = undefined;
+            errun.run(io, .{ wbufs.embed, mib }, .{&memb}, .{ .wait = true });
+            mib.deinit();
+            var mp_b = try zml.Buffer.scalar(io, platform, p, .i32);
+            var mc: zml.Buffer = undefined;
+            var ms: zml.Buffer = undefined;
+            rarun.run(io, .{mp_b}, .{ &mc, &ms }, .{ .wait = true });
+            var mlog: zml.Buffer = undefined;
+            var mhn: zml.Buffer = undefined;
+            var mst_out: BFull = undefined;
+            mrun.run(io, .{ mtp_wbufs, memb, dh_prev, mst, mc, ms, mp_b, wbufs.lm_head }, .{ &mlog, &mhn, &mst_out }, .{ .wait = true });
+            const msl = try mlog.toSliceAlloc(alloc, io);
+            const d1 = argmaxSlice(msl.bytes[0..row_bytes]);
+            msl.free(alloc);
+            mlog.deinit();
+            mhn.deinit();
+            memb.deinit();
+            mc.deinit();
+            ms.deinit();
+            mp_b.deinit();
+            deinitFull(&mst);
+            mst = mst_out;
+            dh_prev.deinit();
+            acc_draft += t_dr.untilNow(io, .awake).toNanoseconds();
+            const t_vf: std.Io.Timestamp = .now(io, .awake);
+            // 2) T=2 verify of [cand, d1] at positions p, p+1.
+            const ids2d = [2]i32{ cand, d1 };
+            var ib2 = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(.init(.{2}, .i32), std.mem.asBytes(&ids2d)));
+            var dh2: zml.Buffer = undefined;
+            e2run.run(io, .{ wbufs.embed, ib2 }, .{&dh2}, .{ .wait = true });
+            ib2.deinit();
+            var pa_b = try zml.Buffer.scalar(io, platform, p, .i32);
+            var pb_b = try zml.Buffer.scalar(io, platform, p + 1, .i32);
+            var ca: zml.Buffer = undefined;
+            var sa: zml.Buffer = undefined;
+            var cb: zml.Buffer = undefined;
+            var sb: zml.Buffer = undefined;
+            rarun.run(io, .{pa_b}, .{ &ca, &sa }, .{ .wait = true });
+            rarun.run(io, .{pb_b}, .{ &cb, &sb }, .{ .wait = true });
+            try hist.append(alloc, cand);
+            try hist.append(alloc, d1);
+            const emb_bytes = try gguf.pleEmbed(alloc, io, &files, loaded.ple_table.?, loaded.ple_meta.?, hist.items, @intCast(p), @intCast(p + 2));
+            defer alloc.free(emb_bytes);
+            var demb2 = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(.init(.{ 1, 2, cfg.hidden_size }, .f16), emb_bytes));
+            var ple1: BPle = undefined;
+            var ple2: BPle = undefined;
+            const t_l2: std.Io.Timestamp = .now(io, .awake);
+            for (loaded.spec.layers, 0..) |_, i| {
+                // PLE sits INSIDE the stack at ple_layer (after layer 0), exactly
+                // as in the T=1 loop — not before the whole layer pass.
+                if (has_ple and i == ple_layer) {
+                    var dple2: zml.Buffer = undefined;
+                    p2run.run(io, .{ ple_wbufs, demb2, dh2, ple_conv_b }, .{ &dple2, &ple1, &ple2 }, .{ .wait = true });
+                    demb2.deinit();
+                    dh2.deinit();
+                    dh2 = dple2;
+                }
+                var dout2: zml.Buffer = undefined;
+                if (cfg.isFullAttention(i)) {
+                    var s1: BFull = undefined;
+                    var s2: BFull = undefined;
+                    q2run.run(io, .{ wbufs.layers[i], dh2, st.layers[i].full, ca, sa, cb, sb, pa_b }, .{ &dout2, &s1, &s2 }, .{ .wait = true });
+                    st1s[i] = .{ .full = s1 };
+                    st2s[i] = .{ .full = s2 };
+                } else {
+                    var s1: BLinear = undefined;
+                    var s2: BLinear = undefined;
+                    g2run.run(io, .{ wbufs.layers[i], dh2, st.layers[i].linear }, .{ &dout2, &s1, &s2 }, .{ .wait = true });
+                    st1s[i] = .{ .linear = s1 };
+                    st2s[i] = .{ .linear = s2 };
+                }
+                dh2.deinit();
+                dh2 = dout2;
+            }
+            acc_layers2 += t_l2.untilNow(io, .awake).toNanoseconds();
+            var dlog2: zml.Buffer = undefined;
+            h2run.run(io, .{ wbufs.final_mix, wbufs.lm_head, dh2 }, .{&dlog2}, .{ .wait = true });
+            const sl2 = try dlog2.toSliceAlloc(alloc, io);
+            const y1 = argmaxSlice(sl2.bytes[0..row_bytes]);
+            const y2 = argmaxSlice(sl2.bytes[row_bytes .. 2 * row_bytes]);
+            sl2.free(alloc);
+            dlog2.deinit();
+            var row0: zml.Buffer = undefined;
+            r0run.run(io, .{dh2}, .{&row0}, .{ .wait = true });
+            acc_verify += t_vf.untilNow(io, .awake).toNanoseconds();
+            const ok = y1 == d1;
+            gen_tokens[ngen] = cand;
+            ngen += 1;
+            if (ok and ngen < GEN) {
+                gen_tokens[ngen] = d1;
+                ngen += 1;
+            }
+            if (ok) {
+                accepted += 1;
+                const t_ct: std.Io.Timestamp = .now(io, .awake);
+                var row1: zml.Buffer = undefined;
+                r1run.run(io, .{dh2}, .{&row1}, .{ .wait = true });
+                // MTP catch-up: process committed d1 at p+1 (h_prev = residual(p)).
+                var cib = try idsBuf(io, platform, d1);
+                var cemb: zml.Buffer = undefined;
+                errun.run(io, .{ wbufs.embed, cib }, .{&cemb}, .{ .wait = true });
+                cib.deinit();
+                var clog: zml.Buffer = undefined;
+                var chn: zml.Buffer = undefined;
+                var cst: BFull = undefined;
+                mrun.run(io, .{ mtp_wbufs, cemb, row0, mst, cb, sb, pb_b, wbufs.lm_head }, .{ &clog, &chn, &cst }, .{ .wait = true });
+                clog.deinit();
+                chn.deinit();
+                cemb.deinit();
+                deinitFull(&mst);
+                mst = cst;
+                row0.deinit();
+                dh_prev = row1;
+                cand = y2;
+                pos_val = p + 2;
+                for (st.layers, 0..) |*ls, i| {
+                    deinitLayer(ls);
+                    ls.* = st2s[i];
+                    deinitLayer(&st1s[i]);
+                }
+                ple_conv_b.deinit();
+                ple_conv_b = ple2.conv;
+                ple1.conv.deinit();
+                acc_catch += t_ct.untilNow(io, .awake).toNanoseconds();
+            } else {
+                dh_prev = row0;
+                cand = y1;
+                pos_val = p + 1;
+                for (st.layers, 0..) |*ls, i| {
+                    deinitLayer(ls);
+                    ls.* = st1s[i];
+                    deinitLayer(&st2s[i]);
+                }
+                ple_conv_b.deinit();
+                ple_conv_b = ple1.conv;
+                ple2.conv.deinit();
+                _ = hist.pop();
+            }
+            dh2.deinit();
+            ca.deinit();
+            sa.deinit();
+            cb.deinit();
+            sb.deinit();
+            pa_b.deinit();
+            pb_b.deinit();
+        }
+        const spec_ns = t_spec.untilNow(io, .awake).toNanoseconds();
+        const spec_tok_s = @as(f64, @floatFromInt(GEN)) / (@as(f64, @floatFromInt(spec_ns)) / 1e9);
+        log.info("spec decode {d} tokens: {any}  ({d:.2} tok/s, {d} cycles, {d}/{d} drafts accepted)", .{ GEN, gen_tokens, spec_tok_s, cycles, accepted, cycles });
+        const nc: f64 = @floatFromInt(cycles);
+        log.info("spec per-cycle ms: draft={d:.2} verify={d:.2} (layers2={d:.2}) catchup={d:.2}", .{
+            @as(f64, @floatFromInt(acc_draft)) / nc / 1e6,
+            @as(f64, @floatFromInt(acc_verify)) / nc / 1e6,
+            @as(f64, @floatFromInt(acc_layers2)) / nc / 1e6,
+            @as(f64, @floatFromInt(acc_catch)) / nc / 1e6,
+        });
+        const GREEDY32 = [GEN]i32{ 11751, 13, 561, 6511, 314, 17163, 369, 23327, 13, 561, 6511, 314, 9564, 369, 19241, 13, 561, 6511, 314, 14898, 369, 21047, 13, 561, 6511, 314, 279, 3516, 14634, 369, 6924, 13 };
+        if (!std.mem.eql(i32, &gen_tokens, &GREEDY32)) {
+            log.err("FAIL: spec stream diverged from greedy baseline", .{});
+            return error.WrongToken;
+        }
+        log.info("OK: spec stream == greedy baseline (T=2 verify numerically correct)", .{});
+        dh_prev.deinit();
+    }
+    if (use_mtp and !use_spec) {
         const pct = if (mtp_total > 0) 100.0 * @as(f64, @floatFromInt(mtp_accept)) / @as(f64, @floatFromInt(mtp_total)) else 0.0;
         log.info("MTP draft acceptance: {d}/{d} = {d:.1}%  (draft overhead {d:.2} ms/token)", .{ mtp_accept, mtp_total, pct, @as(f64, @floatFromInt(acc_mtp)) / n / 1e6 });
     }

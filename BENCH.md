@@ -235,13 +235,25 @@ eh_proj([enorm(emb(t+1)) ; hnorm(h_prev(t))]) per hc stream, own KV state,
 reuses main lm_head (semantics matched line-by-line vs ggml graph_mtp).
 `WICK_MTP=1` measures depth-1 draft acceptance against greedy:
 **30/32 = 93.8%**, generated stream bit-identical to baseline; draft overhead
-8.19 ms/token (measurement mode only — real speedup requires batched verify
-of a depth-k draft chain, in progress).
+8.19 ms/token (measurement mode only).
+
+**Speculative decode (`WICK_SPEC=1`)**: MTP drafts token p+1; one T=2 batched
+verify pass (true `step2` methods: M=2 gemms read each weight once, per-token
+causal KV snapshots, intermediate state st1 as the rejection rollback point)
+checks [candidate, draft]; accept commits both + bonus token, reject rolls
+back to st1; MTP KV kept in sync via a catch-up step on accept.
+**32-token stream bit-identical to the greedy baseline; 16/17 drafts accepted
+(94.1%); 18.76 tok/s vs 17.07 plain (1.10x).** Per-cycle: draft 7.5 ms, verify
+86.7 ms (layers 74.5 = ~50 shared-weight traffic + ~20 doubled expert
+traffic), catch-up 6.2 ms. Dead ends measured: unrolling two T=1 steps reads
+weights twice (layers 137 ms, 2.7x); applying PLE before the layer pass
+instead of inside it at ple_layer corrupts the second verify row.
 
 ```
 cd zml && ./bazel.sh build @wick//examples:qwen4_35b --@zml//platforms:rocm=true
 export LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib
 WICK_MTP=1 WICK_SKIP_PREFILL=1 ./bazel-bin/external/wick+/examples/qwen4_35b
+WICK_SPEC=1 WICK_SKIP_PREFILL=1 ./bazel-bin/external/wick+/examples/qwen4_35b
 ```
 
 ## Takeaways

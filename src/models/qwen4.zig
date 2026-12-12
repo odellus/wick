@@ -389,6 +389,69 @@ pub const GatedDeltaNet = struct {
         const out = dense(normed.reshape(.{ B, 1, value_dim }), self.out_proj);
         return .{ .out = out, .st = .{ .S = S, .conv = new_conv } };
     }
+
+    /// T=2 batched step: projections are M=2 gemms (each weight read once),
+    /// the conv window covers both tokens, and the delta-rule scan is unrolled
+    /// over the pair. st1 = state after token 0 only (speculative rollback).
+    pub fn step2(self: GatedDeltaNet, x: Tensor, st: LinearState, cfg: Config) struct { out: Tensor, st1: LinearState, st2: LinearState } {
+        const B = x.dim(0);
+        const nk = cfg.linear_num_key_heads;
+        const nv = cfg.linear_num_value_heads;
+        const dk = cfg.linear_key_head_dim;
+        const dv = cfg.linear_value_head_dim;
+        const key_dim = nk * dk;
+        const value_dim = nv * dv;
+        const conv_dim = 2 * key_dim + value_dim;
+        const K = cfg.linear_conv_kernel_dim;
+
+        const qkv2 = dense(x, self.in_proj_qkv); // [B,2,conv_dim]
+        const win = Tensor.concat(&.{ st.conv, qkv2 }, 1); // [B,K+1,conv_dim]
+        const cw = if (self.conv_w.dtype() != x.dtype()) self.conv_w.convert(x.dtype()) else self.conv_w;
+        const z2 = dense(x, self.in_proj_z).reshape(.{ B, 2, nv, dv });
+        const beta2 = dense(x, self.in_proj_b).sigmoid().reshape(.{ B, 2, nv });
+        const dtb = if (self.dt_bias.dtype() != x.dtype()) self.dt_bias.convert(x.dtype()) else self.dt_bias;
+        const alg = if (self.A_log.dtype() != x.dtype()) self.A_log.convert(x.dtype()) else self.A_log;
+        const g2 = dense(x, self.in_proj_a).add(dtb).softplus().mul(alg.exp()).neg().reshape(.{ B, 2, nv });
+
+        const reps = @divExact(nv, nk);
+        var S = st.S;
+        var S1: Tensor = undefined;
+        var norms: [2]Tensor = undefined;
+        var convs: [2]Tensor = undefined;
+        inline for (0..2) |t| {
+            var acc: ?Tensor = null;
+            for (0..@intCast(K)) |j| {
+                const wj = cw.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, conv_dim });
+                const term = win.slice1d(1, @intCast(t + j), 1).mul(wj);
+                acc = if (acc) |a| a.add(term) else term;
+            }
+            const qkv = acc.?.silu(); // [B,1,conv_dim]
+            const q = qkv.slice1d(2, 0, key_dim).reshape(.{ B, 1, nk, dk });
+            const k = qkv.slice1d(2, key_dim, key_dim).reshape(.{ B, 1, nk, dk });
+            const v = qkv.slice1d(2, 2 * key_dim, value_dim).reshape(.{ B, 1, nv, dv });
+            const qh = q.repeatTile(2, reps).l2norm(3, 1e-6);
+            const kh = k.repeatTile(2, reps).l2norm(3, 1e-6);
+            const qt = qh.reshape(.{ B, nv, dk, 1 });
+            const kt = kh.reshape(.{ B, nv, dk, 1 });
+            const vt = v.reshape(.{ B, nv, dv });
+            const bt = beta2.slice1d(1, t, 1).reshape(.{ B, nv, 1 });
+            const decay = g2.slice1d(1, t, 1).reshape(.{ B, nv }).exp().reshape(.{ B, nv, 1, 1 });
+            S = S.mul(decay);
+            const kv_mem = S.mul(kt).sumAxis(2).reshape(.{ B, nv, dv });
+            const delta = vt.sub(kv_mem).mul(bt);
+            S = S.add(kt.mul(delta.reshape(.{ B, nv, 1, dv })));
+            if (t == 0) S1 = S;
+            const ot = S.mul(qt).sumAxis(2).reshape(.{ B, nv, dv }).scale(1.0 / @sqrt(@as(f64, @floatFromInt(dv))));
+            norms[t] = rmsNormGated(ot, self.norm_w, z2.slice1d(1, t, 1).reshape(.{ B, nv, dv }), cfg.rms_norm_eps).reshape(.{ B, 1, value_dim });
+            convs[t] = win.slice1d(1, t + 1, K - 1);
+        }
+        const out = dense(Tensor.concat(&norms, 1), self.out_proj);
+        return .{
+            .out = out,
+            .st1 = .{ .S = S1, .conv = convs[0] },
+            .st2 = .{ .S = S, .conv = convs[1] },
+        };
+    }
 };
 
 // ---- Qwen Sparse Attention ----
@@ -638,6 +701,67 @@ pub const QSA = struct {
         const o = dense(out.mul(gate.sigmoid()), self.o_proj);
         return .{ .out = o, .st = .{ .K = K_new, .V = V_new, .kgr = ir.kgr, .psum = ir.psum } };
     }
+
+    /// T=2 batched step: q/k/v/o projections are M=2 gemms (weights once);
+    /// each token attends to its OWN causal KV snapshot (token 0 must not see
+    /// token 1's key). cos2/sin2 are [2,rot] per-token tables. st1 = after
+    /// token 0 only (speculative rollback point).
+    pub fn step2(self: QSA, x: Tensor, cos2: Tensor, sin2: Tensor, st: FullState, pos: Tensor, cfg: Config) struct { out: Tensor, st1: FullState, st2: FullState } {
+        const B = x.dim(0);
+        const heads = cfg.num_attention_heads;
+        const kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+        const rot = cfg.rotaryDim();
+        const eps = cfg.rms_norm_eps;
+        const L = st.K.dim(2);
+
+        const qg = dense(x, self.q_proj).reshape(.{ B, 2, heads, 2 * hd });
+        const q = qg.slice1d(3, 0, hd);
+        const gate = qg.slice1d(3, hd, hd).reshape(.{ B, 2, heads * hd });
+        const qn = rmsNorm(q, self.q_norm_w, eps).transpose(.{ 0, 2, 1, 3 }); // [B,heads,2,hd]
+        const kn = rmsNorm(dense(x, self.k_proj).reshape(.{ B, 2, kv, hd }), self.k_norm_w, eps).transpose(.{ 0, 2, 1, 3 });
+        const vv = dense(x, self.v_proj).reshape(.{ B, 2, kv, hd }).transpose(.{ 0, 2, 1, 3 });
+        const cos4 = cos2.reshape(.{ 1, 1, 2, rot });
+        const sin4 = sin2.reshape(.{ 1, 1, 2, rot });
+        const qr = rope(qn, cos4, sin4, rot);
+        const kr = rope(kn, cos4, sin4, rot);
+
+        const pos2 = pos.add(Tensor.scalar(1, .i32));
+        const K1 = writeRow(st.K, kr.slice1d(2, 0, 1), pos);
+        const V1 = writeRow(st.V, vv.slice1d(2, 0, 1), pos);
+        const K2 = writeRow(K1, kr.slice1d(2, 1, 1), pos2);
+        const V2 = writeRow(V1, vv.slice1d(2, 1, 1), pos2);
+
+        const ir1 = self.indexer.step(x.slice1d(1, 0, 1), cos2.slice1d(0, 0, 1), sin2.slice1d(0, 0, 1), st.kgr, st.psum, pos, cfg);
+        const ir2 = self.indexer.step(x.slice1d(1, 1, 1), cos2.slice1d(0, 1, 1), sin2.slice1d(0, 1, 1), ir1.kgr, ir1.psum, pos2, cfg);
+
+        const rep = @divExact(heads, kv);
+        const kvpos = Tensor.iota(.init(.{L}, .i32), 0).reshape(.{ 1, 1, 1, L });
+        var att_outs: [2]Tensor = undefined;
+        inline for (0..2) |t| {
+            const ir = if (t == 0) ir1 else ir2;
+            const Kt = if (t == 0) K1 else K2;
+            const Vt = if (t == 0) V1 else V2;
+            const S = ir.idx.dim(2);
+            const member = ir.idx.reshape(.{ B, 1, S, 1 }).cmp(kvpos, .EQ);
+            const allowed = member.convert(.i32).sumAxis(2).reshape(.{ B, 1, L }).cmp(Tensor.scalar(0, .i32), .GT);
+            const zero_f = Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, 1, 1, L }, .f32));
+            const neginf = Tensor.scalar(-1e9, .f32).broadcastTo(.init(.{ B, 1, 1, L }, .f32));
+            const mask_add = Tensor.select(allowed.reshape(.{ B, 1, 1, L }), zero_f, neginf);
+            const kr2 = Kt.repeatInterleave(1, rep);
+            const vv2 = Vt.repeatInterleave(1, rep);
+            const qt = qr.slice1d(2, t, 1); // [B,heads,1,hd]
+            const att = bmmNd(qt, kr2.transpose(.{ 0, 1, 3, 2 })).scale(1.0 / @sqrt(@as(f64, @floatFromInt(hd)))).add(mask_add).softmax(3);
+            att_outs[t] = bmmNd(att, vv2).transpose(.{ 0, 2, 1, 3 }).reshape(.{ B, 1, heads * hd });
+        }
+        const out2 = Tensor.concat(&att_outs, 1); // [B,2,heads*hd]
+        const o = dense(out2.mul(gate.sigmoid()), self.o_proj);
+        return .{
+            .out = o,
+            .st1 = .{ .K = K1, .V = V1, .kgr = ir1.kgr, .psum = ir1.psum },
+            .st2 = .{ .K = K2, .V = V2, .kgr = ir2.kgr, .psum = ir2.psum },
+        };
+    }
 };
 
 // ---- Mixture of Experts ----
@@ -708,6 +832,35 @@ pub const MoE = struct {
         const sho = dense(sh, self.shared_down);
         const sg = dense(flat, self.shared_gate_w).sigmoid();
         return routed.add(sho.mul(sg)).reshape(.{ 1, 1, H });
+    }
+
+    /// T=2 batched step: router/shared experts are M=2 gemms; the routed
+    /// experts gather T*k distinct expert matrices and bmm over them, then
+    /// reduce per token. Weights read once for the pair.
+    pub fn step2(self: MoE, x: Tensor, cfg: Config) Tensor {
+        const H = cfg.hidden_size;
+        const E = cfg.num_experts;
+        const I = cfg.moe_intermediate_size;
+        const k: i64 = @intCast(cfg.num_experts_per_tok);
+        const T = x.dim(1);
+        const Tk = T * k;
+        const flat = x.reshape(.{ T, H });
+        const probs = dense(flat, self.router_w).softmax(1);
+        const tk = probs.topk(@intCast(k));
+        var w = tk.values; // [T,k]
+        if (cfg.norm_topk_prob) w = w.div(w.sumAxis(1).broadcastTo(w.shape()));
+        const idx = tk.indices.reshape(.{Tk}); // [T*k] i32
+        const gu = self.gate_up.reshape(.{ E, H * 2 * I }).gatherRows(idx).reshape(.{ Tk, H, 2 * I });
+        const dn = self.down.reshape(.{ E, I * H }).gatherRows(idx).reshape(.{ Tk, I, H });
+        const xe = flat.reshape(.{ T, 1, 1, H }).broadcastTo(.init(.{ T, k, 1, H }, x.dtype())).reshape(.{ Tk, 1, H });
+        const g = bmmNd(xe, gu); // [Tk,1,2I]
+        const act = g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
+        const eo = bmmNd(act, dn); // [Tk,1,H]
+        const routed = eo.mul(w.reshape(.{ Tk, 1, 1 })).reshape(.{ T, k, H }).sumAxis(1).reshape(.{ T, H });
+        const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
+        const sho = dense(sh, self.shared_down);
+        const sg = dense(flat, self.shared_gate_w).sigmoid();
+        return routed.add(sho.mul(sg)).reshape(.{ 1, T, H });
     }
 };
 
@@ -820,6 +973,35 @@ pub const Ple = struct {
         const conv_out = acc.?.silu();
         const new_conv = padded.slice1d(1, 1, hist);
         return .{ .out = hidden.add(p.gated).add(conv_out), .st = .{ .conv = new_conv } };
+    }
+
+    /// T=2 batched step: prep + dilated causal conv are T-generic; the two
+    /// conv-history snapshots (after token 0 / after token 1) are slices of
+    /// the padded window.
+    pub fn step2(self: Ple, emb: Tensor, hidden: Tensor, st: State, cfg: Config) struct { out: Tensor, st1: State, st2: State } {
+        const p = self.prep(emb, hidden, cfg);
+        const K = cfg.ple_conv_kernel;
+        const dil = cfg.ple_ngram_size;
+        const hist = (K - 1) * dil;
+        const C = p.normed.dim(2);
+        // History-aware dilated causal conv over the pair (NOT zero-padded:
+        // the left context comes from st.conv, exactly as in the T=1 step).
+        const padded = Tensor.concat(&.{ st.conv, p.normed }, 1); // [1,hist+2,C]
+        const wg = if (self.conv_w.dtype() != p.normed.dtype()) self.conv_w.convert(p.normed.dtype()) else self.conv_w;
+        var acc: ?Tensor = null;
+        for (0..@intCast(K)) |j| {
+            const start = hist - (K - 1 - @as(i64, @intCast(j))) * dil;
+            const win = padded.slice1d(1, start, 2); // [1,2,C]
+            const wj = wg.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, C });
+            const term = win.mul(wj);
+            acc = if (acc) |a| a.add(term) else term;
+        }
+        const conv = acc.?.silu();
+        return .{
+            .out = hidden.add(p.gated).add(conv),
+            .st1 = .{ .conv = padded.slice1d(1, 1, hist) },
+            .st2 = .{ .conv = padded.slice1d(1, 2, hist) },
+        };
     }
 };
 
@@ -984,6 +1166,52 @@ pub const Model = struct {
             pub fn f(ple: Ple, emb: Tensor, hyper: Tensor, st: Ple.State) struct { hyper: Tensor, st: Ple.State } {
                 const r = ple.step(emb, hyper, st, cfg);
                 return .{ .hyper = r.out, .st = r.st };
+            }
+        };
+    }
+    /// T=2 verify step: batched pair forward in ONE per-layer exe (M=2 gemms,
+    /// each weight read once, one launch for 2 tokens). Returns the
+    /// intermediate state st1 (after token 0 only — the rollback point when
+    /// the draft is rejected) and final st2.
+    pub fn GdnStep2(comptime cfg: Config) type {
+        return struct {
+            pub fn f(layer: Layer, hyper: Tensor, st: LinearState) struct { hyper: Tensor, st1: LinearState, st2: LinearState } {
+                const a = layer.attn_hc.forward(hyper, cfg);
+                const r = layer.mixer.linear.step2(a.mixed, st, cfg);
+                const h = inject(a.hyper, r.out, a.inject, cfg);
+                const m = layer.mlp_hc.forward(h, cfg);
+                const o = inject(m.hyper, layer.moe.step2(m.mixed, cfg), m.inject, cfg);
+                return .{ .hyper = o, .st1 = r.st1, .st2 = r.st2 };
+            }
+        };
+    }
+    pub fn QsaStep2(comptime cfg: Config) type {
+        return struct {
+            pub fn f(layer: Layer, hyper: Tensor, st: FullState, cos_a: Tensor, sin_a: Tensor, cos_b: Tensor, sin_b: Tensor, pos: Tensor) struct { hyper: Tensor, st1: FullState, st2: FullState } {
+                const a = layer.attn_hc.forward(hyper, cfg);
+                const cos2 = Tensor.concat(&.{ cos_a, cos_b }, 0);
+                const sin2 = Tensor.concat(&.{ sin_a, sin_b }, 0);
+                const r = layer.mixer.full.step2(a.mixed, cos2, sin2, st, pos, cfg);
+                const h = inject(a.hyper, r.out, a.inject, cfg);
+                const m = layer.mlp_hc.forward(h, cfg);
+                const o = inject(m.hyper, layer.moe.step2(m.mixed, cfg), m.inject, cfg);
+                return .{ .hyper = o, .st1 = r.st1, .st2 = r.st2 };
+            }
+        };
+    }
+    pub fn PleStep2(comptime cfg: Config) type {
+        return struct {
+            pub fn f(ple: Ple, emb: Tensor, hyper: Tensor, st: Ple.State) struct { hyper: Tensor, st1: Ple.State, st2: Ple.State } {
+                const r = ple.step2(emb, hyper, st, cfg);
+                return .{ .hyper = r.out, .st1 = r.st1, .st2 = r.st2 };
+            }
+        };
+    }
+    /// Slice one token row out of a [1,2,hc*H] verify residual (MTP h_prev).
+    pub fn RowF(comptime row: i64) type {
+        return struct {
+            pub fn f(hyper: Tensor) Tensor {
+                return hyper.slice1d(1, row, 1);
             }
         };
     }
