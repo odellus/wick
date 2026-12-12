@@ -11,9 +11,9 @@ const Shape = zml.Shape;
 pub const std_options: std.Options = .{ .log_level = .info };
 const log = std.log.scoped(.q4k_gemm);
 
-const M: i64 = 128;
-const N: i64 = 256;
-const K: i64 = 512;
+const M: i64 = 64;
+const N: i64 = 2048;
+const K: i64 = 2048;
 
 pub const Q4kGemm = struct {
     pub const Cfg = struct { BM: i32 = 64, BN: i32 = 64, BK: i32 = 64, M: i32 = M, N: i32 = N, K: i32 = K };
@@ -90,6 +90,11 @@ fn forward(x: Tensor, q: Tensor, s: Tensor, m: Tensor) Tensor {
     ).y;
 }
 
+
+fn mm16(x: Tensor, w: Tensor) Tensor {
+    return x.dot(w, .k);
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
@@ -144,7 +149,7 @@ pub fn main(init: std.process.Init) !void {
         ref[i * N + n] = acc;
     };
 
-    const xs: Tensor = .init(.{ M, K }, .bf16);
+    const xs: Tensor = .init(.{ .m = M, .k = K }, .bf16);
     const qs: Tensor = .init(.{ N, K / 2 }, .i8);
     const ss: Tensor = .init(.{ N, K / 32 }, .f16);
     const ms: Tensor = .init(.{ N, K / 32 }, .f16);
@@ -174,5 +179,35 @@ pub fn main(init: std.process.Init) !void {
     const frac = @as(f64, @floatFromInt(close)) / @as(f64, @floatFromInt(M * N));
     log.info("q4k_gemm: max_abs={d:.5} close_frac={d:.4}", .{ max_abs, frac });
     if (frac < 0.999) return error.Q4kMismatch;
+
+    // ---- bandwidth benchmark: affine-int4 kernel vs bf16 matmul, warm ----
+    const ITERS: usize = 200;
+    for (0..10) |_| runner.run(io, .{ xb, qb, sb, mb }, .{&yb}, .{ .wait = true });
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    for (0..ITERS) |_| runner.run(io, .{ xb, qb, sb, mb }, .{&yb}, .{ .wait = true });
+    const aff_ns: f64 = @floatFromInt(t0.untilNow(io, .awake).toNanoseconds());
+    const aff_ms = aff_ns / 1e6 / @as(f64, @floatFromInt(ITERS));
+    const aff_bytes: f64 = @as(f64, @floatFromInt(N * K)) * 0.625;
+    log.info("affine-int4: {d:.4} ms/iter  weight-read {d:.1} GB/s", .{ aff_ms, aff_bytes / (aff_ms / 1e3) / 1e9 });
+
+    const wf: Tensor = .init(.{ .n = N, .k = K }, .bf16);
+    var mexe = try platform.compileFn(allocator, io, mm16, .{ xs, wf }, .{});
+    defer mexe.deinit();
+    const Wdb = try allocator.alloc(zml.floats.BFloat16, N * K);
+    defer allocator.free(Wdb);
+    for (Wdb, 0..) |*v, i| v.* = .fromF32(Wd[i]);
+    var wbuf = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(wf.shape(), std.mem.sliceAsBytes(Wdb)));
+    defer wbuf.deinit();
+    var mrunner = try mexe.runner(allocator);
+    defer mrunner.deinit(allocator);
+    var ym: zml.Buffer = undefined;
+    for (0..10) |_| mrunner.run(io, .{ xb, wbuf }, .{&ym}, .{ .wait = true });
+    const t1 = std.Io.Timestamp.now(io, .awake);
+    for (0..ITERS) |_| mrunner.run(io, .{ xb, wbuf }, .{&ym}, .{ .wait = true });
+    const mm_ns: f64 = @floatFromInt(t1.untilNow(io, .awake).toNanoseconds());
+    const mm_ms = mm_ns / 1e6 / @as(f64, @floatFromInt(ITERS));
+    const mm_bytes: f64 = @as(f64, @floatFromInt(N * K)) * 2.0;
+    log.info("bf16 matmul: {d:.4} ms/iter  weight-read {d:.1} GB/s", .{ mm_ms, mm_bytes / (mm_ms / 1e3) / 1e9 });
+    log.info("affine speedup vs bf16: {d:.2}x", .{mm_ms / aff_ms});
     log.info("AFFINE-INT4 TRITON GEMM ON GFX1151: PASS", .{});
 }

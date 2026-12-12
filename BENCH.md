@@ -674,5 +674,22 @@ Config constants** (whole-tile probe, no masks). Also: packed bytes load as `.i8
 (sign-extended) — mask `.bitAnd(0xff)` before nibble extraction; each exe arg leaf
 needs a DISTINCT spec tensor.
 
+**Bandwidth benchmark (warm, 200 iters, ROCm gfx1151):**
+
+| shape (M,N,K) | affine ms | affine GB/s | bf16 ms | bf16 GB/s | speedup |
+|---|---|---|---|---|---|
+| 64,2048,2048 (32 CTAs) | 0.230 | 11.4 | 0.382 | 22.0 | **1.66x** |
+| 64,8192,2048 (128 CTAs) | 0.501 | 20.9 | 0.379 | 88.5 | 0.76x |
+
+Honest read: the first-cut kernel (BM=BN=BK=64, num_warps=4, num_stages=2, no L2
+swizzle / split-K) is correct and beats bf16 at the small underutilized shape
+(both far below the 256 GB/s hardware peak — occupancy-bound). At the larger
+shape XLA's tuned bf16 gemm reaches 88 GB/s and the naive kernel lags (dequant
+overhead + untuned tiling). **The bandwidth lever is real but must be earned by
+kernel tuning + decode (M=1) masking** — packed weights only win when the read
+dominates and the kernel saturates. Next: tune tiles/warps/stages + group-M
+swizzle, add M-masking for decode, then integrate into the grouped MoE / dense.
+
+
 
 
