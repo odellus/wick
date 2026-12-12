@@ -866,3 +866,25 @@ coarse/per-channel scales (not our per-32 affine Q4_K/Q5_K/Q6_K).
 
 
 
+
+## 22. Full MoE expert block on real weights — affine gate_up end-to-end (11.9)
+
+User challenge: "have you actually tried the q4 model weights on anything?" —
+honest answer at the time: affine ran ONE projection (gate_up) on random
+activations, never the full expert path, never generation. Extended
+`examples/q4k_moe_layer.zig` to the FULL expert block on real blk.8 weights:
+gate_up (affine-int4 vs f16) -> silu*mul -> down (Q5_K dequant f16, identical
+in both paths). Tolerance gate rel_RMS < 0.01 replaces bit-exact for the
+quantized path (quant noise accumulates over layers; argmax flips are expected,
+not bugs).
+
+| stage | rel_RMS affine vs f16 | max_abs |
+|---|---|---|
+| gate_up only | 0.000895 | 0.00244 |
+| full block (gate_up+silu*mul+down) | 0.001294 | 0.00073 |
+
+Timing (E256, cap32, H2048, I512): gate_up affine 3.935ms vs f16 5.694ms
+(1.45x); full block affine 7.670ms vs f16 9.040ms (1.18x — the f16 down
+projection is shared by both paths and dilutes the gate_up win). Error grows
+~1.4x through the nonlinearity+down but stays 8x under the gate. PASS.
+
