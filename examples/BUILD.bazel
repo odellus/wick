@@ -89,6 +89,28 @@ zig_binary(
 )
 
 zig_binary(
+    name = "i8_dot_probe",
+    main = "i8_dot_probe.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:wick",
+        "@zml//bazel",
+        "@zml//zml",
+    ],
+)
+
+zig_binary(
+    name = "q4k_moe_i8",
+    main = "q4k_moe_i8.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:wick",
+        "@zml//bazel",
+        "@zml//zml",
+    ],
+)
+
+zig_binary(
     name = "q4k_moe_probe",
     main = "q4k_moe_probe.zig",
     visibility = ["//visibility:public"],

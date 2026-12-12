@@ -814,6 +814,55 @@ The custom ZML quantized MoE path is now consumed by Wick on real weights. cap=3
 the bandwidth win is 1.40x. Down experts (Q5_K/Q6_K) still f16; full MoE.grouped
 swap + decode path are the remaining integration.
 
+## 21. Sprint 11.8 kernel R&D — integer-WMMA (inkspren PR#2) measured verdict
+
+User chose option (b) further kernel R&D and pointed at
+https://github.com/orual/inkspren/pull/2 (gfx1151 Strix Halo support, native
+gfx11 WMMA). Read the code: `gpu_compat.h` (gfx11 replicated-fragment WMMA
+primitives), `routed_q4.hip` (Q4_K MoE gate/up), `routed_q8.h` (Q8 activation
+quantizer). The technique: quantize activations to int8 per group-of-32 (scale
+`d` + integer sum `qsum`), unpack Q4 nibbles to u8 with shift/and only (no
+per-element float dequant), i8xi8->i32 WMMA dot per 32-group, then apply the
+affine min analytically in the f32 accumulator: `y += dx*(sc*dot - mn*qsum)`.
+
+Ported to ZML Triton on gfx1151 (`examples/q4k_moe_i8.zig`, `i8_dot_probe.zig`).
+**i8 WMMA is real and correct here**: the AMD backend (`AccelerateAMDMatmul.cpp`)
+lists `{i8,i8,i32}` as a cost-0 WMMA candidate, RDNA3 -> wmmaVersion=1. Measured
+isolation (E256/M16/N1024/K2048, weight-read GB/s at 0.625 B/wt unless noted):
+
+| variant | ms/iter | GB/s |
+|---|---|---|
+| pure i8 dot, BK=128, unpacked i8 (1 B/wt), no correction | 4.08 | 131.5 (1 B/wt) |
+| packed nibbles, per-32-group dots, NO affine correction | 5.47 | 61.3 |
+| packed nibbles, per-32-group dots, WITH affine correction | 9.33 | 36.0 |
+| **affine-f16 dequant + BK=128 f16 dot (existing §19/20)** | 3.63 | 92.6 |
+| XLA f16 bmm (2 B/wt) | 5.48 | 195.9 |
+
+i8 kernel parity vs Q8-dequant f32 ref: close_frac 1.0000, rel_RMS 0.000210;
+Q8 activation noise vs true f32 ref: rel_RMS 0.003806.
+
+**VERDICT: the integer-WMMA path does NOT beat the affine-f16 path for Q4_K
+gate_up at MoE shapes — it is ~2.6x SLOWER.** Two compounding structural reasons:
+1. Q4_K's per-32 scales force per-32-group K=32 dots (4 small dots per BK=128
+   tile) which utilize WMMA worse than the affine-f16 path's single BK=128 f16
+   dot. Even with NO correction the packed per-group i8 structure is 61 GB/s vs
+   affine-f16's 92.6.
+2. The affine min requires a per-group f32 correction (~5 ops/output/group,
+   `dx*(sc*dot-mn*qsum)`), which is VALU-bound and adds ~71% time (5.47->9.33ms).
+   The i8 dot itself is nearly free (131 GB/s raw); the correction dominates.
+
+The affine-f16 path wins precisely because it folds the per-group scales into a
+cheap per-weight packed-f16 dequant (1 instr/wt) and then does ONE big dot; the
+i8 path keeps weights integral to use i8-WMMA, which forces the costly per-group
+correction. inkspren PR#2 is a *support* PR (gfx12->gfx11 port), not a speed claim;
+its hand-scheduled HIP + LDS staging may hide the correction VALU better than
+Triton, but the structural per-group cost remains. **The ~105 GB/s affine ceiling
+is confirmed from a second angle; i8-WMMA does not break it without quality loss.**
+The one regime i8-WMMA genuinely wins is raw i8 GEMM (131 GB/s, 1.34x vs XLA f16
+in time) — applicable only to weights already stored as symmetric int8 with
+coarse/per-channel scales (not our per-32 affine Q4_K/Q5_K/Q6_K).
+
+
 
 
 

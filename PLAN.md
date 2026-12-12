@@ -5,7 +5,7 @@
 
 Build/test gate (local): `cd zml && ./bazel.sh build @wick//:wick @wick//examples:linreg @wick//examples:mlp && ./bazel.sh test @wick//:test --test_output=errors`
 Remote: coast-after-3 = thomas-wood@192.168.1.175 (AMD gfx1151, 124GB, ROCm 7.1.1, no sudo ever; PATH needs $HOME/.local/bin:$HOME/.cargo/bin).
-Current trajectory: 8.1 → 8.2 → 8.3 → 8.4 → 8.5 → 8.6 → 8.7 → 8.8 → 8.9 (8.10 continuous). Sprint 11 (active): 11.1 → 11.7, see Phase 11.
+Current trajectory: 8.1 → 8.2 → 8.3 → 8.4 → 8.5 → 8.6 → 8.7 → 8.8 → 8.9 (8.10 continuous). Sprint 11 (active): 11.1 → 11.8, see Phase 11.
 
 Reference ground truth: HF `Qwen/Qwen4-35B-A3B` config.json + transformers `modeling_qwen4_moe.py` (saved /tmp/modeling_qwen4_moe.py; re-fetch from transformers main if lost). Key facts: 40 layers = 10×(3×GatedDeltaNet→MoE + 1×QSA→MoE); hidden 2048; GDN 16 QK heads/32 V heads dim 128, conv k=4, beta=sigmoid(b), g=-exp(A_log)·softplus(a+dt_bias), qk-l2norm, q/√128, RMSNormGated(sigmoid z); QSA 16 Q/2 KV heads dim 256, partial RoPE 64 theta 1e7, q/k per-head RMSNorm(1+w), sigmoid output gate from doubled q_proj; indexer 4Q/1K heads dim 128, compress ratio 4 (mean→norm→rope at group start), scores=relu(qk).sum(heads)/√128, budget 2048 tokens=512 groups causal-complete-only + tail; MoE 256 experts top-8 softmax-normalized + shared expert 512 sigmoid-gated, expert SwiGLU inter 512; hyper-connections hc_count=4 lowrank 256: group-RMSNorm → mix=sigmoid(up(silu(down/4))) mean over branches, inject=2·sigmoid(W·normed/4), residual = hyper_input + block_out⊗inject; embeds repeated ×4 at entry, final mixer (no inject) → lm_head 248320.
 
@@ -98,4 +98,20 @@ Remaining engineering (full MoE.grouped model-path swap + down Q5_K/Q6_K loader 
 decode path + server gates) is tractable but cannot meet the stated numeric
 criteria without the decisions above. Blocked pending user direction on (a/b/c)
 and the quality-gate criterion.
+
+### Sprint 11.8 — kernel R&D option (b) executed (user chose b, pointed at inkspren PR#2)
+
+Read https://github.com/orual/inkspren/pull/2 (gfx1151 native gfx11 WMMA). Ported
+its integer-WMMA quantized-GEMM technique to ZML Triton (examples/q4k_moe_i8.zig,
+i8_dot_probe.zig). MEASURED VERDICT (BENCH §21): i8-WMMA works and is correct on
+gfx1151 (raw i8 dot 131 GB/s, 1.34x vs XLA f16 in time), but for Q4_K gate_up the
+per-32-group affine path is ~2.6x SLOWER than the existing affine-f16 kernel
+(36 vs 92.6 GB/s). Structural: per-32 K=32 dots utilize WMMA worse than one
+BK=128 f16 dot, and the affine-min f32 correction (dx*(sc*dot-mn*qsum)) is
+VALU-bound. The ~105 GB/s affine ceiling is confirmed from a second angle;
+i8-WMMA does not break it without quality loss. affine-f16 (1.4-2.2x, already
+integrated) remains the best quality-preserving lever. The prefill>=600 wall and
+the GREEDY32-bit-exact-vs-quant-noise gate criterion still need the user's (a/c)
+quality/target decision; option (b) via this technique is now measured-exhausted.
+
 
