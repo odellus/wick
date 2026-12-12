@@ -773,6 +773,30 @@ split-K / async-copy tuning is the path toward the full 3.2x bandwidth ratio.
 Committed config BN16/BK512/w4/s3. This is the decode half of the quantization
 lever; prefill (M=cap=32) uses the tiled GEMM (§16, ~1.2x).
 
+## 19. Sprint 11.5 kernel — batched affine-int4 expert GEMM (grouped MoE)
+
+`examples/q4k_moe_probe.zig`: the tiled dequant-GEMM (§16) extended with an
+expert axis — 3-D grid (M-tile, N-tile, expert), each expert's packed weight
+read once. Mirrors MoE.grouped gate_up bmm: y[E,M,N] = x[E,M,K] @ dequant(W)[E,K,N].
+Expert base pointers offset by pid_e * stride (pointer arithmetic, not scalar
+args). f16-throughout, M-masked, BM16/BN64/BK128/w4/s3.
+
+Sweep (M=16, N=1024=2I, K=2048=H, warm 100 iters, vs f16 XLA bmm):
+
+| E | affine ms | GB/s | f16 bmm ms | f16 GB/s | speedup |
+|---|---|---|---|---|---|
+| 32 | 0.649 | 64.7 | 0.993 | 135.2 | 1.53x |
+| 128 | 1.577 | 106.4 | 3.619 | 148.4 | 2.29x |
+| 256 | 3.206 | 104.7 | 5.480 | 195.9 | **1.71x** |
+
+**Result: 1.71x at the real E=256 gate_up shape, close_frac 1.0000.** More
+experts = more CTAs = better bandwidth saturation (E32 65 -> E128 106 GB/s).
+At E=256 XLA's f16 bmm itself saturates (196 GB/s near the 256 peak), so the
+affine kernel's ~105 GB/s dequant-VALU cap limits the win to 1.71x (vs 2.29x at
+E128 where f16 only reached 148). BK256 hurts the dot kernel (LDS/register
+pressure, unlike the GEMV §18). This is the gate_up half of the MoE expert
+traffic; down experts are Q5_K/Q6_K (need their own loader). Committed E=256.
+
 
 
 
