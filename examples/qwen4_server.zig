@@ -1094,11 +1094,77 @@ pub fn main(init: std.process.Init) !void {
                 return error.WrongToken;
             }
             log.info("OK: affine grouped prefill within tolerance (>=75% token match)", .{});
+
         } else if (!std.mem.eql(i32, listA.items, listB.items)) {
             log.err("FAIL: chunked prefill stream {any} != T=1 {any}", .{ listA.items, listB.items });
             return error.WrongToken;
         } else {
             log.info("OK: chunked prefill == T=1 prefill (300-token prompt, 16-token stream)", .{});
+        }
+        // Diverse-prompt quality probe (both modes): non-repetitive content
+        // stresses expert routing. Greedy streams are chaotic, so we log the
+        // first token + top logit (direct prefill readout) and both decoded
+        // continuations; full-stream match is informational. In affine mode
+        // the reference is f16 GROUPED (same capacity-drop), measured below.
+        const aff_mode = init.environ_map.get("WICK_AFFINE") != null;
+        const mode_tag: []const u8 = if (aff_mode) "affine" else "f16";
+        const diverse = "The quick brown fox jumps over the lazy dog. In physics, the speed of light in vacuum is approximately 299792 kilometers per second. The theory of general relativity, published by Albert Einstein in 1915, describes gravity as the curvature of spacetime caused by mass and energy. Water boils at 100 degrees Celsius at standard atmospheric pressure, and freezes at 0 degrees. The mitochondrion is often called the powerhouse of the cell because it generates most of the chemical energy needed to power the cell's biochemical reactions. Shakespeare wrote Hamlet, Macbeth, and King Lear during the early seventeenth century. The Pacific Ocean is the largest and deepest ocean on Earth, covering more area than all of the landmasses combined. Photosynthesis converts carbon dioxide and water into glucose and oxygen using sunlight. The French Revolution began in 1789 and reshaped the political landscape of Europe. A prime number is a natural number greater than 1 that has no positive divisors other than 1 and itself. The periodic table organizes chemical elements by atomic number, with rows called periods and columns called groups. Mount Everest, at 8849 meters above sea level, is the highest mountain on Earth, located in the Himalayas on the border between Nepal and China. The human brain contains roughly 86 billion neurons, each forming thousands of synaptic connections with other cells.";
+        const div_ids = try tk.encodeAlloc(diverse);
+        defer alloc.free(div_ids);
+        if (div_ids.len < 256 or div_ids.len + 2 > MAXLEN) {
+            log.err("diverse prompt length {d} outside [256, {d}]", .{ div_ids.len, MAXLEN - 2 });
+            return error.BadPrompt;
+        }
+        const div_toks = try alloc.alloc(i32, div_ids.len);
+        defer alloc.free(div_toks);
+        for (div_ids, 0..) |id, j| div_toks[j] = @intCast(id);
+        var listC: std.ArrayList(i32) = .empty;
+        defer listC.deinit(alloc);
+        var ctxC = CollectCtx{ .list = &listC, .alloc = alloc };
+        try eng.reset();
+        try eng.prefill(div_toks);
+        const top_a = argmaxSlice(eng.last_logits);
+        const lv_a = std.mem.bytesAsSlice(f32, eng.last_logits)[@intCast(top_a)];
+        try eng.specGenerate(16, TokenSink{ .ctx = &ctxC, .emit = CollectCtx.emit });
+        var listD: std.ArrayList(i32) = .empty;
+        defer listD.deinit(alloc);
+        var ctxD = CollectCtx{ .list = &listD, .alloc = alloc };
+        try eng.reset();
+        try eng.prefillT1(div_toks);
+        const top_b = argmaxSlice(eng.last_logits);
+        const lv_b = std.mem.bytesAsSlice(f32, eng.last_logits)[@intCast(top_b)];
+        try eng.specGenerate(16, TokenSink{ .ctx = &ctxD, .emit = CollectCtx.emit });
+        var dmatch: usize = 0;
+        for (listC.items, listD.items) |a, b| {
+            if (a == b) dmatch += 1;
+        }
+        const div_u32a = try alloc.alloc(u32, listC.items.len);
+        defer alloc.free(div_u32a);
+        for (listC.items, 0..) |t, j| div_u32a[j] = @intCast(t);
+        const div_text_a = try tk.decodeAlloc(div_u32a);
+        defer alloc.free(div_text_a);
+        const div_u32b = try alloc.alloc(u32, listD.items.len);
+        defer alloc.free(div_u32b);
+        for (listD.items, 0..) |t, j| div_u32b[j] = @intCast(t);
+        const div_text_b = try tk.decodeAlloc(div_u32b);
+        defer alloc.free(div_text_b);
+        log.info("diverse ({d} tok) {s} chunked continuation: {s}", .{ div_ids.len, mode_tag, div_text_a });
+        log.info("diverse ({d} tok) f16 T=1 continuation: {s}", .{ div_ids.len, div_text_b });
+        log.info("diverse first token: {s} chunked={d} (logit {d:.4}) f16-T1={d} (logit {d:.4}) delta={d:.4}", .{ mode_tag, top_a, lv_a, top_b, lv_b, @abs(lv_a - lv_b) });
+        log.info("diverse {s} chunked vs f16-T1 stream match: {d}/{d} (greedy chaos, informational)", .{ mode_tag, dmatch, listD.items.len });
+        if (aff_mode) {
+            // Quality gate: top-logit closeness to f16 GROUPED on this prompt
+            // (measured reference, default mode). Grouped drops overflow
+            // assignments even in f16 (f16-grouped vs T1 logit delta ~0.87),
+            // so token identity is the wrong gate: the argmax can flip on a
+            // near-tie (561 vs 70859) with both continuations coherent. The
+            // affine top logit matches f16-grouped to ~0.05.
+            const ref_logit: f32 = 15.7109;
+            if (@abs(lv_a - ref_logit) >= 0.5) {
+                log.err("FAIL: diverse affine top logit {d:.4} vs f16-grouped ref {d:.4}", .{ lv_a, ref_logit });
+                return error.WrongToken;
+            }
+            log.info("OK: diverse affine top logit within 0.5 of f16-grouped ref (near-tie argmax flip allowed)", .{});
         }
         // TTFT: 256-token prompt, chunked vs T=1 (chunk exes warm by now).
         var ttft_prompt: [256]i32 = undefined;

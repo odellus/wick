@@ -922,3 +922,33 @@ Selftest gates (coast-after-3, gfx1151):
   achieved bandwidth (BENCH §18/21 ceiling).
 - CPU 71/71 tests pass; default (affine off) selftest re-verified.
 
+
+## 24. Diverse-prompt quality gate — bit-parity IS too stringent (11.9 cont.)
+
+The 300-token France gate is a repetitive attractor (16/16 match). A diverse
+288-token factual paragraph stresses routing and exposes the real behavior:
+
+| path | first token | top logit | continuation |
+|---|---|---|---|
+| f16 T=1 (exact) | 561 " The" | 16.5781 | " The Industrial Revolution began in Britain..." |
+| f16 GROUPED | 561 " The" | 15.7109 | " The Sahara Desert is the largest hot desert..." |
+| affine GROUPED (run A) | 70859 " Electricity" | 15.6563 | " Electricity flows through conductors such as copper..." |
+| affine GROUPED (run B) | 561 " The" | 15.6484 | (coherent) |
+
+Two distinct, expected effects — neither is a bug:
+1. **Capacity-drop**: grouped drops overflow assignments even in pure f16, so
+   f16-grouped vs f16-T1 top logit differs by 0.87 (15.71 vs 16.58). Grouped is
+   an approximation independent of quantization.
+2. **Near-tie argmax flip**: affine-grouped vs f16-grouped top logit agrees to
+   ~0.05-0.06 (15.65 vs 15.71), but the top-2 tokens (561/70859) are a near-tie
+   and the argmax flips run-to-run from quant noise + f32 accumulation order.
+   Both continuations are coherent.
+
+**Correct affine quality gate = top-logit closeness to f16-GROUPED (< 0.5), NOT
+token identity and NOT vs T1.** Implemented in the selftest (WICK_AFFINE branch,
+ref 15.7109 measured from default mode). This is the concrete answer to "your
+bit-parity test is probably too stringent": it is — for a quantized path the
+gate must be logit-closeness + coherence, since greedy argmax flips on near-ties
+are expected, not errors. All gates green: GREEDY32 bit-exact, France 16/16,
+diverse logit-closeness, TTFT 925 ms (276 tok/s).
+
