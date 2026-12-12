@@ -595,7 +595,40 @@ expert weights stay f16 `QW{s=null}`. The QW machinery remains for future
 native-quantized-gemm backends. Quantization granularity is a fusion question
 on this backend, not just a precision question.
 
+## 11. Grouped MoE prefill + decoupled MTP catch-up (sprint 10.10)
 
+Prefill throughput is weight-traffic-bound: the decode-style `step2` MoE gathers
+each token's top-8 experts independently, so expert traffic scales with the chunk
+width C and prefill plateaued at ~61 tok/s. `MoE.grouped(x, comptime cap, cfg)`
+reads each expert weight **once** per chunk:
 
+1. `argsort` tokens by expert id (stable); per-expert counts via one-hot sum.
+2. Exclusive-prefix start offsets via a triangular matmul (`.LT` — `.GT` gives a
+   suffix sum and mis-dispatches); `slot = rank - start[expert]`.
+3. `flat_idx = expert*cap + slot`; **single-axis** `scatterSlices` with
+   `update_fn=increment` dispatches tokens into a capacity-padded `[E*cap, H]`
+   buffer (the untagged multi-axis scatter miscomputes the update kind → MLIR
+   rank error). Overflow slots (`slot >= cap`) are dropped; cap=32 >> max tokens
+   per expert at C<=256.
+4. One batched gate_up/down bmm over `[E*cap, H]`, then `gatherRows` back and a
+   weighted scatter-add per token (router probs).
+
+`{Gdn,Qsa}PrefillG(cfg, C, cap)` wrap the same mixer/state math as `Prefill` but
+call `grouped`. The server uses one C=256 grouped tier + T=1 tail.
+
+**Decoupled MTP catch-up.** The chunk loop no longer runs MTP per token.
+`prefillChunk`/`prefillOne` append the f32 residual rows (`[1,C,hcH]`) to
+`Engine.resid`; after the whole prompt is committed, `catchupMtp` consumes each
+committed token gi (embedding of gi+1 + residual row gi, position gi+1) in
+`MtpCatchN` (CATCH_N=32, grouped MoE, `Mtp.trunkN`) batches plus a T=1 remainder,
+threading the MTP KV state. `Model.EmbedRowsF` is the plain `[1,T,H]` embed.
+
+**Stack lesson.** `stepN(C)` unrolls C recurrent steps at trace time; at C=256 the
+MLIR-emission recursion exceeds the default 8 MB main-thread stack. PJRT/IO are
+thread-affine (init on a spawned thread compiles, but execution then segfaults on
+the main thread), so the fix is to raise `RLIMIT_STACK` to 64 MB at startup and
+keep everything on one thread. The sequential scan is also the marginal prefill
+cost (~1.56 ms/tok); a chunked WY gated-delta-rule scan is the identified lever
+to parallelize it (BENCH §13 honest ceiling).
 
 

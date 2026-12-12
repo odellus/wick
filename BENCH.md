@@ -503,6 +503,65 @@ same kernel-efficiency regime as §11). C=16 would amortize dense weights furthe
 but buy only ~30% more TTFT at double the compile-workspace risk. Batching the
 MTP catch-up (~16 ms/chunk) via an `Mtp.stepN` is the remaining marginal lever.
 
+## 13. Prefill parity sprint: grouped/deduped MoE prefill (sprint 10.10)
+
+The C=8 chunked prefill (§12) still gathered each token's top-8 experts
+independently (`step2`), so expert weight traffic scaled with C and prefill
+plateaued at ~61 tok/s. The fix is **grouped dispatch**: sort tokens by expert,
+scatter-add each token into a capacity-padded per-expert slot, run ONE batched
+gate_up/down matmul per expert (each expert weight read **once** per chunk),
+then gather + weighted-scatter back. `MoE.grouped(x, cap, cfg)` implements this
+with a single-axis scatter-add (the untagged multi-axis `scatterSlices` path
+miscomputes the update kind); overflow slots are dropped (cap=32 >> max tokens
+per expert at C<=256).
+
+**Correctness (single layer, grouped vs step2, same inputs):** GDN hyper
+max|Δ| 4.5e-5, QSA 7.2e-5, recurrent S / KV state max|Δ| 0.0 — f16 gemm-order
+noise only. An exclusive-prefix start offset (triangular matmul, `.LT`) is
+required; `.GT` gives a suffix sum and silently mis-dispatches.
+
+**Per-layer probe (warm, cap=32):** grouped C=128 -> 217 tok/s, C=256 ->
+324 tok/s vs the step2 plateau of 165 tok/s. MoE-only grouped, 1 layer,
+C=256 = 9.2 ms and **constant in C** — confirms weights-read-once.
+
+**Server integration.** `PREFILL_C=256`, one grouped chunk tier
+(`{Gdn,Qsa}PrefillG`) + T=1 tail. MTP state sync is **decoupled** from the
+chunk loop: `prefillChunk`/`prefillOne` save f32 residual rows to `Engine.resid`,
+and `catchupMtp` runs once after the prompt is committed — `MtpCatchN`
+(CATCH_N=32, grouped MoE) batches plus a T=1 remainder, threading the MTP KV
+state. `Model.EmbedRowsF` gives the plain [1,T,H] embed for the batch.
+
+Measured on coast-after-3 ROCm, warm, lm_head i8 default-on:
+
+| metric | before (§12) | after |
+|---|---|---|
+| TTFT, 256-token prompt | 11723 ms T=1 (21.8 tok/s) | **960 ms = 263 tok/s = 12.2x vs T=1** |
+| prefill vs old C=8 baseline (61 tok/s) | 61 tok/s | **263 tok/s = 4.3x** |
+| decode (selftest GREEDY32) | 23.08 tok/s | 22.0 tok/s (unchanged) |
+| GREEDY32 stream | bit-exact | bit-exact |
+
+Gates: GREEDY32 bit-exact; chunked == T=1 on a 300-token prompt (1 chunk + 44
+tail + batched/remainder catch-up) produce identical 16-token greedy streams.
+
+**Engineering note — stack.** The unrolled `stepN(256)` trace recurses past the
+default 8 MB main-thread stack during MLIR emission (segfault in `emitMlir`).
+PJRT/IO are thread-affine, so init cannot move to a big-stack thread (execution
+then crashes on the main thread). Fix: raise `RLIMIT_STACK` to 64 MB at startup
+so the main stack grows during compilation; everything stays on one thread.
+
+**Bottleneck + honest ceiling.** Per-chunk cost splits into a fixed ~390 ms
+(72 GB f16 weight read -> ~281 ms bandwidth floor + overhead) and a marginal
+~1.56 ms/tok from the **sequential delta-rule scan** (`GDN.stepN` unrolls C
+recurrent steps). MoE weight-read floor is ~60 GB -> 236 ms, so C=256 with a
+*parallel* scan has a theoretical ~1085 tok/s. The reachable ceiling is bounded
+by two hardware/format facts vs the Metal reference (~1005-1060 tok/s on M3 Max,
+this model UD-Q4_K): (1) this box is ~256 GB/s vs M3 Max ~400 GB/s (1.56x); (2)
+Wick is f16-resident (~72 GB) while Metal runs native Q4_K (~20 GB) with
+dequant-in-kernel — which Wick forbids (ZML owns kernels). Bandwidth-parity
+~600-700 tok/s is reachable by parallelizing the scan (chunked WY gated delta
+rule); **full Metal parity requires native Q4_K WMMA kernels and is out of
+scope.** The chunked WY scan is the identified next lever.
+
 ## Takeaways
 
 * **Correctness:** Wick's Qwen4 matches an independent torch implementation to
@@ -516,8 +575,10 @@ MTP catch-up (~16 ms/chunk) via an `Mtp.stepN` is the remaining marginal lever.
 * **35B decode at the CPU-llama.cpp target:** Qwen4-35B-A3B (UD-Q4_K_M, f16
   resident) decodes at ~24 tok/s on ROCm gfx1151 with T=2 MTP speculation,
   async layer chaining, lm_head i8 and PLE row caching — bit-exact greedy,
-  vs llama.cpp CPU tg32 24.80 (§11); the server adds C=8 chunked prefill for 3.0x
-  time-to-first-token (§12). The residual decode gap is ZML kernel efficiency.
+  vs llama.cpp CPU tg32 24.80 (§11); the server adds grouped-MoE chunked prefill
+  for 263 tok/s TTFT (12.2x vs T=1, 4.3x the old C=8 baseline, §13). The residual
+  decode gap is ZML kernel efficiency; the prefill gap to native-Q4_K engines is
+  bandwidth + f16-resident format (§13 honest ceiling).
 * **Decode gap closed:** the early prefill-only design (0.63 tok/s) was replaced
   by compiled per-layer decode with recurrent/KV state (§6) and then MTP
   speculation (§8, §11): 17.07 plain -> ~24 tok/s spec on the 35B model.
