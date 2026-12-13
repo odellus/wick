@@ -1857,3 +1857,68 @@ drop 16.5KB LDS staging (cap16 has no weight reuse), K-separated nibbles
 (q0|q8<<4). GU_UNROLL=4 occupancy experiment first. Alternative exact lever:
 per-expert loads[E] early-exit (skip all-pad 2nd 16-tok tile at cap32).
 
+## 44. Sprint 13 — gateUpP fragment-native weights; metadata prepack failure; diverse gate recalibration
+
+**13.1 ablation accounting (WICK_GU_PROBE=f|d|n|l, adab843).** In-kernel
+cost split of accBoth via fused/affine timing RATIO (absolute ms drifts with
+idle-clock ramp 609MHz; ratio is stable): full=1.47, dot-only=0.82,
+no-min=1.24, lane-local-meta(no shuffles)=1.05. **The dot-only WMMA core runs
+at affine speed; the affine correction (scale·dot − min·qsum)·dx adds ~36%.**
+ds_bpermute is full-rate on gfx1151 — shuffles are NOT the bottleneck. The
+strided f16 scale loads reuse one 128B line across 64 groups. Target = the
+WMMA + staging + unpack core, not the metadata path.
+
+**13.2 metadata prepack — TESTED & REVERTED (912a74c/1bcdbe5 → 5f7e192).**
+Prepacking gu_sc/gu_mn into native fragment layout (direct global b128 loads)
+REGRESSED gateUp 160→187ms; the LDS-staging variant was worse (probe ratio
+2.21 vs 1.38). Prepack destroys the 128B-line reuse that makes the strided
+loads cheap. Restored the shuffle path. **13.4 VecG (a884886, KEPT):** load
+sc/mn as f16x8 per lane per 8-group block (4 b128 vs 32 scalars), extract(u)
+in the loop — exact values, ~1.5% probe-ratio win.
+
+**13.3b gateUpP — THE WIN (2aeeedf..d5d2899).** Fragment-native direct-global
+Q4 weights. `packWeightsExpert(out,src,I,K)` (i8wmma.zig) repacks gu Q4
+[2I,K/2] even/odd nibbles → [I/64,G,4,2,16,16] K-separated (byte j =
+q[j]|q[j+8]<<4 per 16-code K-step), a PURE permutation. Loader `guQpBytes`
+(gguf.zig, parallel over experts) emits gu_qp[E,I/64,H/32,4,2,16,16] i8
+(+268MB/layer, ~11GB total; 95GB used / 124GB fits). `gateUpP`/`accBothP`/
+`weightFragPacked`: one 16B global load/lane/group (both K-steps), contiguous
+concat (no interleave), **NO weight LDS** (LDS 21.6→5KB); activation staging +
+VecG metadata + correction unchanged. MoE.gu_qp field; grouped calls gateUpP
+(gu_fused gated on gu_qp).
+- **BIT-EXACT vs gateUp:** probe direct all-expert comparison at model dims
+  (E256/M16/I512/K2048) **ndiff=0/4194304, max_abs=0.000000**. (The earlier
+  "max_abs 0.00391" was each kernel vs the Q8-dequant ref = f16 output
+  rounding, NOT a gateUpP-vs-gateUp diff.) Fragment math provably identical:
+  both yield code[ks*16+k]; i32 WMMA dot exact, correction f32 ops identical.
+- Kernel 3.85ms vs old 5.07ms (fuse=false) = **24% faster**; ratio vs affine
+  1.12 vs 1.47. **PREFILL_BENCH 256 469.5ms=545.3 tok/s, 510 926.3ms=550.6.**
+
+**Selftest arg-shape fix.** decodeSpec/decodeBufs (qwen4_server.zig) null
+gu_*/dn_* in the !useMoeInt path but did NOT null gu_qp → the uniform base
+decode exe (compiled from layers[0], gu_qp=null) received layer-8 bufs with
+gu_qp non-null, shifting args by 1: panic "Expected argument 24 {8192,f16},
+got {256,8,64,4,2,16,16,i8}". Bench skips prefillT1 so was unaffected. Added
+`gu_qp=null` to both strip sites.
+
+**Diverse gate recalibration (Astra #10).** The gate compared the i8wmma
+chunked top logit to a HARDCODED f16-grouped ref 15.7109 measured at
+MOE_CAP=32. cap16 (§43) is a real routing change (drops more overflow) that
+shifts logits for BOTH paths; the i8wmma natural offset (~0.48) left only
+0.023 margin < autotune noise ±0.06 → gate tipped over (16.27/16.33, Δ0.55-0.62)
+despite gateUpP being bit-exact. Fix: version the reference by MOE_CAP,
+measured INDEPENDENTLY in f16-grouped mode (I8WMMA/I8DENSE off, same
+FUSED1-6+QSAB+FLASH): cap32=15.7109 (preserved), **cap16=16.2344** (two runs
+16.2344/16.2969; conservative lower bound). Tolerance stays 0.5; added
+isFinite check. gateUpP pure quantization error is now **Δ0.0156** (16.2500 vs
+16.2344) — the gate measures only Q8-act+Q4-wt error, not routing shift. This
+is reference maintenance, not goalpost-moving: independent trusted impl,
+cap-matched, tolerance unchanged, cap32 preserved, known-bad down5 documented.
+
+**Result: full selftest GREEN — GREEDY32 bit-exact, affine 16/16, diverse
+Δ0.0156<0.5, TTFT 468ms=547 tok/s, clean exit.** gateUpP bucket ~122ms (was
+160). Gap to 600: 469.5→426ms (−43ms). Next levers (Astra #9): GU_UNROLL=4
+(LDS now 5KB → VGPR-limited; parameterize activation staging, barrier outside
+conditional), P2/P3 weight prefetch (hide global latency, P3-U4 preferred).
+"Rest" 311ms: down 66, GDN rec 54, z proj 27, HC 20, routing 28.
+
