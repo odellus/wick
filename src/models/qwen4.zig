@@ -52,6 +52,13 @@ pub fn useWholeStep() bool {
     return std.c.getenv("WICK_WHOLESTEP") != null;
 }
 
+/// WICK_MOEINT=1: decode MoE reads the packed affine experts IN-KERNEL
+/// (affine.batchedIdx/batched5Idx, idx-indexed into the full expert table —
+/// no f16 gather, no dequant dispatch). 12.5 decode bandwidth lever.
+pub fn useMoeInt() bool {
+    return std.c.getenv("WICK_MOEINT") != null;
+}
+
 const MAX_RANK = tape.MAX_RANK;
 
 pub const Config = struct {
@@ -975,7 +982,7 @@ pub const MoE = struct {
     /// compute those, instead of all E densely. Cuts expert weight traffic by
     /// E/k (~32x for 256/top-8) — the dominant decode bottleneck. Same math as
     /// forward (non-selected experts contribute exactly 0 to the routed sum).
-    pub fn step(self: MoE, x: Tensor, cfg: Config) Tensor {
+    pub fn step(self: MoE, x: Tensor, comptime cfg: Config) Tensor {
         const H = cfg.hidden_size;
         const E = cfg.num_experts;
         const I = cfg.moe_intermediate_size;
@@ -986,12 +993,16 @@ pub const MoE = struct {
         var w = tk.values; // [1,k]
         if (cfg.norm_topk_prob) w = w.div(w.sumAxis(1).broadcastTo(w.shape()));
         const idx = tk.indices.reshape(.{k}); // [k] i32
-        const gu = gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant(); // [k,H,2I]
-        const dn = gatherExpert(self.down, idx, E, I, H).dequant(); // [k,I,H]
         const xe = flat.reshape(.{ 1, 1, H }).broadcastTo(.init(.{ k, 1, H }, x.dtype()));
-        const g = bmmNd(xe, gu); // [k,1,2I]
+        const g = if (useMoeInt()) blk: {
+            if (self.gu_q) |gq| break :blk affine.batchedIdx(1, 2 * I, H, k, xe.convert(.f16), idx, gq, self.gu_sc.?, self.gu_mn.?).convert(x.dtype());
+            break :blk bmmNd(xe, gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant());
+        } else bmmNd(xe, gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant()); // [k,1,2I]
         const act = g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
-        const eo = bmmNd(act, dn); // [k,1,H]
+        const eo = if (useMoeInt()) blk: {
+            if (self.dn_q) |dq| break :blk affine.batched5Idx(1, H, I, k, act.convert(.f16), idx, dq, self.dn_sc.?, self.dn_mn.?).convert(x.dtype());
+            break :blk bmmNd(act, gatherExpert(self.down, idx, E, I, H).dequant());
+        } else bmmNd(act, gatherExpert(self.down, idx, E, I, H).dequant()); // [k,1,H]
         const routed = eo.mul(w.reshape(.{ k, 1, 1 })).sumAxis(0).reshape(.{ 1, H });
         const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
         const sho = dense(sh, self.shared_down);
@@ -1002,7 +1013,7 @@ pub const MoE = struct {
     /// T=2 batched step: router/shared experts are M=2 gemms; the routed
     /// experts gather T*k distinct expert matrices and bmm over them, then
     /// reduce per token. Weights read once for the pair.
-    pub fn step2(self: MoE, x: Tensor, cfg: Config) Tensor {
+    pub fn step2(self: MoE, x: Tensor, comptime cfg: Config) Tensor {
         const H = cfg.hidden_size;
         const E = cfg.num_experts;
         const I = cfg.moe_intermediate_size;
@@ -1015,12 +1026,16 @@ pub const MoE = struct {
         var w = tk.values; // [T,k]
         if (cfg.norm_topk_prob) w = w.div(w.sumAxis(1).broadcastTo(w.shape()));
         const idx = tk.indices.reshape(.{Tk}); // [T*k] i32
-        const gu = gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant(); // [Tk,H,2I]
-        const dn = gatherExpert(self.down, idx, E, I, H).dequant(); // [Tk,I,H]
         const xe = flat.reshape(.{ T, 1, 1, H }).broadcastTo(.init(.{ T, k, 1, H }, x.dtype())).reshape(.{ Tk, 1, H });
-        const g = bmmNd(xe, gu); // [Tk,1,2I]
+        const g = if (useMoeInt()) blk: {
+            if (self.gu_q) |gq| break :blk affine.batchedIdx(1, 2 * I, H, Tk, xe.convert(.f16), idx, gq, self.gu_sc.?, self.gu_mn.?).convert(x.dtype());
+            break :blk bmmNd(xe, gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant());
+        } else bmmNd(xe, gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant()); // [Tk,1,2I]
         const act = g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
-        const eo = bmmNd(act, dn); // [Tk,1,H]
+        const eo = if (useMoeInt()) blk: {
+            if (self.dn_q) |dq| break :blk affine.batched5Idx(1, H, I, Tk, act.convert(.f16), idx, dq, self.dn_sc.?, self.dn_mn.?).convert(x.dtype());
+            break :blk bmmNd(act, gatherExpert(self.down, idx, E, I, H).dequant());
+        } else bmmNd(act, gatherExpert(self.down, idx, E, I, H).dequant()); // [Tk,1,H]
         const routed = eo.mul(w.reshape(.{ Tk, 1, 1 })).reshape(.{ T, k, H }).sumAxis(1).reshape(.{ T, H });
         const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
         const sho = dense(sh, self.shared_down);
@@ -1266,7 +1281,7 @@ pub const Mtp = struct {
     /// the residual the next draft reads. Used for catch-up steps (state sync
     /// after accepted tokens) where logits are not needed — skips the 1GB
     /// lm_head read.
-    pub fn trunk(self: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor, cfg: Config) struct { h_next: Tensor, st: FullState } {
+    pub fn trunk(self: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor, comptime cfg: Config) struct { h_next: Tensor, st: FullState } {
         const H = cfg.hidden_size;
         const hc = cfg.hc_count;
         const e = rmsNorm(emb.reshape(.{ 1, 1, H }), self.enorm, cfg.rms_norm_eps);
@@ -1305,7 +1320,7 @@ pub const Mtp = struct {
         return .{ .h_next = h_next, .st = r.sts[N - 1] };
     }
 
-    pub fn step(self: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor, lm_head: QW, cfg: Config) struct { logits: Tensor, h_next: Tensor, st: FullState } {
+    pub fn step(self: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cos: Tensor, sin: Tensor, pos: Tensor, lm_head: QW, comptime cfg: Config) struct { logits: Tensor, h_next: Tensor, st: FullState } {
         const t = self.trunk(emb, h_prev, st, cos, sin, pos, cfg);
         const cur = self.head.mix(t.h_next, cfg);
         const logits = dense(cur.reshape(.{ 1, cfg.hidden_size }), lm_head);
