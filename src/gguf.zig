@@ -763,12 +763,12 @@ const Loader = struct {
 
     /// Transpose rows [off..off+rows) of a fused GGUF (in, out_total) tensor.
     fn t2part(self: *Loader, name: []const u8, in: i64, out_total: i64, off: i64, rows: i64) !q4.QW {
-        // Sprint 12.3 (WICK_I8DENSE): native Q8_0 weights stay packed i8 and
-        // run through gemmSym. Requires N%64==0 (WMMA channel tile) and
-        // K%256==0 (8-group unroll); shallow K<512 stays f16 (quantize
-        // prologue dominates, BENCH §29). Lossless — NOT the rejected
-        // f16->i8 requant of q4_K (BENCH §10).
-        if (self.sym and @rem(rows, 64) == 0 and in >= 512 and @rem(in, 256) == 0 and self.find(name).dtype == .q8_0) {
+        // Sprint 12.3/12.8 (WICK_I8DENSE): native Q8_0 weights stay packed i8
+        // (LOSSLESS — same codes+scales as the GGUF, no dequant, no requant).
+        // N%64==0 -> gemmSym/gemvSym; small N<=128 (ssm b/a 32) -> gemvSymSmall
+        // at decode, f16 dequant fallback at prefill. K%256==0, K>=256
+        // (mix_up K=256 now native; was f16-dequant before 12.8).
+        if (self.sym and (@rem(rows, 64) == 0 or rows <= 128) and in >= 256 and @rem(in, 256) == 0 and self.find(name).dtype == .q8_0) {
             const p = try self.q80packedPart(name, in, out_total, off, rows);
             self.sym_count += 1;
             return .{ .q = p.q, .s = null, .sym = .{ .sc = p.sc } };
@@ -814,6 +814,17 @@ const Loader = struct {
     /// Plain f16 Tensor partial transpose (inject_w stays unquantized).
     fn t2partT(self: *Loader, name: []const u8, in: i64, out_total: i64, off: i64, rows: i64) !Tensor {
         return self.emit(.init(.{ in, rows }, .f16), try self.t2partBytes(name, in, out_total, off, rows));
+    }
+
+    /// Sprint 12.8: inject_w as native packed Q8_0 QW (lossless) when sym;
+    /// else f16 QW in [in, rows] layout. dense() dispatches both.
+    fn t2partTQW(self: *Loader, name: []const u8, in: i64, out_total: i64, off: i64, rows: i64) !q4.QW {
+        if (self.sym and self.find(name).dtype == .q8_0 and @mod(in, 256) == 0) {
+            const p = try self.q80packedPart(name, in, out_total, off, rows);
+            self.sym_count += 1;
+            return .{ .q = p.q, .s = null, .sym = .{ .sc = p.sc } };
+        }
+        return .{ .q = try self.emit(.init(.{ in, rows }, .f16), try self.t2partBytes(name, in, out_total, off, rows)), .s = null };
     }
 
     /// Transposed f16 bytes in Wick [in, rows] layout, without emitting.
@@ -1129,13 +1140,13 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
             .norm_w = try ld.direct(N(&nb2, p, "hc_attn_norm.weight"), .init(.{hc * H}, .f16)),
             .mix_down = try ld.t2part(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, 0, lr),
             .mix_up = try ld.t2(N(&nb2, p, "hc_attn_up.weight"), lr, hc * H),
-            .inject_w = try ld.t2partT(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, lr, hc),
+            .inject_w = try ld.t2partTQW(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, lr, hc),
         };
         layer.mlp_hc = .{
             .norm_w = try ld.direct(N(&nb2, p, "hc_ffn_norm.weight"), .init(.{hc * H}, .f16)),
             .mix_down = try ld.t2part(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, 0, lr),
             .mix_up = try ld.t2(N(&nb2, p, "hc_ffn_up.weight"), lr, hc * H),
-            .inject_w = try ld.t2partT(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, lr, hc),
+            .inject_w = try ld.t2partTQW(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, lr, hc),
         };
         if (li % 10 == 0) log.info("loaded layer {d}/{d} ({d:.1} GB f16 so far)", .{ li, cfg.num_layers, @as(f64, @floatFromInt(ld.total_bytes)) / 1e9 });
     }
@@ -1239,13 +1250,13 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
                 .norm_w = try ld.direct(N(&nb2, p, "hc_attn_norm.weight"), .init(.{hc * H}, .f16)),
                 .mix_down = try ld.t2part(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, 0, lr),
                 .mix_up = try ld.t2(N(&nb2, p, "hc_attn_up.weight"), lr, hc * H),
-                .inject_w = try ld.t2partT(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, lr, hc),
+                .inject_w = try ld.t2partTQW(N(&nb2, p, "hc_attn_down_inject.weight"), hc * H, lr + hc, lr, hc),
             };
             ml.mlp_hc = .{
                 .norm_w = try ld.direct(N(&nb2, p, "hc_ffn_norm.weight"), .init(.{hc * H}, .f16)),
                 .mix_down = try ld.t2part(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, 0, lr),
                 .mix_up = try ld.t2(N(&nb2, p, "hc_ffn_up.weight"), lr, hc * H),
-                .inject_w = try ld.t2partT(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, lr, hc),
+                .inject_w = try ld.t2partTQW(N(&nb2, p, "hc_ffn_down_inject.weight"), hc * H, lr + hc, lr, hc),
             };
             mtp_spec = .{
                 .layer = ml,

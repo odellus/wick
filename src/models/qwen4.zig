@@ -32,6 +32,7 @@ const tape = @import("../tape.zig");
 const affine = @import("../affine.zig");
 const i8wmma = @import("../i8wmma.zig");
 const flash = @import("../flash.zig");
+const fused = @import("../fused.zig");
 /// WICK_I8WMMA=1: grouped prefill uses the fly integer-WMMA Q4_K kernel with
 /// fused silu*up (11.11); implies affine packing. WICK_AFFINE stays the A/B.
 fn useI8Wmma() bool {
@@ -57,6 +58,31 @@ pub fn useWholeStep() bool {
 /// no f16 gather, no dequant dispatch). 12.5 decode bandwidth lever.
 pub fn useMoeInt() bool {
     return std.c.getenv("WICK_MOEINT") != null;
+}
+
+/// WICK_IDEC=1: decode/small-M dense uses the native integer-WMMA gemmSym
+/// (i8xi8->i32, Q8-quantized activations) instead of the exact-dequant f32
+/// elementwise gemvSym. Tests native-integer decode compute (12.8).
+pub fn useIdec() bool {
+    return std.c.getenv("WICK_IDEC") != null;
+}
+
+/// WICK_FUSED=1: hand-fused decoder-layer kernels (12.8). GDN decode uses
+/// fused.gdnProj (projection + conv + SiLU in one launch, exact dequant).
+pub fn useFused() bool {
+    return std.c.getenv("WICK_FUSED") != null;
+}
+
+pub fn useFused2() bool {
+    return std.c.getenv("WICK_FUSED2") != null;
+}
+
+pub fn useFused3() bool {
+    return std.c.getenv("WICK_FUSED3") != null;
+}
+
+pub fn useFused4() bool {
+    return std.c.getenv("WICK_FUSED4") != null;
 }
 
 const MAX_RANK = tape.MAX_RANK;
@@ -164,11 +190,30 @@ fn denseSym(x: Tensor, q: Tensor, sc: Tensor) Tensor {
     const N = q.dim(0);
     const xdt = x.dtype();
     const xr = x.reshape(.{ M, in });
+    // Small N (inject_w 4, ssm b/a 32): single-CTA exact-dequant GEMV at
+    // decode M=1; otherwise dequant the tiny weight to f16 (negligible).
+    if (N < 128) {
+        if (M == 1) {
+            var ys: ?Tensor = null;
+            inline for (.{ .{ 32, 2048 }, .{ 4, 8192 } }) |pair| {
+                if (N == pair[0] and in == pair[1]) ys = i8wmma.gemvSymSmall(pair[0], pair[1], xr, q, sc);
+            }
+            if (ys) |y| {
+                var d = dimsCopy(x);
+                d[x.rank() - 1] = N;
+                const yr = if (y.dtype() != xdt) y.convert(xdt) else y;
+                return yr.reshape(d[0..x.rank()]);
+            }
+        }
+        const sf = sc.repeatInterleave(1, 32);
+        const wf = q.convert(.f16).mul(sf.broadcastTo(q.shape()));
+        return denseT(x, wf.transpose(.{ 1, 0 }));
+    }
     // Small M (decode 1, spec 2, MTP 3, short prefill): exact-dequant GEMV,
     // no activation quantization noise. Split-K keeps >=32 CTAs for small N
     // (deterministic: partials reduced by XLA sumAxis in fixed order).
     // Large M: i8-WMMA gemmSym (1.6x vs f16-resident, 3.2x vs dequant).
-    const y = if (M <= 8) blk: {
+    const y = if (M <= 8 and !useIdec()) blk: {
         const ks_want = std.math.clamp(@divTrunc(4096, N), 1, 16);
         var ks: i64 = 1;
         while (ks * 2 <= ks_want and @rem(in, ks * 2 * 128) == 0) ks *= 2;
@@ -454,22 +499,31 @@ pub const GatedDeltaNet = struct {
         const conv_dim = 2 * key_dim + value_dim;
         const K = cfg.linear_conv_kernel_dim;
 
-        const new_qkv = dense(x, self.in_proj_qkv); // [B,1,conv_dim]
-        const win = Tensor.concat(&.{ st.conv, new_qkv }, 1); // [B,K,conv_dim]
         const cw = if (self.conv_w.dtype() != x.dtype()) self.conv_w.convert(x.dtype()) else self.conv_w;
-        var acc: ?Tensor = null;
-        for (0..@intCast(K)) |j| {
-            const wj = cw.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, conv_dim });
-            const term = win.slice1d(1, @intCast(j), 1).mul(wj);
-            acc = if (acc) |a| a.add(term) else term;
-        }
-        const qkv = acc.?.silu(); // [B,1,conv_dim]
-        const new_conv = Tensor.concat(&.{ st.conv.slice1d(1, 1, K - 2), new_qkv }, 1);
+        const Proj = struct { qkv: Tensor, z: Tensor, new_conv: Tensor };
+        const proj: Proj = if (useFused() and B == 1 and x.dim(1) == 1 and self.in_proj_qkv.sym != null and self.in_proj_z.sym != null) blk: {
+            const pq = Tensor.concat(&.{ self.in_proj_qkv.q, self.in_proj_z.q }, 0);
+            const psc = Tensor.concat(&.{ self.in_proj_qkv.sym.?.sc, self.in_proj_z.sym.?.sc }, 0);
+            const fr = fused.gdnProj(4, conv_dim, value_dim, cfg.hidden_size, x.reshape(.{ 1, cfg.hidden_size }), pq, psc, st.conv.reshape(.{ K - 1, conv_dim }), cw);
+            break :blk .{ .qkv = fr.qkv.reshape(.{ B, 1, conv_dim }), .z = fr.z.reshape(.{ B, 1, nv, dv }), .new_conv = fr.new_conv.reshape(.{ B, K - 1, conv_dim }) };
+        } else blk: {
+            const new_qkv = dense(x, self.in_proj_qkv); // [B,1,conv_dim]
+            const win = Tensor.concat(&.{ st.conv, new_qkv }, 1); // [B,K,conv_dim]
+            var acc: ?Tensor = null;
+            for (0..@intCast(K)) |j| {
+                const wj = cw.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, conv_dim });
+                const term = win.slice1d(1, @intCast(j), 1).mul(wj);
+                acc = if (acc) |a| a.add(term) else term;
+            }
+            break :blk .{ .qkv = acc.?.silu(), .z = dense(x, self.in_proj_z).reshape(.{ B, 1, nv, dv }), .new_conv = Tensor.concat(&.{ st.conv.slice1d(1, 1, K - 2), new_qkv }, 1) };
+        };
+        const qkv = proj.qkv;
+        const new_conv = proj.new_conv;
 
         const q = qkv.slice1d(2, 0, key_dim).reshape(.{ B, 1, nk, dk });
         const k = qkv.slice1d(2, key_dim, key_dim).reshape(.{ B, 1, nk, dk });
         const v = qkv.slice1d(2, 2 * key_dim, value_dim).reshape(.{ B, 1, nv, dv });
-        const z = dense(x, self.in_proj_z).reshape(.{ B, 1, nv, dv });
+        const z = proj.z;
         const beta = dense(x, self.in_proj_b).sigmoid(); // [B,1,nv]
         const a = dense(x, self.in_proj_a);
         const dtb = if (self.dt_bias.dtype() != x.dtype()) self.dt_bias.convert(x.dtype()) else self.dt_bias;
@@ -480,19 +534,26 @@ pub const GatedDeltaNet = struct {
         const qh = q.repeatTile(2, reps).l2norm(3, 1e-6);
         const kh = k.repeatTile(2, reps).l2norm(3, 1e-6);
 
-        const qt = qh.reshape(.{ B, nv, dk, 1 });
-        const kt = kh.reshape(.{ B, nv, dk, 1 });
-        const vt = v.reshape(.{ B, nv, dv });
-        const bt = beta.reshape(.{ B, nv, 1 });
-        const decay = g.reshape(.{ B, nv }).exp().reshape(.{ B, nv, 1, 1 });
-        var S = st.S.mul(decay);
-        const kv_mem = S.mul(kt).sumAxis(2).reshape(.{ B, nv, dv });
-        const delta = vt.sub(kv_mem).mul(bt);
-        S = S.add(kt.mul(delta.reshape(.{ B, nv, 1, dv })));
-        const ot = S.mul(qt).sumAxis(2).reshape(.{ B, nv, dv }).scale(1.0 / @sqrt(@as(f64, @floatFromInt(dv))));
-        const normed = rmsNormGated(ot, self.norm_w, z.reshape(.{ B, nv, dv }), cfg.rms_norm_eps);
-        const out = dense(normed.reshape(.{ B, 1, value_dim }), self.out_proj);
-        return .{ .out = out, .st = .{ .S = S, .conv = new_conv } };
+        const Rec = struct { S: Tensor, normed: Tensor };
+        const rec: Rec = if (useFused2() and B == 1 and x.dim(1) == 1) blk: {
+            const fr = fused.gdnRec(128, 128, 1e-6, nv, st.S.reshape(.{ nv, dk, dv }), qh.reshape(.{ nv, dk }), kh.reshape(.{ nv, dk }), v.reshape(.{ nv, dv }), beta.reshape(.{ nv }), g.exp().reshape(.{ nv }), z.reshape(.{ nv, dv }), self.norm_w);
+            break :blk .{ .S = fr.Snew.reshape(.{ B, nv, dk, dv }), .normed = fr.normed.reshape(.{ B, 1, value_dim }) };
+        } else blk: {
+            const qt = qh.reshape(.{ B, nv, dk, 1 });
+            const kt = kh.reshape(.{ B, nv, dk, 1 });
+            const vt = v.reshape(.{ B, nv, dv });
+            const bt = beta.reshape(.{ B, nv, 1 });
+            const decay = g.reshape(.{ B, nv }).exp().reshape(.{ B, nv, 1, 1 });
+            var S = st.S.mul(decay);
+            const kv_mem = S.mul(kt).sumAxis(2).reshape(.{ B, nv, dv });
+            const delta = vt.sub(kv_mem).mul(bt);
+            S = S.add(kt.mul(delta.reshape(.{ B, nv, 1, dv })));
+            const ot = S.mul(qt).sumAxis(2).reshape(.{ B, nv, dv }).scale(1.0 / @sqrt(@as(f64, @floatFromInt(dv))));
+            const normed = rmsNormGated(ot, self.norm_w, z.reshape(.{ B, nv, dv }), cfg.rms_norm_eps);
+            break :blk .{ .S = S, .normed = normed.reshape(.{ B, 1, value_dim }) };
+        };
+        const out = dense(rec.normed, self.out_proj);
+        return .{ .out = out, .st = .{ .S = rec.S, .conv = new_conv } };
     }
 
     /// T=2 batched step: projections are M=2 gemms (each weight read once),
@@ -1101,7 +1162,7 @@ pub const MoE = struct {
         // Expert compute: each weight matrix read once. Affine-int4 packed
         // gate_up (when present) dequants in the Triton kernel; else f16 QW.
         const i8w = useI8Wmma();
-        const fused = i8w and self.gu_q != null;
+        const gu_fused = i8w and self.gu_q != null;
         const gu = if (self.gu_q) |gq| blk: {
             const xa = if (xpad2.dtype() != .f16) xpad2.convert(.f16) else xpad2;
             const ya = if (i8w) blk2: {
@@ -1113,7 +1174,7 @@ pub const MoE = struct {
             break :blk if (ya.dtype() != x.dtype()) ya.convert(x.dtype()) else ya;
         } else bmmNd(xpad2, self.gate_up.dequant()); // [E,cap,2I]
         // i8wmma fuse=true already applies silu(gate)*up -> [E,cap,I].
-        const act = if (fused) gu else gu.slice1d(2, 0, I).silu().mul(gu.slice1d(2, I, I));
+        const act = if (gu_fused) gu else gu.slice1d(2, 0, I).silu().mul(gu.slice1d(2, I, I));
         const eo = if (self.dn_q) |dq| blk: {
             const aa = if (act.dtype() != .f16) act.convert(.f16) else act;
             const yd = affine.batched5(cap, H, I, E, aa, dq, self.dn_sc.?, self.dn_mn.?);
@@ -1137,7 +1198,7 @@ pub const GatedResidual = struct {
     norm_w: Tensor, // [hc*H]
     mix_down: QW, // [hc*H, lowrank]
     mix_up: QW, // [lowrank, hc*H]
-    inject_w: ?Tensor, // [hc*H, hc] (null for the final mixer)
+    inject_w: ?QW, // [hc*H, hc] packed Q8_0 or f16 (null for the final mixer)
 
     /// Group-RMSNorm over branches, gated low-rank input mix -> [B,T,H].
     pub fn mix(self: GatedResidual, hyper: Tensor, cfg: Config) Tensor {
@@ -1146,9 +1207,13 @@ pub const GatedResidual = struct {
         const hc = cfg.hc_count;
         const H = cfg.hidden_size;
         const h4 = hyper.reshape(.{ B, T, hc, H });
-        const normed = rmsNorm(h4, self.norm_w.reshape(.{ hc, H }), cfg.rms_norm_eps).reshape(.{ B, T, hc * H });
-        const m = dense(dense(normed, self.mix_down).scale(1.0 / @as(f64, @floatFromInt(hc))).silu(), self.mix_up).sigmoid();
-        return m.reshape(.{ B, T, hc, H }).mul(normed.reshape(.{ B, T, hc, H })).sumAxis(2).scale(1.0 / @as(f64, @floatFromInt(hc))).reshape(.{ B, T, H });
+        const f3 = useFused3() and B == 1 and T == 1 and hc == 4 and H == 2048;
+        const normed = if (f3) fused.hcNorm(4, 2048, 1e-6, hyper.reshape(.{ 1, hc * H }), self.norm_w).reshape(.{ B, T, hc * H }) else rmsNorm(h4, self.norm_w.reshape(.{ hc, H }), cfg.rms_norm_eps).reshape(.{ B, T, hc * H });
+        const f4 = f3 and useFused4() and self.mix_down.sym != null and cfg.hc_lowrank == 256;
+        const hidden = if (f4) fused.hcDown(256, 8192, 4, normed.reshape(.{ 1, hc * H }), self.mix_down.q, self.mix_down.sym.?.sc).reshape(.{ B, T, cfg.hc_lowrank }) else dense(normed, self.mix_down).scale(1.0 / @as(f64, @floatFromInt(hc))).silu();
+        const m_raw = dense(hidden, self.mix_up);
+        if (f3) return fused.hcMix(4, 2048, m_raw.reshape(.{ 1, hc * H }), normed.reshape(.{ 1, hc * H })).reshape(.{ B, T, H });
+        return m_raw.sigmoid().reshape(.{ B, T, hc, H }).mul(normed.reshape(.{ B, T, hc, H })).sumAxis(2).scale(1.0 / @as(f64, @floatFromInt(hc))).reshape(.{ B, T, H });
     }
 
     pub const Mixed = struct { mixed: Tensor, hyper: Tensor, inject: Tensor };
@@ -1159,9 +1224,12 @@ pub const GatedResidual = struct {
         const hc = cfg.hc_count;
         const H = cfg.hidden_size;
         const h4 = hyper.reshape(.{ B, T, hc, H });
-        const normed = rmsNorm(h4, self.norm_w.reshape(.{ hc, H }), cfg.rms_norm_eps).reshape(.{ B, T, hc * H });
-        const m = dense(dense(normed, self.mix_down).scale(1.0 / @as(f64, @floatFromInt(hc))).silu(), self.mix_up).sigmoid();
-        const mixed = m.reshape(.{ B, T, hc, H }).mul(normed.reshape(.{ B, T, hc, H })).sumAxis(2).scale(1.0 / @as(f64, @floatFromInt(hc))).reshape(.{ B, T, H });
+        const f3 = useFused3() and B == 1 and T == 1 and hc == 4 and H == 2048;
+        const normed = if (f3) fused.hcNorm(4, 2048, 1e-6, hyper.reshape(.{ 1, hc * H }), self.norm_w).reshape(.{ B, T, hc * H }) else rmsNorm(h4, self.norm_w.reshape(.{ hc, H }), cfg.rms_norm_eps).reshape(.{ B, T, hc * H });
+        const f4 = f3 and useFused4() and self.mix_down.sym != null and cfg.hc_lowrank == 256;
+        const hidden = if (f4) fused.hcDown(256, 8192, 4, normed.reshape(.{ 1, hc * H }), self.mix_down.q, self.mix_down.sym.?.sc).reshape(.{ B, T, cfg.hc_lowrank }) else dense(normed, self.mix_down).scale(1.0 / @as(f64, @floatFromInt(hc))).silu();
+        const m_raw = dense(hidden, self.mix_up);
+        const mixed = if (f3) fused.hcMix(4, 2048, m_raw.reshape(.{ 1, hc * H }), normed.reshape(.{ 1, hc * H })).reshape(.{ B, T, H }) else m_raw.sigmoid().reshape(.{ B, T, hc, H }).mul(normed.reshape(.{ B, T, hc, H })).sumAxis(2).scale(1.0 / @as(f64, @floatFromInt(hc))).reshape(.{ B, T, H });
         const inj = dense(normed, self.inject_w.?).scale(1.0 / @as(f64, @floatFromInt(hc))).sigmoid().scale(2);
         return .{ .mixed = mixed, .hyper = hyper, .inject = inj };
     }
@@ -1924,7 +1992,7 @@ fn initGatedResidual(rnd: std.Random, cfg: Config, use_combine: bool) GatedResid
         .norm_w = constTensor(&.{hcH}, 0),
         .mix_down = qw(randTensor(rnd, &.{ hcH, cfg.hc_lowrank }, 0.02)),
         .mix_up = qw(randTensor(rnd, &.{ cfg.hc_lowrank, hcH }, 0.02)),
-        .inject_w = if (use_combine) randTensor(rnd, &.{ hcH, cfg.hc_count }, 0.02) else null,
+        .inject_w = if (use_combine) QW{ .q = randTensor(rnd, &.{ hcH, cfg.hc_count }, 0.02), .s = null } else null,
     };
 }
 

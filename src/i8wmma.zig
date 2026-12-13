@@ -414,3 +414,73 @@ pub fn gemvSym(comptime MT: i64, comptime KSPLIT: i64, M: i64, N: i64, K: i64, x
     ).y;
     return Tensor.fromZml(y);
 }
+
+/// Sprint 12.8: small-N exact-dequant Q8_0 GEMV (decode M=1), single CTA.
+/// N in {4,32} (inject_w, ssm b/a): too small for gemvSym's 128-channel grid.
+/// 128 threads = N channels x (128/N) K-splits; each thread accumulates its
+/// group range sequentially (exact f32 dequant dot, same group order as
+/// gemvSym), LDS left-fold over splits. Weights stay packed i8+f16 sc.
+pub fn gemvSymSmall(comptime N: i64, comptime K: i64, x: Tensor, q: Tensor, sc: Tensor) Tensor {
+    comptime {
+        if (@mod(128, N) != 0) @compileError("gemvSymSmall: N must divide 128");
+        if (@mod(K, 128) != 0) @compileError("gemvSymSmall: K must be multiple of 128");
+        if (@mod(@divExact(K, 32), @divExact(128, N)) != 0) @compileError("gemvSymSmall: groups must split evenly");
+        if (@mod(@divExact(@divExact(K, 32), @divExact(128, N)), 4) != 0) @compileError("gemvSymSmall: groups/split must be multiple of 4");
+    }
+    const S = struct {
+        const Cfg = struct {};
+        const Kernel = fly.Kernel(Cfg, .{
+            .name = "q8_gemv_small",
+            .inputs = &.{ "x", "q", "sc" },
+            .outputs = &.{"y"},
+            .run = run,
+        });
+        fn run(b: *fly.Builder, cfg: Cfg) fly.FinishError!void {
+            _ = cfg;
+            const parts = @divExact(128, N);
+            const nG = @divExact(K, 32);
+            const gp = @divExact(nG, parts);
+            const args = Kernel.args(b);
+            const fzero = b.constant(.f32, 0.0);
+            const tid = b.threadId(.x).to(.i64);
+            const ch = tid.divUnsigned(parts);
+            const part = tid.remUnsigned(parts);
+            const lds_x = b.sharedArray(.f32, K, 16);
+            const lds_p = b.sharedArray(.f32, 128, 16);
+            inline for (0..@divExact(K, 128)) |it| {
+                const idx = tid.add(it * 128);
+                lds_x.emitIter().addOffset(idx).ptrStore(args.x.emitIter().addOffset(idx).ptrLoad());
+            }
+            b.barrier();
+            var acc = fzero;
+            const g_lo = part.mul(gp);
+            inline for (0..@divExact(gp, 4)) |it| {
+                const g0 = g_lo.add(it * 4);
+                inline for (0..4) |u| {
+                    const wv = args.q.emitIter().addOffset(ch.mul(K)).addOffset(g0.add(u).mul(32)).view(fly.L(32, 1)).load().to(.f32);
+                    const scv = args.sc.emitIter().addOffset(ch.mul(nG)).addOffset(g0).addOffset(u).ptrLoad().to(.f32);
+                    const xv = lds_x.emitIter().addOffset(g0.add(u).mul(32)).view(fly.L(32, 1)).load();
+                    acc = acc.add(scv.mul(wv.mul(xv).reduce(.add)));
+                }
+            }
+            lds_p.emitIter().addOffset(tid).ptrStore(acc);
+            b.barrier();
+            var emit = b.openIf(tid.cmp(.lt, N));
+            {
+                var sum = lds_p.emitIter().addOffset(tid.mul(parts)).ptrLoad();
+                inline for (1..@intCast(parts)) |s| {
+                    sum = sum.add(lds_p.emitIter().addOffset(tid.mul(parts)).addOffset(@as(i64, @intCast(s))).ptrLoad());
+                }
+                args.y.emitIter().addOffset(tid).ptrStore(sum);
+                emit.close();
+            }
+        }
+    };
+    const y = S.Kernel.call(
+        .{ .x = x.z, .q = q.z, .sc = sc.z },
+        .{ .y = .init(.{ 1, N }, .f32) },
+        .{ .cfg = .{}, .grid = .{ 1, 1, 1 }, .threads = 128 },
+    ).y;
+    return Tensor.fromZml(y);
+}
+
