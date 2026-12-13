@@ -33,12 +33,7 @@ print(answer[:6000])   # then print further slices, or fs.read the file
 # Multi-turn: messages.append({"role":"assistant","content":answer});
 #             messages.append({"role":"user","content":followup}); re-create.
 ```
-- **max_tokens=16000** (long answers; 8000 truncated). Also persist to file and read
-  in slices — the execute tool elides >~10k chars of stdout.
-- Give it: project layout summary, the real source files (remote via rfile), measured
-  numbers, DSL/API constraints, and numbered concrete questions. It reviews kernels
-  well (caught a real decay-ordering bug in gdnRec, 2026-12).
-- Append messages for follow-ups; keep the conversation in kernel vars across cells.
+- **max_tokens=64000** read the whole response
 
 ## Compaction rule
 When this session compacts, the handoff summary MUST point to this file
