@@ -117,14 +117,20 @@ fn accBoth(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, l
         b.barrier();
         const lc_g = wave.mul(16).add(lane16);
         const lc_u = lc_g.add(64);
+        // 13.4 VecG: one 16B load per lane covers all GU_UNROLL groups of its
+        // channel (sc[channel, g0..g0+7] contiguous) — 4 b128 vs 32 scalar
+        // loads per block. Same line reuse, same shuffles, exact values.
+        const scg8 = args.sc.emitIter().addOffset(sc_row_g.add(g0)).view(fly.L(GU_UNROLL, 1)).load();
+        const mng8 = args.mn.emitIter().addOffset(sc_row_g.add(g0)).view(fly.L(GU_UNROLL, 1)).load();
+        const scu8 = args.sc.emitIter().addOffset(sc_row_u.add(g0)).view(fly.L(GU_UNROLL, 1)).load();
+        const mnu8 = args.mn.emitIter().addOffset(sc_row_u.add(g0)).view(fly.L(GU_UNROLL, 1)).load();
         inline for (0..GU_UNROLL) |u| {
-            const g = g0.add(u);
             const dx = lds_xd.emitIter().addOffset(u * 16).addOffset(lane16).ptrLoad();
             const qs = lds_xs.emitIter().addOffset(u * 16).addOffset(lane16).ptrLoad().to(.f32);
-            const scg_own = args.sc.emitIter().addOffset(sc_row_g.add(g)).ptrLoad().to(.f32);
-            const mng_own = args.mn.emitIter().addOffset(sc_row_g.add(g)).ptrLoad().to(.f32);
-            const scu_own = args.sc.emitIter().addOffset(sc_row_u.add(g)).ptrLoad().to(.f32);
-            const mnu_own = args.mn.emitIter().addOffset(sc_row_u.add(g)).ptrLoad().to(.f32);
+            const scg_own = scg8.extract(u).to(.f32);
+            const mng_own = mng8.extract(u).to(.f32);
+            const scu_own = scu8.extract(u).to(.f32);
+            const mnu_own = mnu8.extract(u).to(.f32);
             var scg_v = fzero.splat(8);
             var mng_v = fzero.splat(8);
             var scu_v = fzero.splat(8);
