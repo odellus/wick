@@ -1236,5 +1236,33 @@ WMMA, and the cheap symmetric correction beats the f16-dequant path. Covers the
 profile). 12.3 integrates gemmSym into the model dense layers + measures
 residency drop + logit-closeness gate.
 
+## 29. Sprint 12.3 — native Q8_0 packed loading + integer dense GEMM on REAL weights
+
+`gguf.q80Pack(raw, out_q, out_sc)`: lossless extract of Q8_0 blocks (f16 scale @0,
+32 i8 codes @2, 34 B/block) — no dequant, no requant. Keeps GGUF `[out,in]`
+row-major = gemmSym `[N,K]` layout (NO transpose; group-of-32 along in=K).
+`Loader.q80packed(name,in,out)` emits `q[out,in] i8 + sc[out,in/32] f16`.
+
+**q8_dense_probe (real UD-Q4_K_M shards, gfx1151):**
+- Lossless: ALL **413 Q8_0 2D dense tensors, 2,259,943,424 elements**, worst
+  rel RMS vs f32 dequant = **0.0** (exact codes + exact f16 scale bits).
+- Real-weight GEMM, `blk.0.attn_qkv_gate` **N=12288 K=2048, M=16** (the dominant
+  dense weight: 30 GDN layers x 12288x2048):
+
+| path | ms (M16) | rel_RMS vs Q8 ref | close_frac |
+|---|---|---|---|
+| **gemmSym i8-WMMA (packed Q8_0)** | **0.317-0.321** | **2.07e-4** | **1.0** |
+| f16-dequant XLA gemm | 0.961-0.987 | — | — |
+
+**= 3.0-3.1x on the real dominant dense weight** (bigger than the 1.33-1.41x
+synthetic N2048/K2048 beat: larger N amortizes the quantize prologue + better
+grid occupancy; f16 path pays dequant of 25M weights per call). Shallow K=256
+(output_hc_up N8192) is 0.96x — quantize prologue dominates; keep f16 there or
+fold into 12.5 fusion. Q8_0 dense inventory: attn_qkv_gate (2048,12288) x30,
+attn_q (2048,8192) x10, attn_k/v (2048,512) x10, attn_output/ssm_out (4096,2048)
+x40, ssm_beta_alpha (2048,64) x30, shexp gate/up (2048,512) + down (512,2048) x40,
+hc up (256,8192) x80, hc down_inject (8192,260) x80 (N=260 not %64 — stays f16
+or pad), output.weight (2048,248320) = lm_head (already i8 path).
+
 
 
