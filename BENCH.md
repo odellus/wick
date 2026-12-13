@@ -1361,3 +1361,11 @@ parity at the dispatch floor; the KS=8 merge adds ~8 small dispatches/layer
 that offset the attention savings). T=1 prefill: 46.1 vs 47.6 ms/tok (~parity).
 **Decode lever remains 12.5 whole-step capture** (per-layer exe launches
 dominate: ~50 runner.run/token). 72 tests pass; odd-L (272) probe case passes.
+
+**Combined gate (WICK_SELFTEST=1 WICK_I8WMMA=1 WICK_I8DENSE=1 WICK_FLASH=1):**
+GREEDY32 bit-exact ✓, France affine ≥75% ✓, diverse i8wmma-chunked logit 15.8906
+vs f16-grouped ref 15.7109 → Δ0.18 < 0.5 ✓ (the 0.64 printed is vs f16-T1, a
+different informational reference). TTFT 256 chunked 869 ms (3.4 ms/tok);
+T=1 56.5 ms/tok = 16.7x. Decode 16.86 tok/s (clock-ramp variance band).
+Confirms i8dense+flash interaction is clean: f32 activations into the flash
+kernel's .to(.f16) path reproduce GREEDY32 exactly. All three levers compose.
