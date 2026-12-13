@@ -92,9 +92,9 @@ fn runGemm(alloc: std.mem.Allocator, io: std.Io, comptime N: i64, comptime K: i6
     const ys = try yb.toSliceAlloc(alloc, io);
     defer ys.free(alloc);
     var se: f64 = 0; var sr: f64 = 0; var close: usize = 0;
-    const yi = ys.constItems(f16);
+    const yi = ys.constItems(f32);
     for (0..@intCast(M * N)) |i| {
-        const yv: f32 = @floatCast(yi[i]);
+        const yv: f32 = yi[i];
         const df: f64 = yv - ref[i];
         se += df * df;
         sr += @as(f64, ref[i]) * ref[i];
@@ -124,7 +124,10 @@ fn runGemm(alloc: std.mem.Allocator, io: std.Io, comptime N: i64, comptime K: i6
     // Decode GEMV (M=1): exact dequant, no activation quantization.
     const Gns = struct {
         fn gemv(xx: Tensor, qq: Tensor, scc: Tensor) Tensor {
-            return wick.i8wmma.gemvSym(1, 1, N, K, WT.fromZml(xx), WT.fromZml(qq), WT.fromZml(scc)).z;
+            const KS: i64 = if (N >= 4096) 1 else if (N >= 2048) 2 else if (N >= 1024) 4 else 8;
+            const p = wick.i8wmma.gemvSym(1, KS, 1, N, K, WT.fromZml(xx), WT.fromZml(qq), WT.fromZml(scc));
+            const s = if (KS == 1) p.reshape(.{ 1, N }) else p.sumAxis(0);
+            return s.z;
         }
         fn f16v(xx: Tensor, qq: Tensor, scc: Tensor) Tensor {
             const qw = WT.fromZml(qq).convert(.f16);
@@ -155,9 +158,9 @@ fn runGemm(alloc: std.mem.Allocator, io: std.Io, comptime N: i64, comptime K: i6
     const ygs = try yg.toSliceAlloc(alloc, io);
     defer ygs.free(alloc);
     var gse: f64 = 0; var gsr: f64 = 0; var gclose: usize = 0;
-    const ygi = ygs.constItems(f16);
+    const ygi = ygs.constItems(f32);
     for (0..@intCast(N)) |i| {
-        const yv: f32 = @floatCast(ygi[i]);
+        const yv: f32 = ygi[i];
         const df: f64 = yv - ref1[i];
         gse += df * df;
         gsr += @as(f64, ref1[i]) * ref1[i];
@@ -257,6 +260,9 @@ pub fn main(init: std.process.Init) !void {
     var pick_out: i64 = 0;
     var pick_q: ?[]u8 = null;
     var pick_sc: ?[]f16 = null;
+    var pick2_name: ?[]const u8 = null;
+    var pick2_q: ?[]u8 = null;
+    var pick2_sc: ?[]f16 = null;
     for ([_][]const u8{ SHARD, SHARD2 }) |path| {
         var file = try gguf.File.open(alloc, io, path);
         defer file.close(io);
@@ -292,6 +298,11 @@ pub fn main(init: std.process.Init) !void {
                 log.err("{s}: rel RMS {d:.10} >= 1e-6 (not lossless)", .{ info.name, rms });
                 return error.Q80PackMismatch;
             }
+            if (pick2_name == null and out == 512 and in == 2048) {
+                pick2_name = info.name;
+                pick2_q = try alloc.dupe(u8, q);
+                pick2_sc = try alloc.dupe(f16, sc);
+            }
             const want = std.mem.indexOf(u8, info.name, "attn_qkv_gate") != null;
             if (@rem(out, 64) == 0 and in >= 256 and in <= 4096 and out >= 2048 and
                 (pick_name == null or (want and std.mem.indexOf(u8, pick_name.?, "attn_qkv_gate") == null)))
@@ -322,6 +333,13 @@ pub fn main(init: std.process.Init) !void {
     if (!ran) {
         log.err("picked shape N={d} K={d} not in SHAPES table", .{ pick_out, pick_in });
         return error.ShapeNotInTable;
+    }
+    if (pick2_name) |n2| {
+        const q2 = pick2_q.?;
+        defer alloc.free(q2);
+        const sc2 = pick2_sc.?;
+        defer alloc.free(sc2);
+        try runGemm(alloc, io, 512, 2048, n2, q2, sc2);
     }
     log.info("NATIVE Q8_0 PACKED LOADING + INTEGER DENSE GEMM ON REAL WEIGHTS: PASS", .{});
 }

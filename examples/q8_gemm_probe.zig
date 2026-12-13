@@ -111,9 +111,9 @@ pub fn main(init: std.process.Init) !void {
     defer ys.free(allocator);
     var max_abs: f32 = 0; var close: usize = 0;
     var se_q8: f64 = 0; var se_true: f64 = 0; var ref_pow: f64 = 0;
-    const yitems = ys.constItems(f16);
+    const yitems = ys.constItems(f32);
     for (0..M * N) |i| {
-        const yv: f32 = @floatCast(yitems[i]);
+        const yv: f32 = yitems[i];
         const d = @abs(yv - ref_q8[i]);
         max_abs = @max(max_abs, d);
         if (d <= 0.02 or d <= 0.02 * @abs(ref_q8[i])) close += 1;

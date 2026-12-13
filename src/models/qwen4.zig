@@ -141,21 +141,33 @@ fn denseSym(x: Tensor, q: Tensor, sc: Tensor) Tensor {
     const M: i64 = @intCast(@divExact(x.count(), @as(usize, @intCast(in))));
     const N = q.dim(0);
     const xdt = x.dtype();
-    const xf = if (xdt != .f16) x.convert(.f16) else x;
-    const xr = xf.reshape(.{ M, in });
+    const xr = x.reshape(.{ M, in });
     // Small M (decode 1, spec 2, MTP 3, short prefill): exact-dequant GEMV,
-    // no activation quantization noise. Large M: i8-WMMA gemmSym (3x beat).
-    const y = if (M == 1) i8wmma.gemvSym(1, M, N, in, xr, q, sc)
-        else if (M == 2) i8wmma.gemvSym(2, M, N, in, xr, q, sc)
-        else if (M <= 4) i8wmma.gemvSym(4, M, N, in, xr, q, sc)
-        else if (M <= 8) i8wmma.gemvSym(8, M, N, in, xr, q, sc)
-        else blk: {
-            const q8 = i8wmma.quantize(1, M, in, xr);
-            break :blk i8wmma.gemmSym(M, N, in, q8.xq, q8.xd, q, sc);
-        };
+    // no activation quantization noise. Split-K keeps >=32 CTAs for small N
+    // (deterministic: partials reduced by XLA sumAxis in fixed order).
+    // Large M: i8-WMMA gemmSym (1.6x vs f16-resident, 3.2x vs dequant).
+    const y = if (M <= 8) blk: {
+        const ks_want = std.math.clamp(@divTrunc(4096, N), 1, 16);
+        var ks: i64 = 1;
+        while (ks * 2 <= ks_want and @rem(in, ks * 2 * 128) == 0) ks *= 2;
+        var part: Tensor = undefined;
+        inline for (.{ 1, 2, 4, 8, 16 }) |KS| {
+            if (ks == KS) {
+                part = if (M == 1) i8wmma.gemvSym(1, KS, M, N, in, xr, q, sc)
+                    else if (M == 2) i8wmma.gemvSym(2, KS, M, N, in, xr, q, sc)
+                    else if (M <= 4) i8wmma.gemvSym(4, KS, M, N, in, xr, q, sc)
+                    else i8wmma.gemvSym(8, KS, M, N, in, xr, q, sc);
+            }
+        }
+        break :blk if (ks == 1) part.reshape(.{ M, N }) else part.sumAxis(0);
+    } else blk: {
+        const q8 = i8wmma.quantize(1, M, in, xr);
+        break :blk i8wmma.gemmSym(M, N, in, q8.xq, q8.xd, q, sc);
+    };
     var d = dimsCopy(x);
     d[x.rank() - 1] = N;
-    return y.convert(xdt).reshape(d[0..x.rank()]);
+    const yr = if (y.dtype() != xdt) y.convert(xdt) else y;
+    return yr.reshape(d[0..x.rank()]);
 }
 
 fn denseT(x: Tensor, w: Tensor) Tensor {

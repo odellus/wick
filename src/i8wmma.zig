@@ -313,14 +313,14 @@ pub fn gemmSym(M: i64, N: i64, K: i64, xq: Tensor, xd: Tensor, q: Tensor, sc: Te
                 const tok = token_base.add(lane16);
                 const ch = chan_base.add(v * 2).add(half);
                 var guard = b.openIf(tok.cmp(.lt, nM));
-                args.y.emitIter().addOffset(tok.mul(nN).add(ch)).ptrStore(acc.extract(v).to(.f16));
+                args.y.emitIter().addOffset(tok.mul(nN).add(ch)).ptrStore(acc.extract(v));
                 guard.close();
             }
         }
     };
     const y = S.Kernel.call(
         .{ .xq = xq.z, .xd = xd.z, .q = q.z, .sc = sc.z },
-        .{ .y = .init(.{ M, N }, .f16) },
+        .{ .y = .init(.{ M, N }, .f32) },
         .{ .cfg = .{ .M = M, .N = N, .K = K }, .grid = .{ @intCast(@divExact(N, 64)), @intCast(@divTrunc(M + 15, 16)), 1 }, .threads = 128 },
     ).y;
     return Tensor.fromZml(y);
@@ -331,9 +331,11 @@ pub fn gemmSym(M: i64, N: i64, K: i64, xq: Tensor, xd: Tensor, q: Tensor, sc: Te
 /// 128 channels/CTA, 128 threads (1 channel/lane), 4 groups (128 K) per iter:
 /// coalesced 16B cooperative staging to LDS [chan][132B] (pad 4 -> row stride
 /// 33 dwords, gcd(33,32)=1 -> conflict-free lane reads; uniform store banks).
-/// MT comptime token tile (masked rows contribute 0); dispatch picks MT>=M at
-/// trace time. Bandwidth-bound: 1.0625 B/wt vs 2 B/wt f16-resident.
-pub fn gemvSym(comptime MT: i64, M: i64, N: i64, K: i64, x: Tensor, q: Tensor, sc: Tensor) Tensor {
+/// KSPLIT-way deterministic split-K over grid.y (small N would otherwise get
+/// only N/128 CTAs): partials [KSPLIT,M,N] f32, reduced by XLA sumAxis(0) in
+/// fixed order. MT comptime token tile (masked rows contribute 0).
+/// Bandwidth-bound: 1.0625 B/wt vs 2 B/wt f16-resident.
+pub fn gemvSym(comptime MT: i64, comptime KSPLIT: i64, M: i64, N: i64, K: i64, x: Tensor, q: Tensor, sc: Tensor) Tensor {
     const S = struct {
         const Cfg = struct { M: i64, N: i64, K: i64 };
         const Kernel = fly.Kernel(Cfg, .{
@@ -347,11 +349,13 @@ pub fn gemvSym(comptime MT: i64, M: i64, N: i64, K: i64, x: Tensor, q: Tensor, s
             const nN = cfg.N;
             const nK = cfg.K;
             const nG = @divExact(nK, 32);
+            const nGK = @divExact(nG, KSPLIT);
             const args = Kernel.args(b);
             const fzero = b.constant(.f32, 0.0);
             const tid = b.threadId(.x).to(.i64);
             const wave = tid.divUnsigned(32);
             const lane = tid.remUnsigned(32);
+            const ks = b.blockId(.y).to(.i64);
             const chan_base = b.blockId(.x).to(.i64).mul(128);
             const chan = chan_base.add(wave.mul(32)).add(lane);
             const chan_local = wave.mul(32).add(lane);
@@ -359,7 +363,8 @@ pub fn gemvSym(comptime MT: i64, M: i64, N: i64, K: i64, x: Tensor, q: Tensor, s
             const lds_x = b.sharedArray(.f32, MT * 128, 16);
             const w_lc = tid.divUnsigned(8);
             const w_j = tid.remUnsigned(8);
-            var loop = b.openFor(b.constant(.i64, 0), b.constant(.i64, nG), b.constant(.i64, 4), .{fzero.splat(MT)});
+            const g_lo = ks.mul(nGK);
+            var loop = b.openFor(g_lo, g_lo.add(nGK), b.constant(.i64, 4), .{fzero.splat(MT)});
             {
                 const g0 = loop.iv;
                 // Weight staging: 128 channels x 128B (4 groups), 16B/thread,
@@ -397,15 +402,15 @@ pub fn gemvSym(comptime MT: i64, M: i64, N: i64, K: i64, x: Tensor, q: Tensor, s
             const acc = loop.results[0];
             inline for (0..MT) |m| {
                 var guard = b.openIf(b.constant(.i64, m).cmp(.lt, nM));
-                args.y.emitIter().addOffset(b.constant(.i64, m).mul(nN).add(chan)).ptrStore(acc.extract(m).to(.f16));
+                args.y.emitIter().addOffset(ks.mul(nM).add(m).mul(nN).add(chan)).ptrStore(acc.extract(m));
                 guard.close();
             }
         }
     };
     const y = S.Kernel.call(
         .{ .x = x.z, .q = q.z, .sc = sc.z },
-        .{ .y = .init(.{ M, N }, .f16) },
-        .{ .cfg = .{ .M = M, .N = N, .K = K }, .grid = .{ @intCast(@divExact(N, 128)), 1, 1 }, .threads = 128 },
+        .{ .y = .init(.{ KSPLIT, M, N }, .f32) },
+        .{ .cfg = .{ .M = M, .N = N, .K = K }, .grid = .{ @intCast(@divExact(N, 128)), KSPLIT, 1 }, .threads = 128 },
     ).y;
     return Tensor.fromZml(y);
 }
