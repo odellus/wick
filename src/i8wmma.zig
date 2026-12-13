@@ -298,7 +298,7 @@ fn weightFragPacked(packed16: fly.Value, comptime ks: i64) fly.Value {
 /// 13.3b: accBoth with direct-global fragment-native weights (no weight LDS,
 /// no cooperative staging, no interleave). Activation staging + VecG metadata
 /// + affine correction unchanged from accBoth.
-fn accBothP(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, lds_xd: fly.Value, lds_xs: fly.Value, sc_row_g: fly.Value, sc_row_u: fly.Value, token_base: fly.Value, lane16: fly.Value, half: fly.Value, wave: fly.Value, e: fly.Value, blk: fly.Value, comptime M: i64, comptime G: i64, comptime I: i64, comptime K: i64) struct { gate: fly.Value, up: fly.Value } {
+fn accBothP(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, lds_xd: fly.Value, lds_xs: fly.Value, sc_row_g: fly.Value, sc_row_u: fly.Value, token_base: fly.Value, lane16: fly.Value, half: fly.Value, wave: fly.Value, e: fly.Value, blk: fly.Value, comptime M: i64, comptime G: i64, comptime I: i64) struct { gate: fly.Value, up: fly.Value } {
     const fzero = b.constant(.f32, 0.0);
     const izero = b.constant(.i32, 0);
     const tid = b.threadId(.x).to(.i64);
@@ -399,7 +399,7 @@ pub fn gateUpP(comptime E: i64, comptime M: i64, comptime I: i64, comptime K: i6
             const lds_xq = b.sharedArray(.i8, 8 * 2 * 16 * 16, 16);
             const lds_xd = b.sharedArray(.f32, 8 * 16, 16);
             const lds_xs = b.sharedArray(.i32, 8 * 16, 16);
-            const r2 = accBothP(b, args, atom, lds_xq, lds_xd, lds_xs, sc_row, sc_row_u, token_base, lane16, half, wave, e, blk, M, G, I, K);
+            const r2 = accBothP(b, args, atom, lds_xq, lds_xd, lds_xs, sc_row, sc_row_u, token_base, lane16, half, wave, e, blk, M, G, I);
             const gate = r2.gate;
             const up = r2.up;
             inline for (0..8) |v| {
