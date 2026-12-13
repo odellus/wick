@@ -148,6 +148,9 @@ pub const Engine = struct {
     pcgb_exe: ?zml.Exe, pcqb_exe: ?zml.Exe,
     pcga_run: ?zml.Exe.Runner, pcqa_run: ?zml.Exe.Runner,
     pcgb_run: ?zml.Exe.Runner, pcqb_run: ?zml.Exe.Runner,
+    // Whole-step decode (12.5): single-exe T=2 verify + MTP draft/catch.
+    ws_v2exe: ?*zml.Exe, ws_mdexe: ?*zml.Exe, ws_ccexe: ?*zml.Exe,
+    ws_v2run: ?zml.Exe.Runner, ws_mdrun: ?zml.Exe.Runner, ws_ccrun: ?zml.Exe.Runner,
     pce_run: zml.Exe.Runner, pcg_run: zml.Exe.Runner, pcq_run: zml.Exe.Runner, pcp_run: zml.Exe.Runner,
     pcra_run: zml.Exe.Runner, pcl_run: zml.Exe.Runner,
     mce_run: zml.Exe.Runner, mc_run: zml.Exe.Runner, mcra_run: zml.Exe.Runner,
@@ -167,7 +170,7 @@ pub const Engine = struct {
     cand: i32,
     st_spec_layers: []q4.LayerState,
 
-    pub fn init(alloc: std.mem.Allocator, io: std.Io, platform: *zml.Platform, use_i8: bool) !Engine {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, platform: *zml.Platform, use_i8: bool) !*Engine {
         @setEvalBranchQuota(1_000_000);
         const cfg: q4.Config = .{};
         var file = try gguf.File.open(alloc, io, SHARD);
@@ -321,9 +324,47 @@ pub const Engine = struct {
             pcqb_exe = try wick.jit(q4.Model.QsaPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[35]), hyperC, wick.lower(st_spec.layers[3].full), cosC, sinC, posC_spec }, .{});
             errdefer if (pcqb_exe) |*e| e.deinit();
         }
+        // Whole-step decode (12.5): one exe for the full T=2 verify, one for
+        // the MTP draft, one for catch-up. Gated by WICK_WHOLESTEP.
+        var ws_v2exe: ?*zml.Exe = null;
+        var ws_mdexe: ?*zml.Exe = null;
+        var ws_ccexe: ?*zml.Exe = null;
+        if (q4.useWholeStep() and has_ple and has_mtp) {
+            if (ple_layer != 1) @panic("whole-step decode expects PLE at layer 1");
+            var wspec: [40]q4.Layer = undefined;
+            var sspec: [40]q4.LayerState = undefined;
+            for (0..cfg.num_layers) |i| {
+                wspec[i] = decodeSpec(loaded.spec.layers[i]);
+                sspec[i] = st_spec.layers[i];
+            }
+            const v2p = try std.heap.page_allocator.create(zml.Exe);
+            v2p.* = try wick.jit(q4.Model.VerifyAll2(cfg, 1).f).compile(alloc, io, platform, .{
+                wick.lower(wspec), wick.lower(loaded.spec.embed), wick.lower(loaded.spec.final_mix),
+                wick.lower(loaded.spec.lm_head), wick.lower(loaded.ple.?),
+                wick.lower(sspec), wick.lower(ple_st_spec), ple_emb2, ids2, pos2_spec, .init(.{}, .i32),
+            }, .{});
+            ws_v2exe = v2p;
+            errdefer if (ws_v2exe) |e| { e.deinit(); std.heap.page_allocator.destroy(e); };
+            const mdp = try std.heap.page_allocator.create(zml.Exe);
+            mdp.* = try wick.jit(q4.DraftAll(cfg).f).compile(alloc, io, platform, .{
+                wick.lower(loaded.mtp.?), wick.lower(loaded.spec.embed), wick.lower(loaded.spec.lm_head),
+                mids1, mhyper1, wick.lower(mtp_st_spec), mpos_spec,
+            }, .{});
+            ws_mdexe = mdp;
+            errdefer if (ws_mdexe) |e| { e.deinit(); std.heap.page_allocator.destroy(e); };
+            const ccp = try std.heap.page_allocator.create(zml.Exe);
+            ccp.* = try wick.jit(q4.CatchAll(cfg).f).compile(alloc, io, platform, .{
+                wick.lower(loaded.mtp.?), wick.lower(loaded.spec.embed), mids1, chyp_spec,
+                wick.lower(mtp_st_spec), cpos_spec,
+            }, .{});
+            ws_ccexe = ccp;
+            errdefer if (ws_ccexe) |e| { e.deinit(); std.heap.page_allocator.destroy(e); };
+            log.info("compiled whole-step T=2 verify + MTP draft/catch executables (12.5)", .{});
+        }
         log.info("compiled decode + T=2 spec + C={d} grouped prefill + catch-up executables", .{PREFILL_C});
 
-        const self: Engine = .{
+        const self = try std.heap.page_allocator.create(Engine);
+        self.* = .{
             .alloc = alloc, .io = io, .platform = platform, .cfg = cfg,
             .file = file, .file2 = file2, .files = files, .loaded = loaded,
             .wbufs = wbufs, .ple_wbufs = ple_wbufs, .mtp_wbufs = mtp_wbufs,
@@ -337,23 +378,16 @@ pub const Engine = struct {
             .pcra_exe = pcra_exe, .pcl_exe = pcl_exe, .mce_exe = mce_exe, .mc_exe = mc_exe, .mcra_exe = mcra_exe,
             .pcga_exe = pcga_exe, .pcqa_exe = pcqa_exe,
             .pcgb_exe = pcgb_exe, .pcqb_exe = pcqb_exe,
-            .pcga_run = if (pcga_exe) |e| try e.runner(alloc) else null,
-            .pcqa_run = if (pcqa_exe) |e| try e.runner(alloc) else null,
-            .pcgb_run = if (pcgb_exe) |e| try e.runner(alloc) else null,
-            .pcqb_run = if (pcqb_exe) |e| try e.runner(alloc) else null,
-            .e1run = try e1exe.runner(alloc), .rarun = try raexe.runner(alloc),
-            .gsrun = try gsexe.runner(alloc), .qsrun = try qsexe.runner(alloc),
-            .h1run = try h1exe.runner(alloc), .p1run = try p1exe.runner(alloc),
-            .mrun = try mexe.runner(alloc), .errun = try erexe.runner(alloc),
-            .e2run = try e2exe.runner(alloc), .g2run = try g2exe.runner(alloc),
-            .q2run = try q2exe.runner(alloc), .p2run = try p2exe.runner(alloc),
-            .h2run = try h2exe.runner(alloc), .r0run = try r0exe.runner(alloc),
-            .r1run = try r1exe.runner(alloc), .crun = try cexe.runner(alloc),
-            .pce_run = try pce_exe.runner(alloc), .pcg_run = try pcg_exe.runner(alloc),
-            .pcq_run = try pcq_exe.runner(alloc), .pcp_run = try pcp_exe.runner(alloc),
-            .pcra_run = try pcra_exe.runner(alloc), .pcl_run = try pcl_exe.runner(alloc),
-            .mce_run = try mce_exe.runner(alloc), .mc_run = try mc_exe.runner(alloc),
-            .mcra_run = try mcra_exe.runner(alloc),
+            .pcga_run = null, .pcqa_run = null, .pcgb_run = null, .pcqb_run = null,
+            .ws_v2exe = ws_v2exe, .ws_mdexe = ws_mdexe, .ws_ccexe = ws_ccexe,
+            .ws_v2run = null, .ws_mdrun = null, .ws_ccrun = null,
+            .e1run = undefined, .rarun = undefined, .gsrun = undefined, .qsrun = undefined,
+            .h1run = undefined, .p1run = undefined, .mrun = undefined, .errun = undefined,
+            .e2run = undefined, .g2run = undefined, .q2run = undefined, .p2run = undefined,
+            .h2run = undefined, .r0run = undefined, .r1run = undefined, .crun = undefined,
+            .pce_run = undefined, .pcg_run = undefined, .pcq_run = undefined, .pcp_run = undefined,
+            .pcra_run = undefined, .pcl_run = undefined,
+            .mce_run = undefined, .mc_run = undefined, .mcra_run = undefined,
             .resid = .empty,
             .st = try zeroState(io, platform, cfg),
             .ple_conv_b = try zeroBuf(io, platform, .init(.{ 1, ple_hist, hcH }, .f32)),
@@ -367,6 +401,39 @@ pub const Engine = struct {
             .dh_prev = null, .cand = 0,
             .st_spec_layers = st_spec.layers,
         };
+        // Runners point to the heap-stable Engine exe fields (not init locals).
+        self.e1run = try self.e1exe.runner(alloc);
+        self.rarun = try self.raexe.runner(alloc);
+        self.gsrun = try self.gsexe.runner(alloc);
+        self.qsrun = try self.qsexe.runner(alloc);
+        self.h1run = try self.h1exe.runner(alloc);
+        self.p1run = try self.p1exe.runner(alloc);
+        self.mrun = try self.mexe.runner(alloc);
+        self.errun = try self.erexe.runner(alloc);
+        self.e2run = try self.e2exe.runner(alloc);
+        self.g2run = try self.g2exe.runner(alloc);
+        self.q2run = try self.q2exe.runner(alloc);
+        self.p2run = try self.p2exe.runner(alloc);
+        self.h2run = try self.h2exe.runner(alloc);
+        self.r0run = try self.r0exe.runner(alloc);
+        self.r1run = try self.r1exe.runner(alloc);
+        self.crun = try self.cexe.runner(alloc);
+        self.pce_run = try self.pce_exe.runner(alloc);
+        self.pcg_run = try self.pcg_exe.runner(alloc);
+        self.pcq_run = try self.pcq_exe.runner(alloc);
+        self.pcp_run = try self.pcp_exe.runner(alloc);
+        self.pcra_run = try self.pcra_exe.runner(alloc);
+        self.pcl_run = try self.pcl_exe.runner(alloc);
+        self.mce_run = try self.mce_exe.runner(alloc);
+        self.mc_run = try self.mc_exe.runner(alloc);
+        self.mcra_run = try self.mcra_exe.runner(alloc);
+        self.pcga_run = if (self.pcga_exe) |*e| try e.runner(alloc) else null;
+        self.pcqa_run = if (self.pcqa_exe) |*e| try e.runner(alloc) else null;
+        self.pcgb_run = if (self.pcgb_exe) |*e| try e.runner(alloc) else null;
+        self.pcqb_run = if (self.pcqb_exe) |*e| try e.runner(alloc) else null;
+        self.ws_v2run = if (self.ws_v2exe) |e| try e.runner(alloc) else null;
+        self.ws_mdrun = if (self.ws_mdexe) |e| try e.runner(alloc) else null;
+        self.ws_ccrun = if (self.ws_ccexe) |e| try e.runner(alloc) else null;
         return self;
     }
 
@@ -399,6 +466,12 @@ pub const Engine = struct {
         if (self.pcqb_run) |*r| r.deinit(self.alloc);
         if (self.pcgb_exe) |*e| e.deinit();
         if (self.pcqb_exe) |*e| e.deinit();
+        if (self.ws_v2run) |*r| r.deinit(self.alloc);
+        if (self.ws_mdrun) |*r| r.deinit(self.alloc);
+        if (self.ws_ccrun) |*r| r.deinit(self.alloc);
+        if (self.ws_v2exe) |e| { e.deinit(); std.heap.page_allocator.destroy(e); }
+        if (self.ws_mdexe) |e| { e.deinit(); std.heap.page_allocator.destroy(e); }
+        if (self.ws_ccexe) |e| { e.deinit(); std.heap.page_allocator.destroy(e); }
         self.resid.deinit(self.alloc);
         deinitState(&self.st);
         self.ple_conv_b.deinit();
@@ -677,6 +750,7 @@ pub const Engine = struct {
     /// MTP speculative decode: draft + T=2 batched verify. Emits each committed
     /// token to the sink; stops at IM_END (eos), max_tokens, or MAXLEN.
     pub fn specGenerate(self: *Engine, max_tokens: usize, sink: TokenSink) !void {
+        if (self.ws_v2run != null) return self.specGenerateWS(max_tokens, sink);
         const st1s = blankLayers(self.cfg);
         defer std.heap.page_allocator.free(st1s);
         const st2s = blankLayers(self.cfg);
@@ -812,6 +886,120 @@ pub const Engine = struct {
                 _ = self.hist.pop();
             }
             dh2.deinit(); ca.deinit(); sa.deinit(); cb.deinit(); sb.deinit(); pa_b.deinit(); pb_b.deinit();
+            if (ok and d1 == IM_END) break;
+        }
+        self.dh_prev = dh_prev;
+        self.cand = cand;
+    }
+
+    /// Whole-step speculative decode (12.5): 3 launches per iteration instead
+    /// of ~50. MTP draft (1 exe) -> host argmax d1 -> whole T=2 verify (1 exe,
+    /// all layers + PLE + head + MTP rows) -> accept/rollback -> catch-up (1 exe).
+    fn specGenerateWS(self: *Engine, max_tokens: usize, sink: TokenSink) !void {
+        std.debug.assert(self.cfg.num_layers == 40);
+        var st1s: [40]BLayer = undefined;
+        var st2s: [40]BLayer = undefined;
+        for (0..self.cfg.num_layers) |i| {
+            st1s[i] = if (self.cfg.isFullAttention(i))
+                .{ .full = .{ .K = undefined, .V = undefined, .kgr = undefined, .psum = undefined } }
+            else
+                .{ .linear = .{ .S = undefined, .conv = undefined } };
+            st2s[i] = st1s[i];
+        }
+        var ngen: usize = 0;
+        var dh_prev = self.dh_prev.?;
+        self.dh_prev = null;
+        var cand = self.cand;
+        const v2 = &self.ws_v2run.?;
+        const md = &self.ws_mdrun.?;
+        const cc = &self.ws_ccrun.?;
+        while (ngen < max_tokens) {
+            if (cand == IM_END or sink.stopped()) break;
+            const p = self.pos_val;
+            if (p + 2 > MAXLEN) break;
+            // 1) MTP draft of token p+1 (embed + rope + mtp + head, one exe).
+            var mib = try idsBuf(self.io, self.platform, cand);
+            var mp_b = try zml.Buffer.scalar(self.io, self.platform, p, .i32);
+            var mlog: zml.Buffer = undefined;
+            var mst_out: BFull = undefined;
+            md.run(self.io, .{ self.mtp_wbufs, self.wbufs.embed, self.wbufs.lm_head, mib, dh_prev, self.mst, mp_b }, .{ &mlog, &mst_out }, .{ .wait = true });
+            mib.deinit(); mp_b.deinit();
+            const msl = try mlog.toSliceAlloc(self.alloc, self.io);
+            const d1 = argmaxSlice(msl.bytes[0..self.row_bytes]);
+            msl.free(self.alloc);
+            mlog.deinit();
+            deinitFull(&self.mst);
+            self.mst = mst_out;
+            dh_prev.deinit();
+            // 2) Whole T=2 verify of [cand, d1] at positions p, p+1 (one exe).
+            const ids2d = [2]i32{ cand, d1 };
+            var ib2 = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{2}, .i32), std.mem.asBytes(&ids2d)));
+            var pa_b = try zml.Buffer.scalar(self.io, self.platform, p, .i32);
+            var pb_b = try zml.Buffer.scalar(self.io, self.platform, p + 1, .i32);
+            try self.hist.append(self.alloc, cand);
+            try self.hist.append(self.alloc, d1);
+            const emb_bytes = try gguf.pleEmbed(self.alloc, self.io, &self.files, self.loaded.ple_table.?, self.loaded.ple_meta.?, self.hist.items, @intCast(p), @intCast(p + 2), &self.ple_cache);
+            defer self.alloc.free(emb_bytes);
+            var demb2 = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{ 1, 2, self.cfg.hidden_size }, .f16), emb_bytes));
+            var warr: [40]gguf.BufTree(q4.Layer) = undefined;
+            var sarr: [40]BLayer = undefined;
+            for (0..self.cfg.num_layers) |i| {
+                warr[i] = self.decodeBufs(i);
+                sarr[i] = self.st.layers[i];
+            }
+            var dlog2: zml.Buffer = undefined;
+            var row0: zml.Buffer = undefined;
+            var row1: zml.Buffer = undefined;
+            var ple1: BPle = undefined;
+            var ple2: BPle = undefined;
+            v2.run(self.io, .{ warr, self.wbufs.embed, self.wbufs.final_mix, self.wbufs.lm_head, self.ple_wbufs, sarr, self.ple_conv_b, demb2, ib2, pa_b, pb_b }, .{ &dlog2, &row0, &row1, &st1s, &st2s, &ple1, &ple2 }, .{ .wait = true });
+            ib2.deinit(); demb2.deinit();
+            for (0..self.cfg.num_layers) |i| deinitLayer(&self.st.layers[i]);
+            self.ple_conv_b.deinit();
+            const sl2 = try dlog2.toSliceAlloc(self.alloc, self.io);
+            const y1 = argmaxSlice(sl2.bytes[0..self.row_bytes]);
+            const y2 = argmaxSlice(sl2.bytes[self.row_bytes .. 2 * self.row_bytes]);
+            sl2.free(self.alloc);
+            dlog2.deinit();
+            const ok = y1 == d1;
+            sink.send(cand);
+            ngen += 1;
+            const commit_d1 = ok and ngen < max_tokens and d1 != IM_END;
+            if (commit_d1) {
+                sink.send(d1);
+                ngen += 1;
+            }
+            if (ok) {
+                // 3) Catch-up MTP state for committed d1 (embed + rope + trunk).
+                var cib = try idsBuf(self.io, self.platform, d1);
+                var cst: BFull = undefined;
+                cc.run(self.io, .{ self.mtp_wbufs, self.wbufs.embed, cib, row0, self.mst, pb_b }, .{&cst}, .{ .wait = true });
+                cib.deinit();
+                deinitFull(&self.mst);
+                self.mst = cst;
+                row0.deinit();
+                dh_prev = row1;
+                cand = y2;
+                self.pos_val = p + 2;
+                for (0..self.cfg.num_layers) |i| {
+                    self.st.layers[i] = st2s[i];
+                    deinitLayer(&st1s[i]);
+                }
+                self.ple_conv_b = ple2.conv;
+                ple1.conv.deinit();
+            } else {
+                dh_prev = row0;
+                cand = y1;
+                self.pos_val = p + 1;
+                for (0..self.cfg.num_layers) |i| {
+                    self.st.layers[i] = st1s[i];
+                    deinitLayer(&st2s[i]);
+                }
+                self.ple_conv_b = ple1.conv;
+                ple2.conv.deinit();
+                _ = self.hist.pop();
+            }
+            pa_b.deinit(); pb_b.deinit();
             if (ok and d1 == IM_END) break;
         }
         self.dh_prev = dh_prev;
@@ -1075,8 +1263,11 @@ pub fn main(init: std.process.Init) !void {
 
     // Server always speculates (T=2): lm_head i8 default-on; WICK_I8=0 forces f16.
     const use_i8 = if (init.environ_map.get("WICK_I8")) |v| !std.mem.eql(u8, v, "0") else true;
-    var eng = try Engine.init(alloc, io, platform, use_i8);
-    defer eng.deinit();
+    const eng = try Engine.init(alloc, io, platform, use_i8);
+    defer {
+        eng.deinit();
+        std.heap.page_allocator.destroy(eng);
+    }
     var tk = try wick.tokenizer.Gpt2.init(alloc, eng.file.tokens, eng.file.merges, eng.file.eos_id, eng.file.bos_id, eng.file.pad_id);
     defer tk.deinit();
 
@@ -1222,5 +1413,5 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const port: u16 = if (init.environ_map.get("WICK_PORT")) |p| std.fmt.parseInt(u16, p, 10) catch 8000 else 8000;
-    try serve(&eng, &tk, io, alloc, port);
+    try serve(eng, &tk, io, alloc, port);
 }

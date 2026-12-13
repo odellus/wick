@@ -45,6 +45,13 @@ fn useFlash() bool {
     return std.c.getenv("WICK_FLASH") != null;
 }
 
+/// WICK_WHOLESTEP=1: decode compiles the entire T=2 verify (all layers + PLE +
+/// head + MTP rows) and the MTP draft/catch as single executables (12.5),
+/// collapsing ~50 per-layer runner.run/token into 3 launches.
+pub fn useWholeStep() bool {
+    return std.c.getenv("WICK_WHOLESTEP") != null;
+}
+
 const MAX_RANK = tape.MAX_RANK;
 
 pub const Config = struct {
@@ -1336,6 +1343,32 @@ pub fn MtpStep(comptime cfg: Config) type {
     };
 }
 
+/// Whole MTP draft (12.5): embed row + RoPE + MTP step + lm_head in ONE exe.
+/// Returns draft logits (host argmax -> d1) and the updated MTP KV state.
+pub fn DraftAll(comptime cfg: Config) type {
+    return struct {
+        pub fn f(mtp: Mtp, embed: Tensor, lm_head: QW, ids: Tensor, h_prev: Tensor, st: FullState, pos: Tensor) struct { logits: Tensor, st: FullState } {
+            const emb = embed.convert(.f32).gatherRows(ids).reshape(.{ 1, 1, cfg.hidden_size });
+            const r = ropeTablesAt(pos.convert(.f32), 1, cfg);
+            const t = mtp.step(emb, h_prev, st, r.cos, r.sin, pos, lm_head, cfg);
+            return .{ .logits = t.logits, .st = t.st };
+        }
+    };
+}
+
+/// Whole MTP catch-up (12.5): embed row + RoPE + trunk in ONE exe (no head).
+/// Syncs the MTP KV state after a committed draft token.
+pub fn CatchAll(comptime cfg: Config) type {
+    return struct {
+        pub fn f(mtp: Mtp, embed: Tensor, ids: Tensor, h_prev: Tensor, st: FullState, pos: Tensor) struct { st: FullState } {
+            const emb = embed.convert(.f32).gatherRows(ids).reshape(.{ 1, 1, cfg.hidden_size });
+            const r = ropeTablesAt(pos.convert(.f32), 1, cfg);
+            const t = mtp.trunk(emb, h_prev, st, r.cos, r.sin, pos, cfg);
+            return .{ .st = t.st };
+        }
+    };
+}
+
 // ---- Decoder layer + model ----
 
 pub const Layer = struct {
@@ -1548,6 +1581,86 @@ pub const Model = struct {
         return struct {
             pub fn f(hyper: Tensor) Tensor {
                 return hyper.slice1d(1, row, 1);
+            }
+        };
+    }
+    /// Whole T=2 verify step (12.5): ALL layers + PLE + head + the two MTP
+    /// h_prev rows in ONE executable. Per-layer weights are separate inputs;
+    /// recurrent/KV state is threaded through the trace. Returns logits[2,V],
+    /// row0/row1 (MTP h_prev snapshots) and both rollback state snapshots
+    /// (st1 = after token 0, st2 = after token 1). Collapses ~45 per-layer
+    /// runner.run calls into a single launch.
+    pub fn VerifyAll2(comptime cfg: Config, comptime ple_at: usize) type {
+        return struct {
+            pub fn f(
+                layers: [cfg.num_layers]Layer,
+                embed: Tensor,
+                final_mix: GatedResidual,
+                lm_head: QW,
+                ple: Ple,
+                st: [cfg.num_layers]LayerState,
+                ple_st: Ple.State,
+                ple_emb: Tensor,
+                ids: Tensor,
+                pos_a: Tensor,
+                pos_b: Tensor,
+            ) struct {
+                logits: Tensor,
+                row0: Tensor,
+                row1: Tensor,
+                st1: [cfg.num_layers]LayerState,
+                st2: [cfg.num_layers]LayerState,
+                ple1: Ple.State,
+                ple2: Ple.State,
+            } {
+                @setEvalBranchQuota(4_000_000);
+                const H = cfg.hidden_size;
+                var hyper = tileHC(embed.convert(.f32).gatherRows(ids).reshape(.{ 1, 2, H }), cfg.hc_count);
+                const ra = ropeTablesAt(pos_a.convert(.f32), 1, cfg);
+                const rb = ropeTablesAt(pos_b.convert(.f32), 1, cfg);
+                const cos2 = Tensor.concat(&.{ ra.cos, rb.cos }, 0);
+                const sin2 = Tensor.concat(&.{ ra.sin, rb.sin }, 0);
+                var o1: [cfg.num_layers]LayerState = undefined;
+                var o2: [cfg.num_layers]LayerState = undefined;
+                var p1: Ple.State = undefined;
+                var p2: Ple.State = undefined;
+                for (0..cfg.num_layers) |i| {
+                    if (i == ple_at) {
+                        const pr = ple.step2(ple_emb, hyper, ple_st, cfg);
+                        hyper = pr.out;
+                        p1 = pr.st1;
+                        p2 = pr.st2;
+                    }
+                    const a = layers[i].attn_hc.forward(hyper, cfg);
+                    switch (layers[i].mixer) {
+                        .linear => |gdn| {
+                            const r = gdn.step2(a.mixed, st[i].linear, cfg);
+                            const h = inject(a.hyper, r.out, a.inject, cfg);
+                            const m = layers[i].mlp_hc.forward(h, cfg);
+                            hyper = inject(m.hyper, layers[i].moe.step2(m.mixed, cfg), m.inject, cfg);
+                            o1[i] = .{ .linear = r.st1 };
+                            o2[i] = .{ .linear = r.st2 };
+                        },
+                        .full => |qsa| {
+                            const r = qsa.step2(a.mixed, cos2, sin2, st[i].full, pos_a, cfg);
+                            const h = inject(a.hyper, r.out, a.inject, cfg);
+                            const m = layers[i].mlp_hc.forward(h, cfg);
+                            hyper = inject(m.hyper, layers[i].moe.step2(m.mixed, cfg), m.inject, cfg);
+                            o1[i] = .{ .full = r.st1 };
+                            o2[i] = .{ .full = r.st2 };
+                        },
+                    }
+                }
+                const h = final_mix.mix(hyper, cfg);
+                return .{
+                    .logits = dense(h.reshape(.{ 2, H }), lm_head),
+                    .row0 = hyper.slice1d(1, 0, 1),
+                    .row1 = hyper.slice1d(1, 1, 1),
+                    .st1 = o1,
+                    .st2 = o2,
+                    .ple1 = p1,
+                    .ple2 = p2,
+                };
             }
         };
     }
