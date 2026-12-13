@@ -1266,3 +1266,47 @@ or pad), output.weight (2048,248320) = lm_head (already i8 path).
 
 
 
+## 30. Sprint 12.3 — WICK_I8DENSE end-to-end: model integration, gates, HONEST baseline
+
+`Loader.t2part` gate (`WICK_I8DENSE=1`, rows%64==0, in>=512, in%256==0, Q8_0):
+`q80packedPart` packs the raw block range losslessly -> `QW{.q=i8[rows,in],
+.s=null, .sym=.{.sc=f16[rows,in/32]}}`. **331 sym dense weights, residency
+85.77 GB vs 87.24 GB f16 (-1.47 GB)**. Excluded: beta_alpha (N32), hc inject
+(N260), shallow K256 hc/output up, router, lm_head (already i8).
+
+`dense()` dispatches `QW.sym` -> `denseSym`: **M<=8 exact-dequant gemvSym**
+(split-K KS=clamp(4096/N,1,16) doubled while K%(ks*2*128)==0; partials
+[KS,M,N] f32 reduced by XLA sumAxis(0), fixed order) — NO activation
+quantization; **M>8 quantize+gemmSym** (affine-style tolerance gates).
+**f32-native in/out: zero f32<->f16 convert dispatches per dense gemm.**
+
+**Selftest gates (WICK_SELFTEST=1 WICK_I8WMMA=1 WICK_I8DENSE=1): ALL GREEN.**
+GREEDY32 bit-exact ✓, France 16/16 ✓, diverse top logit 15.8516 vs f16-grouped
+ref 15.7109 (Δ0.14 < 0.5) ✓. 72 tests pass.
+
+**GREEDY32 flip root cause (run1):** Q8 activation-quant noise at M=1 flips
+near-tie argmax (Rome→Madrid 2-token skip, greedy chaos). Fix: exact-dequant
+gemvSym for M<=8 restored bit-exactness. Large-M prefill keeps Q8 gemmSym.
+
+**HONEST end-to-end vs back-to-back baseline (SAME binary, gate OFF,
+/tmp/wick_baseline_selftest.log):**
+
+| metric | f16 baseline | WICK_I8DENSE | ratio |
+|---|---|---|---|
+| decode tok/s | **22.59** | 18.19 | **0.81x** |
+| TTFT 256 chunked | **916 ms** | 1021 ms | +11% |
+| residency | 87.24 GB | 85.77 GB | -1.47 GB |
+| gemvSym M1 vs f16-resident (probe) | 0.51 ms | 0.364-0.377 ms | **1.35-1.42x** |
+| gemmSym M16 vs f16-resident (probe) | 0.50 ms | 0.31-0.33 ms | **1.6x** |
+
+**Per-gemm beats are REAL; end-to-end is dispatch-overhead-bound.** ~320 dense
+gemms/token; split-K adds a sumAxis reduce dispatch per small-N dense, and the
+standalone dispatch floor is ~0.2 ms (small N=512: ALL paths ~0.20-0.21 ms).
+The compute savings (~1% of TTFT) cannot pay for extra dispatches. Decode
+progression: gemmSym-M1 9.36 (FAIL gate) -> gemvSym v2 14.22 -> split-K+f32-
+native v3 18.19. **12.5 fusion/whole-step capture is the lever that realizes
+the per-gemm wins** (kill per-gemm dispatch count, not per-gemm ms).
+
+**XLA does NOT fuse group-of-32 repeatInterleave dequant** ([in,out] i8+sc ->
+0.98 ms = 0.51x REGRESSION vs f16-resident; materializes f16). BENCH §9
+per-channel fusion does not generalize to group-32. Custom kernels required.
