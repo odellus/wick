@@ -100,7 +100,7 @@ fn idsBuf(io: std.Io, plat: *const zml.Platform, tok: i32) !zml.Buffer {
 const PREFILL_C: usize = 256;
 /// Grouped-MoE capacity per expert (mean tokens/expert = C*k/E = C/32; 32 = 4x
 /// headroom at C=256). Overflow assignments drop; exact when no expert > cap.
-const MOE_CAP: i64 = 32;
+const MOE_CAP: i64 = 16;
 /// Batched MTP catch-up width (state sync after prefill).
 const CATCH_N: usize = 256;
 
@@ -748,6 +748,10 @@ pub const Engine = struct {
         var dh: zml.Buffer = undefined;
         self.pce_run.run(self.io, .{ self.wbufs.embed, ids_b }, .{&dh}, .{ .wait = false });
         const prof = q4.usePrefillProf();
+        const dprof = std.c.getenv("WICK_PF_DISPATCH") != null;
+        var disp_ns: i64 = 0;
+        var last_ns: i64 = 0;
+        var ple_ns: i64 = 0;
         var t_chunk: std.Io.Timestamp = undefined;
         if (prof) t_chunk = .now(self.io, .awake);
         for (0..self.cfg.num_layers) |i| {
@@ -755,7 +759,10 @@ pub const Engine = struct {
             var t_layer: std.Io.Timestamp = undefined;
             if (prof) t_layer = .now(self.io, .awake);
             if (self.has_ple and i == self.ple_layer) {
+                var t_ple: std.Io.Timestamp = undefined;
+                if (dprof) t_ple = .now(self.io, .awake);
                 const emb_bytes = try gguf.pleEmbed(self.alloc, self.io, &self.files, self.loaded.ple_table.?, self.loaded.ple_meta.?, self.hist.items, pu, pu + valid.len, &self.ple_cache);
+                if (dprof) ple_ns += @as(i64, @intCast(t_ple.untilNow(self.io, .awake).toNanoseconds()));
                 defer self.alloc.free(emb_bytes);
                 // Padded tail: zero-fill pad rows (finite, causally inert).
                 const ple_row = @as(usize, @intCast(self.cfg.hidden_size)) * 2;
@@ -779,13 +786,19 @@ pub const Engine = struct {
             if (self.cfg.isFullAttention(i)) {
                 var out_full: BFull = undefined;
                 var run = if (gu and dn) self.pcqa_run.? else if (dn) self.pcq_run else (self.pcqb_run orelse self.pcq_run);
+                var t_dq: std.Io.Timestamp = undefined;
+                if (dprof) t_dq = .now(self.io, .awake);
                 run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].full, dcos, dsin, pos_b, nv_b }, .{ &dout, &out_full }, .{ .wait = last_layer or prof });
+                if (dprof) { if (last_layer) last_ns += @as(i64, @intCast(t_dq.untilNow(self.io, .awake).toNanoseconds())) else disp_ns += @as(i64, @intCast(t_dq.untilNow(self.io, .awake).toNanoseconds())); }
                 deinitFull(&self.st.layers[i].full);
                 self.st.layers[i].full = out_full;
             } else {
                 var out_lin: BLinear = undefined;
                 var run = if (gu and dn) self.pcga_run.? else if (dn) self.pcg_run else (self.pcgb_run orelse self.pcg_run);
+                var t_dl: std.Io.Timestamp = undefined;
+                if (dprof) t_dl = .now(self.io, .awake);
                 run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].linear, nv_b }, .{ &dout, &out_lin }, .{ .wait = last_layer or prof });
+                if (dprof) { if (last_layer) last_ns += @as(i64, @intCast(t_dl.untilNow(self.io, .awake).toNanoseconds())) else disp_ns += @as(i64, @intCast(t_dl.untilNow(self.io, .awake).toNanoseconds())); }
                 deinitLinear(&self.st.layers[i].linear);
                 self.st.layers[i].linear = out_lin;
             }
@@ -800,6 +813,7 @@ pub const Engine = struct {
             const ms = @as(f64, @floatFromInt(t_chunk.untilNow(self.io, .awake).toNanoseconds())) / 1e6;
             log.info("PF_PROF chunk layers total: {d:.2} ms", .{ms});
         }
+        if (dprof) log.info("PF_DISPATCH host 39 layers: {d:.2} ms, lastwait: {d:.2} ms, pleEmbed: {d:.2} ms", .{ @as(f64, @floatFromInt(disp_ns)) / 1e6, @as(f64, @floatFromInt(last_ns)) / 1e6, @as(f64, @floatFromInt(ple_ns)) / 1e6 });
         // Save chunk residual rows (f32, hcH each) for decoupled batched MTP
         // catch-up, which runs once after the whole prompt is committed.
         // Padded tail: only the valid rows are real residuals.

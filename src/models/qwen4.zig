@@ -93,6 +93,30 @@ pub fn useFused5() bool {
     return std.c.getenv("WICK_FUSED5") != null;
 }
 
+/// WICK_FUSED6=1: prefill conv+SiLU+q/k-L2norm in one launch (12.10e).
+pub fn useFused6() bool {
+    return std.c.getenv("WICK_FUSED6") != null;
+}
+
+/// Ablations (timing only, break quality): skip GDN b/a gate projections +
+/// chains, the HC mix/inject GEMMs, or the GDN z projection.
+pub fn useNoGates() bool {
+    return std.c.getenv("WICK_NOGATES") != null;
+}
+
+pub fn useNoHC() bool {
+    return std.c.getenv("WICK_NOHC") != null;
+}
+
+pub fn useNoZ() bool {
+    return std.c.getenv("WICK_NOZ") != null;
+}
+
+/// Ablation: skip GDN qkv + out projections (timing only).
+pub fn useNoQO() bool {
+    return std.c.getenv("WICK_NOQO") != null;
+}
+
 /// WICK_QSAB=1: QSA prefill batches the indexer group-state construction and
 /// appends KV with ONE dynamicUpdateSlice (vs C writeRow full-cache selects +
 /// C unrolled indexer.step). 12.10b prefill lever. Requires WICK_FLASH.
@@ -666,36 +690,50 @@ pub const GatedDeltaNet = struct {
         const K = cfg.linear_conv_kernel_dim;
         const Ni: i64 = @intCast(N);
 
-        const qkv2 = dense(x, self.in_proj_qkv); // [B,N,conv_dim]
+        const qkv2 = if (useNoQO()) Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, N, conv_dim }, .f32)) else dense(x, self.in_proj_qkv); // [B,N,conv_dim]
         const win = Tensor.concat(&.{ st.conv, qkv2 }, 1); // [B,K-1+N,conv_dim]
         const cw = if (self.conv_w.dtype() != x.dtype()) self.conv_w.convert(x.dtype()) else self.conv_w;
-        var acc: ?Tensor = null;
-        for (0..@intCast(K)) |j| {
-            const wj = cw.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, conv_dim });
-            const term = win.slice1d(1, @intCast(j), N).mul(wj);
-            acc = if (acc) |a| a.add(term) else term;
-        }
-        const qkv = acc.?.silu(); // [B,N,conv_dim]
-        const q = qkv.slice1d(2, 0, key_dim).reshape(.{ B, N, nk, dk });
-        const k = qkv.slice1d(2, key_dim, key_dim).reshape(.{ B, N, nk, dk });
-        const v = qkv.slice1d(2, 2 * key_dim, value_dim).reshape(.{ B, N, nv, dv });
-        const qh = q.l2norm(3, 1e-6).reshape(.{ Ni, nk, dk });
-        const kh = k.l2norm(3, 1e-6).reshape(.{ Ni, nk, dk });
-        const vt = v.reshape(.{ Ni, nv, dv });
+        const f6 = useFused6() and B == 1 and N == 256 and K == 4 and nk == 16 and nv == 32 and dk == 128 and dv == 128;
+        const CV = struct { qh: Tensor, kh: Tensor, vt: Tensor };
+        const cv: CV = if (f6) blk: {
+            const fr = fused.convQKNormPrefill(4, 16, 32, 128, 256, 1e-6, win.reshape(.{ K - 1 + Ni, conv_dim }), cw);
+            const qk2 = fr.qk.reshape(.{ Ni, 2 * nk * dk });
+            break :blk .{
+                .qh = qk2.slice1d(1, 0, nk * dk).reshape(.{ Ni, nk, dk }),
+                .kh = qk2.slice1d(1, nk * dk, nk * dk).reshape(.{ Ni, nk, dk }),
+                .vt = fr.v.reshape(.{ Ni, nv, dv }),
+            };
+        } else blk: {
+            var acc: ?Tensor = null;
+            for (0..@intCast(K)) |j| {
+                const wj = cw.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, conv_dim });
+                const term = win.slice1d(1, @intCast(j), N).mul(wj);
+                acc = if (acc) |a| a.add(term) else term;
+            }
+            const qkv = acc.?.silu(); // [B,N,conv_dim]
+            const q = qkv.slice1d(2, 0, key_dim).reshape(.{ B, N, nk, dk });
+            const k = qkv.slice1d(2, key_dim, key_dim).reshape(.{ B, N, nk, dk });
+            const v = qkv.slice1d(2, 2 * key_dim, value_dim).reshape(.{ B, N, nv, dv });
+            break :blk .{ .qh = q.l2norm(3, 1e-6).reshape(.{ Ni, nk, dk }), .kh = k.l2norm(3, 1e-6).reshape(.{ Ni, nk, dk }), .vt = v.reshape(.{ Ni, nv, dv }) };
+        };
+        const qh = cv.qh;
+        const kh = cv.kh;
+        const vt = cv.vt;
         // Padded-tail: tokens >= nv get identity transition (decay=1, beta=0)
         // so S is bit-exact preserved; pad rows stay finite (no NaN routing).
         const vf = Tensor.iota(.init(.{Ni}, .i32), 0).reshape(.{ Ni, 1 }).cmp(n_valid, .LT).convert(.f32).broadcastTo(.init(.{ Ni, nv }, .f32));
-        const beta = dense(x, self.in_proj_b).sigmoid().reshape(.{ Ni, nv }).mul(vf);
+        const ng = useNoGates();
+        const beta = if (ng) Tensor.scalar(0, .f32).broadcastTo(.init(.{ Ni, nv }, .f32)) else dense(x, self.in_proj_b).sigmoid().reshape(.{ Ni, nv }).mul(vf);
         const dtb = if (self.dt_bias.dtype() != x.dtype()) self.dt_bias.convert(x.dtype()) else self.dt_bias;
         const alg = if (self.A_log.dtype() != x.dtype()) self.A_log.convert(x.dtype()) else self.A_log;
-        const decay = dense(x, self.in_proj_a).add(dtb).softplus().mul(alg.exp()).neg().exp().reshape(.{ Ni, nv }).mul(vf).add(Tensor.scalar(1, .f32).sub(vf));
-        const z = dense(x, self.in_proj_z).reshape(.{ Ni, nv, dv });
+        const decay = if (ng) Tensor.scalar(1, .f32).broadcastTo(.init(.{ Ni, nv }, .f32)) else dense(x, self.in_proj_a).add(dtb).softplus().mul(alg.exp()).neg().exp().reshape(.{ Ni, nv }).mul(vf).add(Tensor.scalar(1, .f32).sub(vf));
+        const z = if (useNoZ()) Tensor.scalar(0, .f32).broadcastTo(.init(.{ Ni, nv, dv }, .f32)) else dense(x, self.in_proj_z).reshape(.{ Ni, nv, dv });
         const RecOut = @TypeOf(fused.gdnRecPrefill(dk, dv, cfg.rms_norm_eps, nv, nk, Ni, st.S, qh, kh, vt, beta, decay, z, self.norm_w));
         const rr = if (useNoRec())
             @as(RecOut, .{ .Snew = st.S.reshape(.{ nv, dk, dv }), .normed = Tensor.scalar(0, .f32).broadcastTo(.init(.{ Ni, nv, dv }, .f32)) })
         else
             fused.gdnRecPrefill(dk, dv, cfg.rms_norm_eps, nv, nk, Ni, st.S, qh, kh, vt, beta, decay, z, self.norm_w);
-        const out = dense(rr.normed.reshape(.{ B, N, value_dim }), self.out_proj);
+        const out = if (useNoQO()) Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, N, value_dim }, .f32)) else dense(rr.normed.reshape(.{ B, N, value_dim }), self.out_proj);
         const new_conv = win.dynSlice1d(1, n_valid, K - 1);
         return .{ .out = out, .st = .{ .S = rr.Snew.reshape(.{ B, nv, dk, dv }), .conv = new_conv } };
     }
@@ -1301,6 +1339,7 @@ pub const MoE = struct {
     /// exact whenever no expert receives more than cap tokens. Inference
     /// only: sort/scatter are not taped for gradients.
     pub fn grouped(self: MoE, x: Tensor, comptime cap: i64, nv: Tensor, comptime cfg: Config) Tensor {
+        if (std.c.getenv("WICK_NOMOE") != null) return x; // profiling only: isolate MoE cost
         const B = x.dim(0);
         const T = x.dim(1);
         const H = cfg.hidden_size;
@@ -1343,7 +1382,7 @@ pub const MoE = struct {
         // gate_up (when present) dequants in the Triton kernel; else f16 QW.
         const i8w = useI8Wmma();
         const gu_fused = i8w and self.gu_q != null;
-        const gu = if (self.gu_q) |gq| blk: {
+        const gu = if (std.c.getenv("WICK_NOMOE_GU") != null) Tensor.scalar(0, x.dtype()).broadcastTo(.init(.{ E, cap, if (gu_fused) I else 2 * I }, x.dtype())) else if (self.gu_q) |gq| blk: {
             const xa = if (xpad2.dtype() != .f16) xpad2.convert(.f16) else xpad2;
             const ya = if (i8w) blk2: {
                 const q8 = i8wmma.quantize(E, cap, H, xa);
@@ -1355,7 +1394,7 @@ pub const MoE = struct {
         } else bmmNd(xpad2, self.gate_up.dequant()); // [E,cap,2I]
         // i8wmma fuse=true already applies silu(gate)*up -> [E,cap,I].
         const act = if (gu_fused) gu else gu.slice1d(2, 0, I).silu().mul(gu.slice1d(2, I, I));
-        const eo = if (self.dn_q) |dq| blk: {
+        const eo = if (std.c.getenv("WICK_NOMOE_DN") != null) Tensor.scalar(0, x.dtype()).broadcastTo(.init(.{ E, cap, H }, x.dtype())) else if (self.dn_q) |dq| blk: {
             const aa = if (act.dtype() != .f16) act.convert(.f16) else act;
             const yd = affine.batched5(cap, H, I, E, aa, dq, self.dn_sc.?, self.dn_mn.?);
             break :blk if (yd.dtype() != x.dtype()) yd.convert(x.dtype()) else yd;
@@ -1365,6 +1404,7 @@ pub const MoE = struct {
         const contrib = yrows.mul(sw.reshape(.{ A, 1 })).mul(vf);
         const out0 = Tensor.scalar(0, x.dtype()).broadcastTo(.init(.{ N, H }, x.dtype()));
         const routed = Tensor.fromZml(out0.z.scatterSlices(@as([]const zml.Tensor, &.{st.z}), contrib.z, .{ .update_fn = zml.Tensor.ScatterOpts.increment }));
+        if (std.c.getenv("WICK_NOMOE_SH") != null) return routed.reshape(.{ B, T, H });
         const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
         const sho = dense(sh, self.shared_down);
         const sg = dense(flat, self.shared_gate_w).sigmoid();
@@ -1386,6 +1426,7 @@ pub const GatedResidual = struct {
         const T = hyper.dim(1);
         const hc = cfg.hc_count;
         const H = cfg.hidden_size;
+        if (useNoHC()) return Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, T, H }, .f32));
         const h4 = hyper.reshape(.{ B, T, hc, H });
         const f3 = useFused3() and B == 1 and T == 1 and hc == 4 and H == 2048;
         const pf3 = useFused3() and B == 1 and T == 256 and hc == 4 and H == 2048;
@@ -1405,6 +1446,7 @@ pub const GatedResidual = struct {
         const T = hyper.dim(1);
         const hc = cfg.hc_count;
         const H = cfg.hidden_size;
+        if (useNoHC()) return .{ .mixed = Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, T, H }, .f32)), .hyper = hyper, .inject = Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, T, hc }, .f32)) };
         const h4 = hyper.reshape(.{ B, T, hc, H });
         const f3 = useFused3() and B == 1 and T == 1 and hc == 4 and H == 2048;
         const pf3 = useFused3() and B == 1 and T == 256 and hc == 4 and H == 2048;

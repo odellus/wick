@@ -518,6 +518,75 @@ pub fn hcMixPrefill(comptime HC: i64, comptime H: i64, comptime T: i64, m_up: Te
     return Tensor.fromZml(y);
 }
 
+/// Prefill conv(K-tap)+SiLU+q/k L2norm in ONE launch. One CTA per (token,
+/// head): D threads = channels; sequential K-tap acc (matches the XLA add
+/// chain), silu, then for q/k heads an LDS square-sum tree (strides 64..1) +
+/// rsqrt(sum+eps) — l2norm semantics. v heads store silu only (the extra LDS
+/// reduction is uniform-per-CTA and unused). Replaces ~15 dispatches/layer.
+///   win [K-1+T, CD] f32  conv history ++ qkv projection (time-major)
+///   cw  [CD, K] f32      depthwise conv weights
+/// Returns qk [T, 2*NK, D] (l2-normalized; q heads then k heads), v [T, NV, D].
+pub fn convQKNormPrefill(comptime K: i64, comptime NK: i64, comptime NV: i64, comptime D: i64, comptime T: i64, comptime eps: f64, win: Tensor, cw: Tensor) struct { qk: Tensor, v: Tensor } {
+    const CD = (2 * NK + NV) * D;
+    const S = struct {
+        const Cfg = struct {};
+        const Kernel = fly.Kernel(Cfg, .{
+            .name = "conv_qknorm_prefill",
+            .inputs = &.{ "win", "cw" },
+            .outputs = &.{ "qk", "v" },
+            .run = run,
+        });
+        fn run(b: *fly.Builder, cfg: Cfg) fly.FinishError!void {
+            _ = cfg;
+            const args = Kernel.args(b);
+            const one = b.constant(.f32, 1.0);
+            const tid = b.threadId(.x).to(.i64);
+            const h = b.blockId(.x).to(.i64);
+            const t = b.blockId(.y).to(.i64);
+            const c = h.mul(D).add(tid);
+            const w0 = args.cw.emitIter().addOffset(c.mul(K)).ptrLoad();
+            const x0 = args.win.emitIter().addOffset(t.mul(CD).add(c)).ptrLoad();
+            var conv = x0.mul(w0);
+            inline for (1..@intCast(K)) |j| {
+                const wj = args.cw.emitIter().addOffset(c.mul(K).add(@as(i64, @intCast(j)))).ptrLoad();
+                const xj = args.win.emitIter().addOffset(t.add(@as(i64, @intCast(j))).mul(CD).add(c)).ptrLoad();
+                conv = conv.add(xj.mul(wj));
+            }
+            const s = conv.mul(one.div(one.add(b.exp(conv.neg()))));
+            const lds_r = b.sharedArray(.f32, 128, 16);
+            lds_r.emitIter().addOffset(tid).ptrStore(s.mul(s));
+            b.barrier();
+            inline for (.{ 64, 32, 16, 8, 4, 2, 1 }) |stride| {
+                var g = b.openIf(tid.cmp(.lt, stride));
+                {
+                    const a0 = lds_r.emitIter().addOffset(tid).ptrLoad();
+                    const a1 = lds_r.emitIter().addOffset(tid.add(@as(i64, stride))).ptrLoad();
+                    lds_r.emitIter().addOffset(tid).ptrStore(a0.add(a1));
+                    g.close();
+                }
+                b.barrier();
+            }
+            const r = b.rsqrt(lds_r.emitIter().addOffset(b.constant(.i64, 0)).ptrLoad().add(b.constant(.f32, eps)));
+            var gqk = b.openIf(h.cmp(.lt, 2 * NK));
+            {
+                args.qk.emitIter().addOffset(t.mul(2 * NK * D).add(h.mul(D)).add(tid)).ptrStore(s.mul(r));
+                gqk.close();
+            }
+            var gv = b.openIf(h.cmp(.ge, 2 * NK));
+            {
+                args.v.emitIter().addOffset(t.mul(NV * D).add(h.sub(2 * NK).mul(D)).add(tid)).ptrStore(s);
+                gv.close();
+            }
+        }
+    };
+    const res = S.Kernel.call(
+        .{ .win = win.z, .cw = cw.z },
+        .{ .qk = .init(.{ T, 2 * NK, D }, .f32), .v = .init(.{ T, NV, D }, .f32) },
+        .{ .cfg = .{}, .grid = .{ 2 * NK + NV, T, 1 }, .threads = 128 },
+    );
+    return .{ .qk = Tensor.fromZml(res.qk), .v = Tensor.fromZml(res.v) };
+}
+
 /// Fused mix_down Q8_0 GEMV + split-K reduce + scale(1/HC) + SiLU (decode).
 /// Virtual split-K-in-CTA: 32 CTAs x 128 threads, ch_local=tid/16, split=tid%16
 /// (8 channels/CTA, 16 splits/channel). Each thread reproduces gemvSym's
