@@ -22,7 +22,6 @@ const std = @import("std");
 const zml = @import("zml");
 const Tensor = @import("tensor.zig").Tensor;
 const q4 = @import("models/qwen4.zig");
-const i8wmma = @import("i8wmma.zig");
 
 const log = std.log.scoped(.gguf);
 
@@ -906,30 +905,6 @@ const Loader = struct {
     }
 
 
-    /// 13.2: repack gu sc/mn bytes [E,2I,G] f16 -> meta[E,I/64,G,4,4,2,8]
-    /// f16 (native WMMA correction layout). Pure permutation, bit-exact.
-    fn guMetaBytes(self: *Loader, sc: []const u8, mn: []const u8, E: i64, I: i64, H: i64) ![]u8 {
-        const G: usize = @intCast(@divExact(H, 32));
-        const BLK: usize = @intCast(@divExact(I, 64));
-        const Iu: usize = @intCast(I);
-        const per_e = BLK * G * 256;
-        const out = try self.alloc.alloc(u8, @as(usize, @intCast(E)) * per_e * 2);
-        const Ctx = struct { sc: []const f16, mn: []const f16, out: []f16, I: usize, K: usize, per_e: usize };
-        const W = struct {
-            fn f(c: Ctx, elo: usize, ehi: usize) void {
-                const sc_e = c.I * 2 * (c.K / 32);
-                for (elo..ehi) |e| {
-                    i8wmma.packMetaExpert(c.out[e * c.per_e ..][0..c.per_e], c.sc[e * sc_e ..][0..sc_e], c.mn[e * sc_e ..][0..sc_e], c.I, c.K);
-                }
-            }
-        };
-        const sc16: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, sc));
-        const mn16: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, mn));
-        const out16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out));
-        parallelChunks(Ctx, .{ .sc = sc16, .mn = mn16, .out = out16, .I = Iu, .K = @intCast(H), .per_e = per_e }, @intCast(E), 1, W.f);
-        return out;
-    }
-
     /// Affine-int5 pack of one Q5_K expert tensor (byte codes, no transpose).
     fn affPackOne5(self: *Loader, info: Info, n: usize) !struct { q: []u8, sc: []u8, mn: []u8 } {
         const raw = try self.alloc.alloc(u8, info.byteSize());
@@ -1155,7 +1130,6 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
             layer.moe.gu_q = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 2) }, .i8), a.q);
             layer.moe.gu_sc = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 32) }, .f16), a.sc);
             layer.moe.gu_mn = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 32) }, .f16), a.mn);
-            layer.moe.gu_meta = try ld.emit(.init(.{ E, @divExact(I, 64), @divExact(H, 32), 4, 4, 2, 8 }, .f16), try ld.guMetaBytes(a.sc, a.mn, E, I, H));
         }
         if (dnaff) |a| {
             layer.moe.dn_q = try ld.emit(.init(.{ E, H, I }, .i8), a.q);
@@ -1266,7 +1240,6 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
                 ml.moe.gu_q = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 2) }, .i8), a.q);
                 ml.moe.gu_sc = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 32) }, .f16), a.sc);
                 ml.moe.gu_mn = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 32) }, .f16), a.mn);
-                ml.moe.gu_meta = try ld.emit(.init(.{ E, @divExact(I, 64), @divExact(H, 32), 4, 4, 2, 8 }, .f16), try ld.guMetaBytes(a.sc, a.mn, E, I, H));
             }
             if (mdnaff) |a| {
                 ml.moe.dn_q = try ld.emit(.init(.{ E, H, I }, .i8), a.q);

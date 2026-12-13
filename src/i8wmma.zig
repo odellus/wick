@@ -59,36 +59,9 @@ pub fn quantize(E: i64, M: i64, K: i64, x: Tensor) struct { xq: Tensor, xd: Tens
     return .{ .xq = Tensor.fromZml(r.xq), .xd = Tensor.fromZml(r.xd), .xs = Tensor.fromZml(r.xs) };
 }
 
-/// Sprint 13.2: host repack of ONE expert's gu sc/mn [2I,G] f16 (G=K/32)
-/// into the native WMMA correction layout [I/64,G,4,4,2,8] f16:
-/// [blk][g][plane][wave][half][v], plane = sc_gate, mn_gate, sc_up, mn_up.
-/// Lane (wave,half) of a gateUp CTA reads 8 consecutive f16 per plane —
-/// no shuffles, no strided scalar loads. Pure permutation, bit-exact.
-pub fn packMetaExpert(out: []f16, sc: []const f16, mn: []const f16, I: usize, K: usize) void {
-    const G = K / 32;
-    const BLK = I / 64;
-    for (0..BLK) |blk| {
-        for (0..G) |g| {
-            for (0..4) |w| {
-                for (0..2) |h| {
-                    for (0..8) |v| {
-                        const ch = blk * 64 + w * 16 + 2 * v + h;
-                        const dst = (((blk * G + g) * 16 + w) * 2 + h) * 8 + v;
-                        inline for (0..4) |p| {
-                            const row = ch + (p / 2) * I;
-                            out[dst + p * 64] = (if (p % 2 == 0) sc else mn)[row * G + g];
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Q4_K gate_up expert GEMM with integer WMMA + affine correction.
 /// xq[E,M,K] i8, xd[E,M,K/32] f32, xs[E,M,K/32] i32 (from `quantize`);
-/// q[E,2I,K/2] i8 packed nibbles (low=even k);
-/// meta[E,I/64,K/32,4,4,2,8] f16 prepacked sc/mn (packMetaExpert).
+/// q[E,2I,K/2] i8 packed nibbles (low=even k), sc/mn[E,2I,K/32] f16.
 /// fuse=false: y[E,M,2I] f16 (gate rows 0..I, up rows I..2I), drop-in for affine.batched.
 /// fuse=true:  y[E,M,I] f16 = silu(gate)*up.
 const interleave16 = blk: {
@@ -105,7 +78,7 @@ const GU_UNROLL = 8;
 /// read is conflict-free. No per-lane strided global loads, no ds_bpermute.
 /// A = weights (M = channel), B = activations (N = token). Affine correction:
 /// one dx/qsum per lane + per-row scales via shuffle.
-fn accBoth(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, lds_xd: fly.Value, lds_xs: fly.Value, lds_w: fly.Value, lds_meta: fly.Value, block_base: fly.Value, meta_base: fly.Value, token_base: fly.Value, lane16: fly.Value, half: fly.Value, wave: fly.Value, e: fly.Value, comptime M: i64, comptime G: i64, comptime I: i64, comptime K: i64) struct { gate: fly.Value, up: fly.Value } {
+fn accBoth(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, lds_xd: fly.Value, lds_xs: fly.Value, lds_w: fly.Value, block_base: fly.Value, sc_row_g: fly.Value, sc_row_u: fly.Value, token_base: fly.Value, lane16: fly.Value, half: fly.Value, wave: fly.Value, e: fly.Value, comptime M: i64, comptime G: i64, comptime I: i64, comptime K: i64) struct { gate: fly.Value, up: fly.Value } {
     const fzero = b.constant(.f32, 0.0);
     const izero = b.constant(.i32, 0);
     const tid = b.threadId(.x).to(.i64);
@@ -141,22 +114,27 @@ fn accBoth(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, l
             lds_xd.emitIter().addOffset(st_gl.mul(16).add(st_tok)).ptrStore(args.xd.emitIter().addOffset(so).ptrLoad());
             lds_xs.emitIter().addOffset(st_gl.mul(16).add(st_tok)).ptrStore(args.xs.emitIter().addOffset(so).ptrLoad());
         }
-        {
-            // 13.2: meta for all 8 groups = 4KB contiguous; one coalesced burst.
-            const src = args.meta.emitIter().addOffset(meta_base.add(g0.mul(256)).add(tid.mul(16)));
-            lds_meta.emitIter().addOffset(tid.mul(16)).view(fly.L(16, 1)).store(src.view(fly.L(16, 1)).load());
-        }
         b.barrier();
         const lc_g = wave.mul(16).add(lane16);
         const lc_u = lc_g.add(64);
         inline for (0..GU_UNROLL) |u| {
+            const g = g0.add(u);
             const dx = lds_xd.emitIter().addOffset(u * 16).addOffset(lane16).ptrLoad();
             const qs = lds_xs.emitIter().addOffset(u * 16).addOffset(lane16).ptrLoad().to(.f32);
-            const mrow = lds_meta.emitIter().addOffset(u * 256).addOffset(wave.mul(2).add(half).mul(8));
-            const scg_v = mrow.view(fly.L(8, 1)).load().to(.f32);
-            const mng_v = mrow.addOffset(64).view(fly.L(8, 1)).load().to(.f32);
-            const scu_v = mrow.addOffset(128).view(fly.L(8, 1)).load().to(.f32);
-            const mnu_v = mrow.addOffset(192).view(fly.L(8, 1)).load().to(.f32);
+            const scg_own = args.sc.emitIter().addOffset(sc_row_g.add(g)).ptrLoad().to(.f32);
+            const mng_own = args.mn.emitIter().addOffset(sc_row_g.add(g)).ptrLoad().to(.f32);
+            const scu_own = args.sc.emitIter().addOffset(sc_row_u.add(g)).ptrLoad().to(.f32);
+            const mnu_own = args.mn.emitIter().addOffset(sc_row_u.add(g)).ptrLoad().to(.f32);
+            var scg_v = fzero.splat(8);
+            var mng_v = fzero.splat(8);
+            var scu_v = fzero.splat(8);
+            var mnu_v = fzero.splat(8);
+            inline for (0..8) |i| {
+                scg_v = scg_v.insert(i, scg_own.shuffle(.idx, half.add(2 * i).to(.i32), 32));
+                mng_v = mng_v.insert(i, mng_own.shuffle(.idx, half.add(2 * i).to(.i32), 32));
+                scu_v = scu_v.insert(i, scu_own.shuffle(.idx, half.add(2 * i).to(.i32), 32));
+                mnu_v = mnu_v.insert(i, mnu_own.shuffle(.idx, half.add(2 * i).to(.i32), 32));
+            }
             var ig = izero.splat(8);
             var iu = izero.splat(8);
             inline for (0..2) |ks| {
@@ -184,14 +162,14 @@ fn weightFragLds(lds_w: fly.Value, comptime g: i64, comptime ks: i64, lc: fly.Va
     return bytes8.bitAnd(15).shuffleVector(bytes8.shrU(4).bitAnd(15), &interleave16);
 }
 
-pub fn gateUp(comptime E: i64, comptime M: i64, comptime I: i64, comptime K: i64, comptime fuse: bool, xq: Tensor, xd: Tensor, xs: Tensor, q: Tensor, meta: Tensor) Tensor {
+pub fn gateUp(comptime E: i64, comptime M: i64, comptime I: i64, comptime K: i64, comptime fuse: bool, xq: Tensor, xd: Tensor, xs: Tensor, q: Tensor, sc: Tensor, mn: Tensor) Tensor {
     const G = @divExact(K, 32);
     const N = 2 * I;
     const S = struct {
         const Cfg = struct {};
         const Kernel = fly.Kernel(Cfg, .{
             .name = "q4k_gu_i8wmma",
-            .inputs = &.{ "xq", "xd", "xs", "q", "meta" },
+            .inputs = &.{ "xq", "xd", "xs", "q", "sc", "mn" },
             .outputs = &.{"y"},
             .run = run,
         });
@@ -206,15 +184,17 @@ pub fn gateUp(comptime E: i64, comptime M: i64, comptime I: i64, comptime K: i64
             const e = b.blockId(.z).to(.i64);
             const block_base = b.blockId(.x).to(.i64).mul(64);
             const chan_base = block_base.add(wave.mul(16));
+            const chan = chan_base.add(lane16);
+            const up_chan = chan.add(I);
             const token_base = b.blockId(.y).to(.i64).mul(16);
-            const meta_base = e.mul(@divExact(I, 64)).add(b.blockId(.x).to(.i64)).mul(G * 256);
+            const sc_row = e.mul(N).add(chan).mul(G);
+            const sc_row_u = e.mul(N).add(up_chan).mul(G);
             const atom = b.mmaAtom(fly.MmaFlavor.gfx11_wmma_i8.atomType(b.ctx));
             const lds_xq = b.sharedArray(.i8, 8 * 2 * 16 * 16, 16);
             const lds_xd = b.sharedArray(.f32, 8 * 16, 16);
             const lds_xs = b.sharedArray(.i32, 8 * 16, 16);
             const lds_w = b.sharedArray(.i8, 8 * 2 * 129 * 8, 16);
-            const lds_meta = b.sharedArray(.f16, 8 * 256, 16);
-            const r2 = accBoth(b, args, atom, lds_xq, lds_xd, lds_xs, lds_w, lds_meta, block_base, meta_base, token_base, lane16, half, wave, e, M, G, I, K);
+            const r2 = accBoth(b, args, atom, lds_xq, lds_xd, lds_xs, lds_w, block_base, sc_row, sc_row_u, token_base, lane16, half, wave, e, M, G, I, K);
             const gate = r2.gate;
             const up = r2.up;
             inline for (0..8) |v| {
@@ -234,7 +214,7 @@ pub fn gateUp(comptime E: i64, comptime M: i64, comptime I: i64, comptime K: i64
     };
     const out_dims = if (fuse) .{ E, M, I } else .{ E, M, N };
     const y = S.Kernel.call(
-        .{ .xq = xq.z, .xd = xd.z, .xs = xs.z, .q = q.z, .meta = meta.z },
+        .{ .xq = xq.z, .xd = xd.z, .xs = xs.z, .q = q.z, .sc = sc.z, .mn = mn.z },
         .{ .y = .init(out_dims, .f16) },
         .{ .cfg = .{}, .grid = .{ @divExact(I, 64), @divExact(M, 16), @intCast(E) }, .threads = 128 },
     ).y;

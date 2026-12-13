@@ -1213,9 +1213,6 @@ pub const MoE = struct {
     gu_q: ?Tensor = null,
     gu_sc: ?Tensor = null,
     gu_mn: ?Tensor = null,
-    // 13.2: prepacked WMMA correction metadata [E,I/64,H/32,4,4,2,8] f16
-    // (i8wmma.packMetaExpert). gateUp reads it directly — no shuffles.
-    gu_meta: ?Tensor = null,
     // Affine-int5 packed down (11.12): Q5_K is natively affine 5-bit
     // (w = d*q - min, q in [0,31]); byte codes [E,H,I] + f16 sc/mn [E,H,I/32].
     // Null => f16 QW path (default, byte-identical).
@@ -1389,7 +1386,7 @@ pub const MoE = struct {
             const xa = if (xpad2.dtype() != .f16) xpad2.convert(.f16) else xpad2;
             const ya = if (i8w) blk2: {
                 const q8 = i8wmma.quantize(E, cap, H, xa);
-                break :blk2 i8wmma.gateUp(E, cap, I, H, true, q8.xq, q8.xd, q8.xs, gq, self.gu_meta.?);
+                break :blk2 i8wmma.gateUp(E, cap, I, H, true, q8.xq, q8.xd, q8.xs, gq, self.gu_sc.?, self.gu_mn.?);
             } else affine.batched(cap, 2 * I, H, E, xa, gq, self.gu_sc.?, self.gu_mn.?);
             // bmmNd returns the activation dtype; match it so downstream
             // route-weight math (f32 in the server) sees the same dtype.
