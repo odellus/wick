@@ -93,7 +93,7 @@ pub fn batched(comptime M: i64, comptime N: i64, comptime K: i64, comptime E: i6
 
 pub fn batched5(comptime M: i64, comptime N: i64, comptime K: i64, comptime E: i64, x: Tensor, q: Tensor, sc: Tensor, mn: Tensor) Tensor {
     const S = struct {
-        const Cfg = struct { BM: i32 = 16, BN: i32 = 64, BK: i32 = 128, M: i32 = M, N: i32 = N, K: i32 = K, E: i32 = E };
+        const Cfg = struct { BM: i32 = 32, BN: i32 = 64, BK: i32 = 128, M: i32 = M, N: i32 = N, K: i32 = K, E: i32 = E };
         const Kernel = tri.Kernel(Cfg, .{
             .name = "affine5_moe",
             .inputs = &.{ "x_ptr", "q_ptr", "s_ptr", "m_ptr" },
@@ -163,8 +163,53 @@ pub fn batched5(comptime M: i64, comptime N: i64, comptime K: i64, comptime E: i
     const y = S.Kernel.call(
         .{ .x_ptr = x.z, .q_ptr = q.z, .s_ptr = sc.z, .m_ptr = mn.z },
         .{ .y = .init(.{ E, M, N }, .f16) },
-        .{ .cfg = .{}, .grid = .{ @divExact(M, 16), @divExact(N, 64), E }, .num_warps = 4, .num_stages = 3 },
+        .{ .cfg = .{}, .grid = .{ @divTrunc(M + 31, 32), @divExact(N, 64), E }, .num_warps = 4, .num_stages = 3 },
     ).y;
+    return Tensor.fromZml(y);
+}
+
+/// Grouped-MoE dispatch (12.6): exclusive per-expert starts from the sorted
+/// assignment ids. starts[e] = #{a : se[a] < e}; se sorted => this equals the
+/// exclusive prefix sum of per-expert counts. One scan kernel (grid E, chunked
+/// compare+popcount-style reduce) replaces the onehot[A,E] compare + sumAxis +
+/// triangular[E,E] bmm chain (~6 dispatches, ~2MB intermediates at A=2048).
+/// Exact integer math — bit-identical to the f32 onehot path (A < 2^24).
+/// se i32 [A] sorted; n i32 [1] = A (runtime loop bound); out i32 [E].
+pub fn expertStarts(E: i64, se: Tensor, n: Tensor) Tensor {
+    const S = struct {
+        const Cfg = struct { BA: i32 = 1024 };
+        const Kernel = tri.Kernel(Cfg, .{
+            .name = "moe_expert_starts",
+            .inputs = &.{ "se_ptr", "n_ptr" },
+            .outputs = &.{"starts"},
+            .run = run,
+        });
+        fn run(b: *tri.Builder, cfg: Cfg) tri.FinishError!void {
+            const a = try b.declareArgs(.{
+                .se_ptr = .{ .ptr = .i32 }, .n_ptr = .{ .ptr = .i32 },
+                .starts_ptr = .{ .ptr = .i32 },
+            });
+            const BA = cfg.BA;
+            const pid_e = b.programId(.x);
+            const na = b.load(a.n_ptr);
+            const offs0 = b.arange(0, BA, .i32);
+            const acc0 = b.zeros(&.{1}, .i32);
+            var loop = b.openFor(0, na, BA, .{ offs0, acc0 });
+            {
+                const ov = loop.carried[0]; const ac = loop.carried[1];
+                const sv = b.loadOpts(a.se_ptr.addPtr(ov), .{ .mask = ov.lt(na), .other = b.splat(2147483647, &.{BA}) });
+                const cnt = b.sumOpts(b.reshape(sv.lt(pid_e).to(.i32), &.{ 1, BA }), .{ .axis = 1 });
+                loop.yield(.{ ov.add(BA), ac.add(cnt) });
+            }
+            const out_off = b.arange(0, 1, .i32).add(pid_e);
+            b.store(a.starts_ptr.addPtr(out_off), loop.results[1]);
+        }
+    };
+    const y = S.Kernel.call(
+        .{ .se_ptr = se.z, .n_ptr = n.z },
+        .{ .starts = .init(.{E}, .i32) },
+        .{ .cfg = .{}, .grid = .{ @intCast(E), 1, 1 }, .num_warps = 4, .num_stages = 2 },
+    ).starts;
     return Tensor.fromZml(y);
 }
 

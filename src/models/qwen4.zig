@@ -1084,12 +1084,9 @@ pub const MoE = struct {
         const se = gather1(eidx, perm); // sorted expert ids
         const st = gather1(tidx, perm); // sorted token ids
         const sw = gather1(w.reshape(.{A}), perm); // sorted route weights
-        // Per-expert counts -> exclusive starts (triangular matmul cumsum).
-        const eiota = Tensor.iota(.init(.{E}, .i32), 0);
-        const onehot = se.reshape(.{ A, 1 }).cmp(eiota.reshape(.{ 1, E }), .EQ).convert(.f32);
-        const counts = onehot.sumAxis(0).reshape(.{E});
-        const tri = eiota.reshape(.{ E, 1 }).cmp(eiota.reshape(.{ 1, E }), .LT).convert(.f32); // tri[a,b]=a<b -> counts@tri = exclusive prefix sum
-        const starts = bmmNd(counts.reshape(.{ 1, 1, E }), tri.reshape(.{ 1, E, E })).reshape(.{E}).convert(.i32);
+        // Exclusive per-expert starts (12.6): one scan kernel over the sorted
+        // ids replaces onehot[A,E]+sumAxis+triangular[E,E] bmm (~6 dispatches).
+        const starts = affine.expertStarts(E, se, Tensor.scalar(@as(i32, @intCast(A)), .i32).reshape(.{1}));
         const jota = Tensor.iota(.init(.{A}, .i32), 0);
         const slot = jota.sub(gather1(starts, se)); // within-expert rank
         const valid = slot.cmp(Tensor.scalar(cap, .i32), .LT);
