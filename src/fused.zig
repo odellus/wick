@@ -204,6 +204,111 @@ pub fn gdnRec(comptime DK: i64, comptime DV: i64, comptime eps: f64, NV: i64, S:
     return .{ .Snew = Tensor.fromZml(r.Sn), .normed = Tensor.fromZml(r.normed) };
 }
 
+
+/// Persistent PREFILL GatedDeltaNet recurrence (Sprint 12.9 megakernel).
+/// ONE launch for all T tokens: grid NV heads x 128 threads (DV columns).
+/// S[DK,DV] per head lives in REGISTERS (splat(DK) per thread = one DV column)
+/// carried across the whole T loop — read from global ONCE, written ONCE.
+/// Replaces stepN's 256-step unrolled recurrence that materializes the 2MiB S
+/// tensor through global memory every token (~30GiB/chunk state traffic).
+/// Per-token math identical to gdnRec (decode) => GREEDY32 bit-exact.
+///   S      [NV,DK,DV] f32   qh/kh [T,NV,DK] f32 (l2-normed, head-repeated)
+///   v/z    [T,NV,DV] f32    beta/decay [T,NV] f32   norm_w [DV] f16
+/// Returns Snew[NV,DK,DV], normed[T,NV,DV] (ready for out_proj).
+pub fn gdnRecPrefill(comptime DK: i64, comptime DV: i64, comptime eps: f64, NV: i64, T: i64, S: Tensor, qh: Tensor, kh: Tensor, v: Tensor, beta: Tensor, decay: Tensor, z: Tensor, norm_w: Tensor) struct { Snew: Tensor, normed: Tensor } {
+    const S2 = struct {
+        const Cfg = struct { NV: i64, T: i64 };
+        const Kernel = fly.Kernel(Cfg, .{
+            .name = "gdn_rec_prefill",
+            .inputs = &.{ "S", "qh", "kh", "v", "beta", "decay", "z", "nw" },
+            .outputs = &.{ "Sn", "normed" },
+            .run = run,
+        });
+        fn run(b: *fly.Builder, cfg: Cfg) fly.FinishError!void {
+            const nT = cfg.T;
+            const args = Kernel.args(b);
+            const fzero = b.constant(.f32, 0.0);
+            const one = b.constant(.f32, 1.0);
+            const tid = b.threadId(.x).to(.i64);
+            const h = b.blockId(.x).to(.i64);
+            const sbase = h.mul(DK * DV);
+            const qbase = h.mul(DK);
+            const vbase = h.mul(DV);
+            const lds_k = b.sharedArray(.f32, DK, 16);
+            const lds_q = b.sharedArray(.f32, DK, 16);
+            const lds_r = b.sharedArray(.f32, DV, 16);
+            const inv_sqrt_dv = b.constant(.f32, 1.0 / @sqrt(@as(f64, @floatFromInt(DV))));
+            // Load S column into registers: sreg[dk] = S[h,dk,tid].
+            var sreg0 = fzero.splat(DK);
+            inline for (0..DK) |dk| {
+                sreg0 = sreg0.insert(dk, args.S.emitIter().addOffset(sbase.add(dk * DV).add(tid)).ptrLoad());
+            }
+            var tloop = b.openFor(b.constant(.i64, 0), b.constant(.i64, nT), b.constant(.i64, 1), .{sreg0});
+            {
+                const t = tloop.iv;
+                var sreg = tloop.carried[0];
+                const tq = t.mul(cfg.NV * DK).add(qbase);
+                const tv = t.mul(cfg.NV * DV).add(vbase);
+                const tb = t.mul(cfg.NV).add(h);
+                lds_k.emitIter().addOffset(tid).ptrStore(args.kh.emitIter().addOffset(tq).addOffset(tid).ptrLoad());
+                lds_q.emitIter().addOffset(tid).ptrStore(args.qh.emitIter().addOffset(tq).addOffset(tid).ptrLoad());
+                b.barrier();
+                const beta_h = args.beta.emitIter().addOffset(tb).ptrLoad();
+                const decay_h = args.decay.emitIter().addOffset(tb).ptrLoad();
+                const v_t = args.v.emitIter().addOffset(tv).addOffset(tid).ptrLoad();
+                // Pass 1: decay S, kv_mem = sum_dk S[dk]*k[dk].
+                var kv = fzero;
+                inline for (0..DK) |dk| {
+                    const s = sreg.extract(dk).mul(decay_h);
+                    kv = kv.add(s.mul(lds_k.emitIter().addOffset(dk).ptrLoad()));
+                    sreg = sreg.insert(dk, s);
+                }
+                const delta = v_t.sub(kv).mul(beta_h);
+                // Pass 2: S += k (x) delta; ot = sum_dk S[dk]*q[dk].
+                var ot = fzero;
+                inline for (0..DK) |dk| {
+                    const s = sreg.extract(dk).add(lds_k.emitIter().addOffset(dk).ptrLoad().mul(delta));
+                    sreg = sreg.insert(dk, s);
+                    ot = ot.add(s.mul(lds_q.emitIter().addOffset(dk).ptrLoad()));
+                }
+                ot = ot.mul(inv_sqrt_dv);
+                // Gated RMSNorm over DV via LDS tree (identical to gdnRec).
+                lds_r.emitIter().addOffset(tid).ptrStore(ot.mul(ot));
+                b.barrier();
+                inline for (.{ 64, 32, 16, 8, 4, 2, 1 }) |stride| {
+                    var g = b.openIf(tid.cmp(.lt, stride));
+                    {
+                        const a = lds_r.emitIter().addOffset(tid).ptrLoad();
+                        const bb2 = lds_r.emitIter().addOffset(tid.add(@as(i64, stride))).ptrLoad();
+                        lds_r.emitIter().addOffset(tid).ptrStore(a.add(bb2));
+                        g.close();
+                    }
+                    b.barrier();
+                }
+                const ms = lds_r.emitIter().addOffset(b.constant(.i64, 0)).ptrLoad().div(b.constant(.f32, @as(f64, @floatFromInt(DV))));
+                const r = b.rsqrt(ms.add(b.constant(.f32, eps)));
+                const zv = args.z.emitIter().addOffset(tv).addOffset(tid).ptrLoad();
+                const sig = one.div(one.add(b.exp(zv.neg())));
+                const nw = args.nw.emitIter().addOffset(tid).ptrLoad().to(.f32);
+                args.normed.emitIter().addOffset(tv).addOffset(tid).ptrStore(ot.mul(r).mul(nw).mul(sig));
+                b.barrier();
+                tloop.yield(.{sreg});
+            }
+            // Store final S column once.
+            const sfin = tloop.results[0];
+            inline for (0..DK) |dk| {
+                args.Sn.emitIter().addOffset(sbase.add(dk * DV).add(tid)).ptrStore(sfin.extract(dk));
+            }
+        }
+    };
+    const r = S2.Kernel.call(
+        .{ .S = S.z, .qh = qh.z, .kh = kh.z, .v = v.z, .beta = beta.z, .decay = decay.z, .z = z.z, .nw = norm_w.z },
+        .{ .Sn = .init(.{ NV, DK, DV }, .f32), .normed = .init(.{ T, NV, DV }, .f32) },
+        .{ .cfg = .{ .NV = NV, .T = T }, .grid = .{ @intCast(NV), 1, 1 }, .threads = 128 },
+    );
+    return .{ .Snew = Tensor.fromZml(r.Sn), .normed = Tensor.fromZml(r.normed) };
+}
+
 /// Fused group-RMSNorm for hyper-connections (decode B=T=1). One CTA per
 /// branch group: 256 threads x 8 elements, sequential squares + LDS tree,
 /// normed = x * rsqrt(mean+eps) * w. Replaces the XLA square/sumAxis/scale/

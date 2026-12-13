@@ -314,18 +314,19 @@ pub const Engine = struct {
         const cosC: zml.Tensor = .init(.{ PREFILL_C, rot }, .f32);
         const sinC: zml.Tensor = .init(.{ PREFILL_C, rot }, .f32);
         const posC_spec: zml.Tensor = .init(.{}, .i32);
+        const nvC_spec: zml.Tensor = .init(.{}, .i32);
         const ple_embC: zml.Tensor = .init(.{ 1, PREFILL_C, cfg.hidden_size }, .f16);
         var pce_exe = try wick.jit(q4.Model.EmbedF(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.embed), idsC }, .{});
         errdefer pce_exe.deinit();
-        var pcg_exe = try wick.jit(q4.Model.GdnPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[0]), hyperC, wick.lower(st_spec.layers[0].linear) }, .{});
+        var pcg_exe = try wick.jit(q4.Model.GdnPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[0]), hyperC, wick.lower(st_spec.layers[0].linear), nvC_spec }, .{});
         errdefer pcg_exe.deinit();
-        var pcq_exe = try wick.jit(q4.Model.QsaPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[3]), hyperC, wick.lower(st_spec.layers[3].full), cosC, sinC, posC_spec }, .{});
+        var pcq_exe = try wick.jit(q4.Model.QsaPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[3]), hyperC, wick.lower(st_spec.layers[3].full), cosC, sinC, posC_spec, nvC_spec }, .{});
         errdefer pcq_exe.deinit();
-        var pcp_exe = try wick.jit(q4.Model.PlePrefill(cfg, PREFILL_C).f).compile(alloc, io, platform, .{ wick.lower(loaded.ple.?), ple_embC, hyperC, wick.lower(ple_st_spec) }, .{});
+        var pcp_exe = try wick.jit(q4.Model.PlePrefill(cfg, PREFILL_C).f).compile(alloc, io, platform, .{ wick.lower(loaded.ple.?), ple_embC, hyperC, wick.lower(ple_st_spec), nvC_spec }, .{});
         errdefer pcp_exe.deinit();
         var pcra_exe = try wick.jit(q4.Model.RopeSpanF(cfg, PREFILL_C).f).compile(alloc, io, platform, .{posC_spec}, .{});
         errdefer pcra_exe.deinit();
-        var pcl_exe = try wick.jit(q4.Model.RowF(PREFILL_C - 1).f).compile(alloc, io, platform, .{hyperC}, .{});
+        var pcl_exe = try wick.jit(q4.Model.RowDyn().f).compile(alloc, io, platform, .{ hyperC, nvC_spec }, .{});
         errdefer pcl_exe.deinit();
         // Batched MTP catch-up (CATCH_N tokens): plain embed + trunk + rope span.
         const idsN: zml.Tensor = .init(.{CATCH_N}, .i32);
@@ -346,9 +347,9 @@ pub const Engine = struct {
         var pcgb_exe: ?zml.Exe = null;
         var pcqb_exe: ?zml.Exe = null;
         if (loaded.spec.layers[8].moe.gu_q != null) {
-            pcga_exe = try wick.jit(q4.Model.GdnPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[8]), hyperC, wick.lower(st_spec.layers[0].linear) }, .{});
+            pcga_exe = try wick.jit(q4.Model.GdnPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[8]), hyperC, wick.lower(st_spec.layers[0].linear), nvC_spec }, .{});
             errdefer if (pcga_exe) |*e| e.deinit();
-            pcqa_exe = try wick.jit(q4.Model.QsaPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[11]), hyperC, wick.lower(st_spec.layers[3].full), cosC, sinC, posC_spec }, .{});
+            pcqa_exe = try wick.jit(q4.Model.QsaPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[11]), hyperC, wick.lower(st_spec.layers[3].full), cosC, sinC, posC_spec, nvC_spec }, .{});
             errdefer if (pcqa_exe) |*e| e.deinit();
         }
         // (gu-null, dn-null) variant: blk.32-39 have Q5_K gate/up (not packed)
@@ -356,9 +357,9 @@ pub const Engine = struct {
         // are gu-null dn-set, so pcg/pcq carry dn there); in default mode pcg
         // already has the null/null signature and this is skipped.
         if (loaded.spec.layers[0].moe.dn_q != null and loaded.spec.layers[32].moe.dn_q == null) {
-            pcgb_exe = try wick.jit(q4.Model.GdnPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[32]), hyperC, wick.lower(st_spec.layers[0].linear) }, .{});
+            pcgb_exe = try wick.jit(q4.Model.GdnPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[32]), hyperC, wick.lower(st_spec.layers[0].linear), nvC_spec }, .{});
             errdefer if (pcgb_exe) |*e| e.deinit();
-            pcqb_exe = try wick.jit(q4.Model.QsaPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[35]), hyperC, wick.lower(st_spec.layers[3].full), cosC, sinC, posC_spec }, .{});
+            pcqb_exe = try wick.jit(q4.Model.QsaPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[35]), hyperC, wick.lower(st_spec.layers[3].full), cosC, sinC, posC_spec, nvC_spec }, .{});
             errdefer if (pcqb_exe) |*e| e.deinit();
         }
         // Whole-step decode (12.5): one exe for the full T=2 verify, one for
@@ -579,11 +580,21 @@ pub const Engine = struct {
         if (T + 2 > MAXLEN) return error.PromptTooLong;
         var start: usize = 0;
         while (start + PREFILL_C <= T) : (start += PREFILL_C) {
-            try self.prefillChunk(tokens, start, start + PREFILL_C == T);
+            const seg = tokens[start .. start + PREFILL_C];
+            try self.prefillChunk(seg, seg, start + PREFILL_C == T);
         }
-        for (tokens[start..], 0..) |tok, j| {
-            const gi = start + j;
-            try self.prefillOne(tok, gi == T - 1);
+        const tail = T - start;
+        if (tail > 13 and q4.useFused5()) {
+            // Padded tail: ONE C=256 chunk with nv=tail (state-neutral pad)
+            // instead of tail x ~62ms T=1 steps (crossover ~830/62 ~ 13).
+            var ids: [PREFILL_C]i32 = @splat(0);
+            @memcpy(ids[0..tail], tokens[start..]);
+            try self.prefillChunk(&ids, tokens[start..], true);
+        } else {
+            for (tokens[start..], 0..) |tok, j| {
+                const gi = start + j;
+                try self.prefillOne(tok, gi == T - 1);
+            }
         }
         try self.catchupMtp(tokens);
         self.cand = argmaxSlice(self.last_logits);
@@ -701,12 +712,20 @@ pub const Engine = struct {
     }
 
     /// One C-token prefill chunk at global position start (= pos_val).
-    fn prefillChunk(self: *Engine, tokens: []const i32, start: usize, is_last: bool) !void {
+    /// One C-token prefill chunk. `ids` is exactly C tokens (zero-padded for
+    /// the tail); `valid` are the real tokens (<= C). Pad tokens are state-
+    /// neutral: GDN identity transition, QSA indexer-state select, MoE
+    /// capacity mask; their KV rows are causally masked and later overwritten.
+    /// Padded tails require WICK_FUSED5 (the stepN fallback ignores nv).
+    fn prefillChunk(self: *Engine, ids: []const i32, valid: []const i32, is_last: bool) !void {
         const C = PREFILL_C;
+        std.debug.assert(ids.len == C and valid.len <= C);
         const p = self.pos_val;
         const pu: usize = @intCast(p);
-        try self.hist.appendSlice(self.alloc, tokens[start .. start + C]);
-        var ids_b = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{C}, .i32), std.mem.sliceAsBytes(tokens[start .. start + C])));
+        const nv: i32 = @intCast(valid.len);
+        try self.hist.appendSlice(self.alloc, valid);
+        var ids_b = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{C}, .i32), std.mem.sliceAsBytes(ids)));
+        var nv_b = try zml.Buffer.scalar(self.io, self.platform, nv, .i32);
         var pos_b = try zml.Buffer.scalar(self.io, self.platform, p, .i32);
         var dcos: zml.Buffer = undefined;
         var dsin: zml.Buffer = undefined;
@@ -716,12 +735,18 @@ pub const Engine = struct {
         for (0..self.cfg.num_layers) |i| {
             const last_layer = i == self.cfg.num_layers - 1;
             if (self.has_ple and i == self.ple_layer) {
-                const emb_bytes = try gguf.pleEmbed(self.alloc, self.io, &self.files, self.loaded.ple_table.?, self.loaded.ple_meta.?, self.hist.items, pu, pu + C, &self.ple_cache);
+                const emb_bytes = try gguf.pleEmbed(self.alloc, self.io, &self.files, self.loaded.ple_table.?, self.loaded.ple_meta.?, self.hist.items, pu, pu + valid.len, &self.ple_cache);
                 defer self.alloc.free(emb_bytes);
-                var demb = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{ 1, C, self.cfg.hidden_size }, .f16), emb_bytes));
+                // Padded tail: zero-fill pad rows (finite, causally inert).
+                const ple_row = @as(usize, @intCast(self.cfg.hidden_size)) * 2;
+                const demb_buf = try self.alloc.alloc(u8, C * ple_row);
+                defer self.alloc.free(demb_buf);
+                @memcpy(demb_buf[0..emb_bytes.len], emb_bytes);
+                @memset(demb_buf[emb_bytes.len..], 0);
+                var demb = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{ 1, C, self.cfg.hidden_size }, .f16), demb_buf));
                 var dple: zml.Buffer = undefined;
                 var ple_st_out: BPle = undefined;
-                self.pcp_run.run(self.io, .{ self.ple_wbufs, demb, dh, self.ple_conv_b }, .{ &dple, &ple_st_out }, .{ .wait = false });
+                self.pcp_run.run(self.io, .{ self.ple_wbufs, demb, dh, self.ple_conv_b, nv_b }, .{ &dple, &ple_st_out }, .{ .wait = false });
                 demb.deinit();
                 dh.deinit();
                 dh = dple;
@@ -734,13 +759,13 @@ pub const Engine = struct {
             if (self.cfg.isFullAttention(i)) {
                 var out_full: BFull = undefined;
                 var run = if (gu and dn) self.pcqa_run.? else if (dn) self.pcq_run else (self.pcqb_run orelse self.pcq_run);
-                run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].full, dcos, dsin, pos_b }, .{ &dout, &out_full }, .{ .wait = last_layer });
+                run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].full, dcos, dsin, pos_b, nv_b }, .{ &dout, &out_full }, .{ .wait = last_layer });
                 deinitFull(&self.st.layers[i].full);
                 self.st.layers[i].full = out_full;
             } else {
                 var out_lin: BLinear = undefined;
                 var run = if (gu and dn) self.pcga_run.? else if (dn) self.pcg_run else (self.pcgb_run orelse self.pcg_run);
-                run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].linear }, .{ &dout, &out_lin }, .{ .wait = last_layer });
+                run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].linear, nv_b }, .{ &dout, &out_lin }, .{ .wait = last_layer });
                 deinitLinear(&self.st.layers[i].linear);
                 self.st.layers[i].linear = out_lin;
             }
@@ -749,14 +774,16 @@ pub const Engine = struct {
         }
         // Save chunk residual rows (f32, hcH each) for decoupled batched MTP
         // catch-up, which runs once after the whole prompt is committed.
+        // Padded tail: only the valid rows are real residuals.
         {
             const sl = try dh.toSliceAlloc(self.alloc, self.io);
-            try self.resid.appendSlice(self.alloc, sl.bytes);
+            const vbytes: usize = valid.len * @as(usize, @intCast(self.hcH)) * 4;
+            try self.resid.appendSlice(self.alloc, sl.bytes[0..vbytes]);
             sl.free(self.alloc);
         }
         if (is_last) {
             var hlast: zml.Buffer = undefined;
-            self.pcl_run.run(self.io, .{dh}, .{&hlast}, .{ .wait = true });
+            self.pcl_run.run(self.io, .{ dh, nv_b }, .{&hlast}, .{ .wait = true });
             var dlog: zml.Buffer = undefined;
             self.h1run.run(self.io, .{ self.wbufs.final_mix, self.wbufs.lm_head, hlast }, .{&dlog}, .{ .wait = true });
             const sl = try dlog.toSliceAlloc(self.alloc, self.io);
@@ -766,8 +793,8 @@ pub const Engine = struct {
             self.dh_prev = hlast;
         }
         dh.deinit();
-        dcos.deinit(); dsin.deinit(); ids_b.deinit(); pos_b.deinit();
-        self.pos_val += C;
+        dcos.deinit(); dsin.deinit(); ids_b.deinit(); pos_b.deinit(); nv_b.deinit();
+        self.pos_val += nv;
     }
 
     /// One T=1 prefill step (tail tokens / short prompts). Async layer
@@ -1407,6 +1434,34 @@ pub fn main(init: std.process.Init) !void {
     }
     var tk = try wick.tokenizer.Gpt2.init(alloc, eng.file.tokens, eng.file.merges, eng.file.eos_id, eng.file.bos_id, eng.file.pad_id);
     defer tk.deinit();
+
+    // WICK_PREFILL_BENCH=1: time chunked prefill (256 + 1024 tok), print tok/s,
+    // exit. No quality gates — usable with WICK_NOMOE ablation to rank levers.
+    if (init.environ_map.get("WICK_PREFILL_BENCH") != null) {
+        const bp = [_]i32{ 760, 6511, 314, 9338, 369 };
+        var p256: [256]i32 = undefined;
+        for (0..51) |k| @memcpy(p256[k * 5 ..][0..5], &bp);
+        @memcpy(p256[255..256], bp[0..1]);
+        var p510: [510]i32 = undefined;
+        for (0..102) |k| @memcpy(p510[k * 5 ..][0..5], &bp);
+        // Warmup (compile/cache settle).
+        try eng.reset();
+        try eng.prefill(&p256);
+        inline for (.{ .{ &p256, 256 }, .{ &p510, 510 } }) |case| {
+            const arr = case[0];
+            const n = case[1];
+            var best: f64 = 1e18;
+            for (0..3) |_| {
+                try eng.reset();
+                const t0: std.Io.Timestamp = .now(io, .awake);
+                try eng.prefill(arr);
+                const ms = @as(f64, @floatFromInt(t0.untilNow(io, .awake).toNanoseconds())) / 1e6;
+                if (ms < best) best = ms;
+            }
+            log.info("PREFILL_BENCH {d} tok: {d:.1} ms = {d:.1} tok/s", .{ n, best, @as(f64, @floatFromInt(n)) * 1000.0 / best });
+        }
+        std.process.exit(0);
+    }
 
     if (init.environ_map.get("WICK_SELFTEST") != null) {
         const prompt = [_]i32{ 760, 6511, 314, 9338, 369 };

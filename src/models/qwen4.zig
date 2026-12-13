@@ -85,6 +85,14 @@ pub fn useFused4() bool {
     return std.c.getenv("WICK_FUSED4") != null;
 }
 
+pub fn useGemmW() bool {
+    return std.c.getenv("WICK_GEMM_W") != null;
+}
+
+pub fn useFused5() bool {
+    return std.c.getenv("WICK_FUSED5") != null;
+}
+
 const MAX_RANK = tape.MAX_RANK;
 
 pub const Config = struct {
@@ -229,7 +237,9 @@ fn denseSym(x: Tensor, q: Tensor, sc: Tensor) Tensor {
         break :blk if (ks == 1) part.reshape(.{ M, N }) else part.sumAxis(0);
     } else blk: {
         const q8 = i8wmma.quantize(1, M, in, xr);
-        break :blk i8wmma.gemmSym(M, N, in, q8.xq, q8.xd, q, sc);
+        // WICK_GEMM_W: 64-token CTAs (inkspren port) — 4x weight reuse at prefill.
+        break :blk if (M >= 64 and useGemmW()) i8wmma.gemmSymW(M, N, in, q8.xq, q8.xd, q, sc)
+            else i8wmma.gemmSym(M, N, in, q8.xq, q8.xd, q, sc);
     };
     var d = dimsCopy(x);
     d[x.rank() - 1] = N;
@@ -621,6 +631,56 @@ pub const GatedDeltaNet = struct {
         const out = dense(Tensor.concat(&norms, 1), self.out_proj);
         return .{ .out = out, .sts = sts };
     }
+
+    /// Persistent-recurrence prefill (WICK_FUSED5): batched projection + conv +
+    /// ONE gdnRecPrefill launch keeping S in registers across all N tokens.
+    /// Same math as stepN but returns only the FINAL state (no per-token S
+    /// materialization). Bit-exact to stepN (verified GREEDY32).
+    pub const PrefillResult = struct { out: Tensor, st: LinearState };
+
+    pub fn prefillN(self: GatedDeltaNet, comptime N: usize, x: Tensor, st: LinearState, n_valid: Tensor, comptime cfg: Config) PrefillResult {
+        const B = x.dim(0);
+        const nk = cfg.linear_num_key_heads;
+        const nv = cfg.linear_num_value_heads;
+        const dk = cfg.linear_key_head_dim;
+        const dv = cfg.linear_value_head_dim;
+        const key_dim = nk * dk;
+        const value_dim = nv * dv;
+        const conv_dim = 2 * key_dim + value_dim;
+        const K = cfg.linear_conv_kernel_dim;
+        const reps = @divExact(nv, nk);
+        const Ni: i64 = @intCast(N);
+
+        const qkv2 = dense(x, self.in_proj_qkv); // [B,N,conv_dim]
+        const win = Tensor.concat(&.{ st.conv, qkv2 }, 1); // [B,K-1+N,conv_dim]
+        const cw = if (self.conv_w.dtype() != x.dtype()) self.conv_w.convert(x.dtype()) else self.conv_w;
+        var acc: ?Tensor = null;
+        for (0..@intCast(K)) |j| {
+            const wj = cw.slice1d(1, @intCast(j), 1).reshape(.{ 1, 1, conv_dim });
+            const term = win.slice1d(1, @intCast(j), N).mul(wj);
+            acc = if (acc) |a| a.add(term) else term;
+        }
+        const qkv = acc.?.silu(); // [B,N,conv_dim]
+        const q = qkv.slice1d(2, 0, key_dim).reshape(.{ B, N, nk, dk });
+        const k = qkv.slice1d(2, key_dim, key_dim).reshape(.{ B, N, nk, dk });
+        const v = qkv.slice1d(2, 2 * key_dim, value_dim).reshape(.{ B, N, nv, dv });
+        const qh = q.repeatTile(2, reps).l2norm(3, 1e-6).reshape(.{ Ni, nv, dk });
+        const kh = k.repeatTile(2, reps).l2norm(3, 1e-6).reshape(.{ Ni, nv, dk });
+        const vt = v.reshape(.{ Ni, nv, dv });
+        // Padded-tail: tokens >= nv get identity transition (decay=1, beta=0)
+        // so S is bit-exact preserved; pad rows stay finite (no NaN routing).
+        const vf = Tensor.iota(.init(.{Ni}, .i32), 0).reshape(.{ Ni, 1 }).cmp(n_valid, .LT).convert(.f32).broadcastTo(.init(.{ Ni, nv }, .f32));
+        const beta = dense(x, self.in_proj_b).sigmoid().reshape(.{ Ni, nv }).mul(vf);
+        const dtb = if (self.dt_bias.dtype() != x.dtype()) self.dt_bias.convert(x.dtype()) else self.dt_bias;
+        const alg = if (self.A_log.dtype() != x.dtype()) self.A_log.convert(x.dtype()) else self.A_log;
+        const decay = dense(x, self.in_proj_a).add(dtb).softplus().mul(alg.exp()).neg().exp().reshape(.{ Ni, nv }).mul(vf).add(Tensor.scalar(1, .f32).sub(vf));
+        const z = dense(x, self.in_proj_z).reshape(.{ Ni, nv, dv });
+        const rr = fused.gdnRecPrefill(dk, dv, cfg.rms_norm_eps, nv, Ni, st.S, qh, kh, vt, beta, decay, z, self.norm_w);
+        const out = dense(rr.normed.reshape(.{ B, N, value_dim }), self.out_proj);
+        const new_conv = win.dynSlice1d(1, n_valid, K - 1);
+        return .{ .out = out, .st = .{ .S = rr.Snew.reshape(.{ B, nv, dk, dv }), .conv = new_conv } };
+    }
+
 };
 
 // ---- Qwen Sparse Attention ----
@@ -884,11 +944,11 @@ pub const QSA = struct {
     /// token 1's key). cos2/sin2 are [2,rot] per-token tables. st1 = after
     /// token 0 only (speculative rollback point).
     pub fn step2(self: QSA, x: Tensor, cos2: Tensor, sin2: Tensor, st: FullState, pos: Tensor, cfg: Config) struct { out: Tensor, st1: FullState, st2: FullState } {
-        const r = self.stepN(2, x, cos2, sin2, st, pos, cfg);
+        const r = self.stepN(2, x, cos2, sin2, st, pos, Tensor.scalar(2, .i32), cfg);
         return .{ .out = r.out, .st1 = r.sts[0], .st2 = r.sts[1] };
     }
 
-    pub fn stepN(self: QSA, comptime N: usize, x: Tensor, cos2: Tensor, sin2: Tensor, st: FullState, pos: Tensor, cfg: Config) struct { out: Tensor, sts: [N]FullState } {
+    pub fn stepN(self: QSA, comptime N: usize, x: Tensor, cos2: Tensor, sin2: Tensor, st: FullState, pos: Tensor, nv: Tensor, cfg: Config) struct { out: Tensor, sts: [N]FullState } {
         const B = x.dim(0);
         const heads = cfg.num_attention_heads;
         const kv = cfg.num_key_value_heads;
@@ -922,8 +982,11 @@ pub const QSA = struct {
             Kcur = writeRow(Kcur, kr.slice1d(2, t, 1), post);
             Vcur = writeRow(Vcur, vv.slice1d(2, t, 1), post);
             const ir = self.indexer.step(x.slice1d(1, t, 1), cos2.slice1d(0, t, 1), sin2.slice1d(0, t, 1), kgr, psum, post, cfg);
-            kgr = ir.kgr;
-            psum = ir.psum;
+            // Padded tail: pad tokens must not corrupt the compressed-key
+            // group state (KV rows they write are causally masked / overwritten).
+            const tv = Tensor.scalar(@as(i32, @intCast(t)), .i32).cmp(nv, .LT);
+            kgr = Tensor.select(tv.broadcastTo(ir.kgr.shape()), ir.kgr, kgr);
+            psum = Tensor.select(tv.broadcastTo(ir.psum.shape()), ir.psum, psum);
             Ks[t] = Kcur;
             Vs[t] = Vcur;
             idxs[t] = ir.idx;
@@ -1125,7 +1188,7 @@ pub const MoE = struct {
     /// Assignments beyond `cap` for an expert are dropped (contribute 0);
     /// exact whenever no expert receives more than cap tokens. Inference
     /// only: sort/scatter are not taped for gradients.
-    pub fn grouped(self: MoE, x: Tensor, comptime cap: i64, comptime cfg: Config) Tensor {
+    pub fn grouped(self: MoE, x: Tensor, comptime cap: i64, nv: Tensor, comptime cfg: Config) Tensor {
         const B = x.dim(0);
         const T = x.dim(1);
         const H = cfg.hidden_size;
@@ -1141,7 +1204,12 @@ pub const MoE = struct {
         if (cfg.norm_topk_prob) w = w.div(w.sumAxis(1).broadcastTo(w.shape()));
         const eidx = tk.indices.reshape(.{A}); // [A] expert per assignment
         const tidx = Tensor.iota(.init(.{ N, k }, .i32), 0).reshape(.{A});
-        const perm = Tensor.fromZml(eidx.z.argsort(0, .{})); // stable
+        // Padded tail: pad assignments (token >= nv) sort AFTER valid ones
+        // within each expert (never consume capacity) and are zeroed via vf.
+        // nv == N => key = 2*eidx: same stable order as eidx (bit-exact).
+        const tvalid = tidx.cmp(nv, .LT);
+        const key = eidx.mul(Tensor.scalar(2, .i32)).add(Tensor.scalar(1, .i32).sub(tvalid.convert(.i32)));
+        const perm = Tensor.fromZml(key.z.argsort(0, .{})); // stable
         const se = gather1(eidx, perm); // sorted expert ids
         const st = gather1(tidx, perm); // sorted token ids
         const sw = gather1(w.reshape(.{A}), perm); // sorted route weights
@@ -1150,7 +1218,7 @@ pub const MoE = struct {
         const starts = affine.expertStarts(E, se, Tensor.scalar(@as(i32, @intCast(A)), .i32).reshape(.{1}));
         const jota = Tensor.iota(.init(.{A}, .i32), 0);
         const slot = jota.sub(gather1(starts, se)); // within-expert rank
-        const valid = slot.cmp(Tensor.scalar(cap, .i32), .LT);
+        const valid = slot.cmp(Tensor.scalar(cap, .i32), .LT).convert(.i32).mul(tvalid.convert(.i32)).cmp(Tensor.scalar(0, .i32), .GT);
         const slot_safe = slot.mul(valid.convert(.i32)); // overflow -> slot 0, zeroed update
         const vf = valid.convert(x.dtype()).reshape(.{ A, 1 });
         // Dispatch: scatter-add token rows into [E*cap,H] (zeros elsewhere),
@@ -1314,11 +1382,11 @@ pub const Ple = struct {
     /// conv-history snapshots (after token 0 / after token 1) are slices of
     /// the padded window.
     pub fn step2(self: Ple, emb: Tensor, hidden: Tensor, st: State, cfg: Config) struct { out: Tensor, st1: State, st2: State } {
-        const r = self.stepN(2, emb, hidden, st, cfg);
+        const r = self.stepN(2, emb, hidden, st, Tensor.scalar(2, .i32), cfg);
         return .{ .out = r.out, .st1 = r.sts[0], .st2 = r.sts[1] };
     }
 
-    pub fn stepN(self: Ple, comptime N: usize, emb: Tensor, hidden: Tensor, st: State, cfg: Config) struct { out: Tensor, sts: [N]State } {
+    pub fn stepN(self: Ple, comptime N: usize, emb: Tensor, hidden: Tensor, st: State, nv: Tensor, cfg: Config) struct { out: Tensor, sts: [N]State } {
         const p = self.prep(emb, hidden, cfg);
         const K = cfg.ple_conv_kernel;
         const dil = cfg.ple_ngram_size;
@@ -1339,7 +1407,8 @@ pub const Ple = struct {
         const conv = acc.?.silu();
         var sts: [N]State = undefined;
         inline for (0..N) |t| {
-            sts[t] = .{ .conv = padded.slice1d(1, t + 1, hist) };
+            // Padded tail: final conv history ends at the last VALID token.
+            sts[t] = .{ .conv = if (t == N - 1) padded.dynSlice1d(1, nv, hist) else padded.slice1d(1, t + 1, hist) };
         }
         return .{ .out = hidden.add(p.gated).add(conv), .sts = sts };
     }
@@ -1391,10 +1460,10 @@ pub const Mtp = struct {
         const cat = Tensor.concat(&.{ et, hn }, 3); // [1,N,hc,2H]
         const res = dense(cat, self.eh_proj).reshape(.{ 1, N, hc * H });
         const a = self.layer.attn_hc.forward(res, cfg);
-        const r = self.layer.mixer.full.stepN(N, a.mixed, cosN, sinN, st, pos, cfg);
+        const r = self.layer.mixer.full.stepN(N, a.mixed, cosN, sinN, st, pos, Tensor.scalar(@as(i32, @intCast(N)), .i32), cfg);
         const h = inject(a.hyper, r.out, a.inject, cfg);
         const m = self.layer.mlp_hc.forward(h, cfg);
-        const mo = self.layer.moe.grouped(m.mixed, cap, cfg);
+        const mo = self.layer.moe.grouped(m.mixed, cap, Tensor.scalar(@as(i32, @intCast(N)), .i32), cfg);
         const h_next = inject(m.hyper, mo, m.inject, cfg);
         return .{ .h_next = h_next, .st = r.sts[N - 1] };
     }
@@ -1654,7 +1723,7 @@ pub const Model = struct {
                 const a = layer.attn_hc.forward(hyper, cfg);
                 const cos3 = Tensor.concat(&.{ cos_a, cos_b, cos_c }, 0);
                 const sin3 = Tensor.concat(&.{ sin_a, sin_b, sin_c }, 0);
-                const r = layer.mixer.full.stepN(3, a.mixed, cos3, sin3, st, pos, cfg);
+                const r = layer.mixer.full.stepN(3, a.mixed, cos3, sin3, st, pos, Tensor.scalar(3, .i32), cfg);
                 const h = inject(a.hyper, r.out, a.inject, cfg);
                 const m = layer.mlp_hc.forward(h, cfg);
                 const o = inject(m.hyper, layer.moe.step2(m.mixed, cfg), m.inject, cfg);
@@ -1665,7 +1734,7 @@ pub const Model = struct {
     pub fn PleStep3(comptime cfg: Config) type {
         return struct {
             pub fn f(ple: Ple, emb: Tensor, hyper: Tensor, st: Ple.State) struct { hyper: Tensor, st1: Ple.State, st2: Ple.State, st3: Ple.State } {
-                const r = ple.stepN(3, emb, hyper, st, cfg);
+                const r = ple.stepN(3, emb, hyper, st, Tensor.scalar(3, .i32), cfg);
                 return .{ .hyper = r.out, .st1 = r.sts[0], .st2 = r.sts[1], .st3 = r.sts[2] };
             }
         };
@@ -1675,6 +1744,14 @@ pub const Model = struct {
         return struct {
             pub fn f(hyper: Tensor) Tensor {
                 return hyper.slice1d(1, row, 1);
+            }
+        };
+    }
+    /// Runtime row select (padded tail: last VALID token nv-1).
+    pub fn RowDyn() type {
+        return struct {
+            pub fn f(hyper: Tensor, nv: Tensor) Tensor {
+                return hyper.dynSlice1d(1, nv.sub(Tensor.scalar(1, .i32)), 1);
             }
         };
     }
@@ -1791,21 +1868,24 @@ pub const Model = struct {
     /// snapshots spec decode needs would be dead output buffers here.
     pub fn GdnPrefill(comptime cfg: Config, comptime C: usize) type {
         return struct {
-            pub fn f(layer: Layer, hyper: Tensor, st: LinearState) struct { hyper: Tensor, st: LinearState } {
+            pub fn f(layer: Layer, hyper: Tensor, st: LinearState, nv: Tensor) struct { hyper: Tensor, st: LinearState } {
                 const a = layer.attn_hc.forward(hyper, cfg);
-                const r = layer.mixer.linear.stepN(C, a.mixed, st, cfg);
+                const r = if (useFused5()) layer.mixer.linear.prefillN(C, a.mixed, st, nv, cfg) else blk: {
+                    const rn = layer.mixer.linear.stepN(C, a.mixed, st, cfg);
+                    break :blk GatedDeltaNet.PrefillResult{ .out = rn.out, .st = rn.sts[C - 1] };
+                };
                 const h = inject(a.hyper, r.out, a.inject, cfg);
                 const m = layer.mlp_hc.forward(h, cfg);
                 const o = inject(m.hyper, layer.moe.step2(m.mixed, cfg), m.inject, cfg);
-                return .{ .hyper = o, .st = r.sts[C - 1] };
+                return .{ .hyper = o, .st = r.st };
             }
         };
     }
     pub fn QsaPrefill(comptime cfg: Config, comptime C: usize) type {
         return struct {
-            pub fn f(layer: Layer, hyper: Tensor, st: FullState, cosC: Tensor, sinC: Tensor, pos: Tensor) struct { hyper: Tensor, st: FullState } {
+            pub fn f(layer: Layer, hyper: Tensor, st: FullState, cosC: Tensor, sinC: Tensor, pos: Tensor, nv: Tensor) struct { hyper: Tensor, st: FullState } {
                 const a = layer.attn_hc.forward(hyper, cfg);
-                const r = layer.mixer.full.stepN(C, a.mixed, cosC, sinC, st, pos, cfg);
+                const r = layer.mixer.full.stepN(C, a.mixed, cosC, sinC, st, pos, nv, cfg);
                 const h = inject(a.hyper, r.out, a.inject, cfg);
                 const m = layer.mlp_hc.forward(h, cfg);
                 const o = inject(m.hyper, layer.moe.step2(m.mixed, cfg), m.inject, cfg);
@@ -1815,8 +1895,8 @@ pub const Model = struct {
     }
     pub fn PlePrefill(comptime cfg: Config, comptime C: usize) type {
         return struct {
-            pub fn f(ple: Ple, emb: Tensor, hyper: Tensor, st: Ple.State) struct { hyper: Tensor, st: Ple.State } {
-                const r = ple.stepN(C, emb, hyper, st, cfg);
+            pub fn f(ple: Ple, emb: Tensor, hyper: Tensor, st: Ple.State, nv: Tensor) struct { hyper: Tensor, st: Ple.State } {
+                const r = ple.stepN(C, emb, hyper, st, nv, cfg);
                 return .{ .hyper = r.out, .st = r.sts[C - 1] };
             }
         };
@@ -1827,24 +1907,27 @@ pub const Model = struct {
     /// C*k redundant gathers. cap must exceed the max tokens per expert.
     pub fn GdnPrefillG(comptime cfg: Config, comptime C: usize, comptime cap: i64) type {
         return struct {
-            pub fn f(layer: Layer, hyper: Tensor, st: LinearState) struct { hyper: Tensor, st: LinearState } {
+            pub fn f(layer: Layer, hyper: Tensor, st: LinearState, nv: Tensor) struct { hyper: Tensor, st: LinearState } {
                 const a = layer.attn_hc.forward(hyper, cfg);
-                const r = layer.mixer.linear.stepN(C, a.mixed, st, cfg);
+                const r = if (useFused5()) layer.mixer.linear.prefillN(C, a.mixed, st, nv, cfg) else blk: {
+                    const rn = layer.mixer.linear.stepN(C, a.mixed, st, cfg);
+                    break :blk GatedDeltaNet.PrefillResult{ .out = rn.out, .st = rn.sts[C - 1] };
+                };
                 const h = inject(a.hyper, r.out, a.inject, cfg);
                 const m = layer.mlp_hc.forward(h, cfg);
-                const o = inject(m.hyper, layer.moe.grouped(m.mixed, cap, cfg), m.inject, cfg);
-                return .{ .hyper = o, .st = r.sts[C - 1] };
+                const o = inject(m.hyper, layer.moe.grouped(m.mixed, cap, nv, cfg), m.inject, cfg);
+                return .{ .hyper = o, .st = r.st };
             }
         };
     }
     pub fn QsaPrefillG(comptime cfg: Config, comptime C: usize, comptime cap: i64) type {
         return struct {
-            pub fn f(layer: Layer, hyper: Tensor, st: FullState, cosC: Tensor, sinC: Tensor, pos: Tensor) struct { hyper: Tensor, st: FullState } {
+            pub fn f(layer: Layer, hyper: Tensor, st: FullState, cosC: Tensor, sinC: Tensor, pos: Tensor, nv: Tensor) struct { hyper: Tensor, st: FullState } {
                 const a = layer.attn_hc.forward(hyper, cfg);
-                const r = layer.mixer.full.stepN(C, a.mixed, cosC, sinC, st, pos, cfg);
+                const r = layer.mixer.full.stepN(C, a.mixed, cosC, sinC, st, pos, nv, cfg);
                 const h = inject(a.hyper, r.out, a.inject, cfg);
                 const m = layer.mlp_hc.forward(h, cfg);
-                const o = inject(m.hyper, layer.moe.grouped(m.mixed, cap, cfg), m.inject, cfg);
+                const o = inject(m.hyper, layer.moe.grouped(m.mixed, cap, nv, cfg), m.inject, cfg);
                 return .{ .hyper = o, .st = r.sts[C - 1] };
             }
         };

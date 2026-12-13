@@ -356,6 +356,12 @@ pub const Tensor = struct {
         return out;
     }
 
+    /// Dynamic-start slice on one axis: runtime scalar start, static len.
+    /// Inference-only (no tape node).
+    pub fn dynSlice1d(a: Tensor, ax: u3, start: Tensor, len: i64) Tensor {
+        return .{ .z = a.z.slice(ax, zml.Tensor.Slice.dyn(start.z, len)) };
+    }
+
     /// Concatenate tensors along an axis (all other dims must match).
     pub fn concat(tensors: []const Tensor, ax: u3) Tensor {
         std.debug.assert(tensors.len > 0 and tensors.len <= 512);

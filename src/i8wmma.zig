@@ -325,6 +325,127 @@ pub fn gemmSym(M: i64, N: i64, K: i64, xq: Tensor, xd: Tensor, q: Tensor, sc: Te
     ).y;
     return Tensor.fromZml(y);
 }
+
+/// Sprint 12.9 prefill GEMM (inkspren q8_wmma.hip port): 64 channels x 64
+/// tokens per 128-thread CTA (NT=4 token tiles of 16). Weights staged to LDS
+/// once per 4-group iteration and reused across all 4 token tiles -> 4x less
+/// global weight traffic than gemmSym (16 tok/CTA) at prefill M>=64. LDS kept
+/// ~17.5KB (4 groups, not 8) for 3 CTAs/CU occupancy — the 8-group/35KB variant
+/// measured SLOWER (TTFT 977 vs 837ms): occupancy beats weight reuse (inkspren
+/// Wave 2: 47KB->9.2KB LDS). Per-element accumulation order identical to
+/// gemmSym (bit-exact, verified GREEDY32).
+pub fn gemmSymW(M: i64, N: i64, K: i64, xq: Tensor, xd: Tensor, q: Tensor, sc: Tensor) Tensor {
+    const S = struct {
+        const Cfg = struct { M: i64, N: i64, K: i64 };
+        const Kernel = fly.Kernel(Cfg, .{
+            .name = "q8_gemm_sym_w",
+            .inputs = &.{ "xq", "xd", "q", "sc" },
+            .outputs = &.{"y"},
+            .run = run,
+        });
+        fn run(b: *fly.Builder, cfg: Cfg) fly.FinishError!void {
+            const nM = cfg.M;
+            const nN = cfg.N;
+            const nK = cfg.K;
+            const nG = @divExact(nK, 32);
+            const args = Kernel.args(b);
+            const fzero = b.constant(.f32, 0.0);
+            const izero = b.constant(.i32, 0);
+            const tid = b.threadId(.x).to(.i64);
+            const wave = tid.divUnsigned(32);
+            const lane = tid.remUnsigned(32);
+            const lane16 = lane.remUnsigned(16);
+            const half = lane.divUnsigned(16);
+            const block_base = b.blockId(.x).to(.i64).mul(64);
+            const chan_base = block_base.add(wave.mul(16));
+            const token_base = b.blockId(.y).to(.i64).mul(64);
+            const w_lc = tid.divUnsigned(4);
+            const w_g = tid.remUnsigned(4);
+            const st_gl = tid.divUnsigned(32);
+            const st_tok = tid.remUnsigned(32);
+            const atom = b.mmaAtom(fly.MmaFlavor.gfx11_wmma_i8.atomType(b.ctx));
+            const lds_xq = b.sharedArray(.i8, 4 * 4 * 2 * 16 * 16, 16);
+            const lds_xd = b.sharedArray(.f32, 4 * 4 * 16, 16);
+            const lds_w = b.sharedArray(.i8, 4 * 2 * 65 * 16, 16);
+            const sc_row = chan_base.add(lane16).mul(nG);
+            var loop = b.openFor(b.constant(.i64, 0), b.constant(.i64, nG), b.constant(.i64, 4), .{ fzero.splat(8), fzero.splat(8), fzero.splat(8), fzero.splat(8) });
+            {
+                const g0 = loop.iv;
+                var acc0 = loop.carried[0];
+                var acc1 = loop.carried[1];
+                var acc2 = loop.carried[2];
+                var acc3 = loop.carried[3];
+                // Weight staging: 64 channels x 4 groups, i8 codes (16B per ks).
+                inline for (0..2) |it| {
+                    const lc = w_lc.add(it * 32);
+                    const c = block_base.add(lc);
+                    const qrow = c.mul(nK);
+                    const src = args.q.emitIter().addOffset(qrow.add(g0.add(w_g).mul(32)));
+                    const dst_base = w_g.mul(2 * 65 * 16).add(lc.mul(16));
+                    lds_w.emitIter().addOffset(dst_base).view(fly.L(16, 1)).store(src.view(fly.L(16, 1)).load());
+                    lds_w.emitIter().addOffset(dst_base.add(65 * 16)).view(fly.L(16, 1)).store(src.addOffset(16).view(fly.L(16, 1)).load());
+                }
+                // Activation staging: 4 groups x 4 tiles x 16 tokens (clamp masked rows).
+                inline for (0..2) |it| {
+                    const t = st_tok.divUnsigned(16).add(it * 2);
+                    const tok = st_tok.remUnsigned(16);
+                    const row_raw = token_base.add(t.mul(16)).add(tok);
+                    const row = row_raw.cmp(.lt, nM).select(row_raw, b.constant(.i64, nM - 1));
+                    const g = g0.add(st_gl);
+                    const src = args.xq.emitIter().addOffset(row.mul(nK).add(g.mul(32)));
+                    const dst = lds_xq.emitIter().addOffset(st_gl.mul(4 * 512).add(t.mul(512)).add(tok.mul(16)));
+                    dst.view(fly.L(16, 1)).store(src.view(fly.L(16, 1)).load());
+                    dst.addOffset(256).view(fly.L(16, 1)).store(src.addOffset(16).view(fly.L(16, 1)).load());
+                    lds_xd.emitIter().addOffset(st_gl.mul(64).add(t.mul(16)).add(tok)).ptrStore(args.xd.emitIter().addOffset(row.mul(nG).add(g)).ptrLoad());
+                }
+                b.barrier();
+                const lc_g = wave.mul(16).add(lane16);
+                inline for (0..4) |u| {
+                    const g = g0.add(u);
+                    const sc_own = args.sc.emitIter().addOffset(sc_row.add(g)).ptrLoad().to(.f32);
+                    var sc_v = fzero.splat(8);
+                    inline for (0..8) |i| {
+                        sc_v = sc_v.insert(i, sc_own.shuffle(.idx, half.add(2 * i).to(.i32), 32));
+                    }
+                    inline for (0..4) |t| {
+                        const dx = lds_xd.emitIter().addOffset(u * 64).addOffset(t * 16).addOffset(lane16).ptrLoad();
+                        var ig = izero.splat(8);
+                        inline for (0..2) |ks| {
+                            const off = (u * 2 + ks) * 65 * 16;
+                            const a_frag = lds_w.emitIter().addOffset(off).addOffset(lc_g.mul(16)).view(fly.L(16, 1)).load();
+                            const b_frag = lds_xq.emitIter().addOffset(u * 4 * 512).addOffset(t * 512).addOffset(ks * 256).addOffset(lane16.mul(16)).view(fly.L(16, 1)).load();
+                            ig = b.mmaAtomCall(atom, a_frag, b_frag, ig);
+                        }
+                        const upd = sc_v.mul(ig.to(.f32)).mul(dx);
+                        if (t == 0) acc0 = acc0.add(upd);
+                        if (t == 1) acc1 = acc1.add(upd);
+                        if (t == 2) acc2 = acc2.add(upd);
+                        if (t == 3) acc3 = acc3.add(upd);
+                    }
+                }
+                b.barrier();
+                loop.yield(.{ acc0, acc1, acc2, acc3 });
+            }
+            inline for (0..4) |t| {
+                const acc = loop.results[t];
+                inline for (0..8) |v| {
+                    const tok = token_base.add(t * 16).add(lane16);
+                    const ch = chan_base.add(v * 2).add(half);
+                    var guard = b.openIf(tok.cmp(.lt, nM));
+                    args.y.emitIter().addOffset(tok.mul(nN).add(ch)).ptrStore(acc.extract(v));
+                    guard.close();
+                }
+            }
+        }
+    };
+    const y = S.Kernel.call(
+        .{ .xq = xq.z, .xd = xd.z, .q = q.z, .sc = sc.z },
+        .{ .y = .init(.{ M, N }, .f32) },
+        .{ .cfg = .{ .M = M, .N = N, .K = K }, .grid = .{ @intCast(@divExact(N, 64)), @intCast(@divTrunc(M + 63, 64)), 1 }, .threads = 128 },
+    ).y;
+    return Tensor.fromZml(y);
+}
+
 /// Sprint 12.3 decode GEMV: symmetric Q8_0 weights stay packed i8 [N,K];
 /// exact in-register dequant (q*f16 scale in f32) dot f16 activations — NO
 /// activation quantization (bit-quiet decode), NO f16 weight materialization.
