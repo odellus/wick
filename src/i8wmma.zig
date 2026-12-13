@@ -270,9 +270,10 @@ pub fn gemmSym(comptime M: i64, comptime N: i64, comptime K: i64, xq: Tensor, xd
                     lds_w.emitIter().addOffset(dst_base).view(fly.L(16, 1)).store(src.view(fly.L(16, 1)).load());
                     lds_w.emitIter().addOffset(dst_base.add(65 * 16)).view(fly.L(16, 1)).store(src.addOffset(16).view(fly.L(16, 1)).load());
                 }
-                // Activation staging: 8 groups x 16 tokens.
+                // Activation staging: 8 groups x 16 tokens (clamp masked rows).
                 {
-                    const row = token_base.add(st_tok);
+                    const row_raw = token_base.add(st_tok);
+                    const row = row_raw.cmp(.lt, M).select(row_raw, b.constant(.i64, M - 1));
                     const g = g0.add(st_gl);
                     const src = args.xq.emitIter().addOffset(row.mul(K).add(g.mul(32)));
                     const dst = lds_xq.emitIter().addOffset(st_gl.mul(512).add(st_tok.mul(16)));
@@ -306,14 +307,16 @@ pub fn gemmSym(comptime M: i64, comptime N: i64, comptime K: i64, xq: Tensor, xd
             inline for (0..8) |v| {
                 const tok = token_base.add(lane16);
                 const ch = chan_base.add(v * 2).add(half);
+                var guard = b.openIf(tok.cmp(.lt, M));
                 args.y.emitIter().addOffset(tok.mul(N).add(ch)).ptrStore(acc.extract(v).to(.f16));
+                guard.close();
             }
         }
     };
     const y = S.Kernel.call(
         .{ .xq = xq.z, .xd = xd.z, .q = q.z, .sc = sc.z },
         .{ .y = .init(.{ M, N }, .f16) },
-        .{ .cfg = .{}, .grid = .{ @divExact(N, 64), @divExact(M, 16), 1 }, .threads = 128 },
+        .{ .cfg = .{}, .grid = .{ @divExact(N, 64), @divTrunc(M + 15, 16), 1 }, .threads = 128 },
     ).y;
     return Tensor.fromZml(y);
 }
