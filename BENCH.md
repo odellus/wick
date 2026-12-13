@@ -1310,3 +1310,54 @@ the per-gemm wins** (kill per-gemm dispatch count, not per-gemm ms).
 **XLA does NOT fuse group-of-32 repeatInterleave dequant** ([in,out] i8+sc ->
 0.98 ms = 0.51x REGRESSION vs f16-resident; materializes f16). BENCH §9
 per-channel fusion does not generalize to group-32. Custom kernels required.
+## 31. Sprint 12.4 — FLASH ATTENTION for QSA (fly f16-WMMA, online softmax)
+
+`src/flash.zig` `flash.attn(hd, B, heads, kv, N, L, q, k, v, pos)` — ONE kernel
+for decode (N=1), spec (N=2), MTP catchup (N=32), chunked prefill stepN (N=256).
+
+**Key structural insight:** indexer_budget=2048 >= MAXLEN=512, so the indexer
+selection mask is EXACTLY causal (all complete groups + tail selected). Query
+t attends keys j <= pos+t over the FINAL KV cache == per-token causal
+snapshots. This kills, per QSA layer: the indexer-membership expansion
+([B,1,S=2051,L=512] cmp+convert+sum PER TOKEN in stepN — ~10 GB of i32
+traffic at C=256), the repeatInterleave of the full KV cache to 16 heads
+(~20 GB f16 traffic at C=256), and the materialized S=QK^T + softmax.
+
+**Kernel:** 128 threads/4 waves, CTA = (head, 16-query tile), f16 WMMA
+16x16x16 (f32 acc). Q staged once [16][258] f16 LDS; per 16-key block: K/V
+cooperative staging (V transposed [d][k] stride-18 for conflict-free B-frags),
+QK^T split-hd across waves (4 k-steps each) + LDS cross-wave S reduce,
+redundant online softmax per wave (shuffle-xor row max/sum over lane16),
+P f16 -> P·V split-d (4 WMMA tiles/wave, O acc 32 f32/lane). Causal mask
+inline (j <= pos+t). **Split-K over key blocks (grid.z, KS up to 8) for small
+N** (decode: 16 CTAs -> 128); partials (O UNNORMALIZED, m, l) merged by XLA
+max/exp/mul/sum in fixed order — deterministic, fully-masked slices
+contribute exact zeros (no 0/0). LDS ~30 KB, 3 barriers/block.
+
+**flash_probe (synthetic QSA shapes, gfx1151, vs XLA materialized path):**
+
+| case | flash ms | XLA ms | speedup | rel_RMS | max|Δ| |
+|---|---|---|---|---|---|
+| N=1 L=512 (decode) | 0.213 | 0.209-0.216 | ~1.0x (dispatch floor) | 1.58e-4 | 5e-6 |
+| N=2 L=512 (spec) | 0.211-0.214 | 0.305-0.325 | **1.45-1.52x** | 1.58e-4 | 5e-6 |
+| N=32 L=512 (MTP) | 0.225-0.244 | 0.376-0.378 | **1.55-1.67x** | 1.54e-4 | 7e-6 |
+| N=256 L=512 (prefill) | 0.563-0.584 | 0.855-0.875 | **1.50-1.52x** | 1.44e-4 | 7e-6 |
+
+Parity = f16 noise class (P rounded to f16 for the PV WMMA; inputs f16).
+NOTE: the XLA reference here is ONE fused attention — in the model the flash
+kernel replaces N per-token attention chains + mask expansion, so the
+end-to-end win is much larger than the probe ratio.
+
+Integration: QSA.forward/step/stepN behind **WICK_FLASH=1** (trace-time gate;
+requires budget >= KV length, comptime-true for this deployment). pos scalar
+reshaped to [1] (fly needs a memref, not a scalar ptr). 72 tests pass.
+**Server selftest (WICK_SELFTEST=1 WICK_I8WMMA=1 WICK_FLASH=1, f16 dense):**
+GREEDY32 bit-exact ✓ (both runs), France 16/16 ✓, diverse Δ0.117/0.172 < 0.5 ✓.
+**TTFT 256 chunked: 737-742 ms vs 916 ms baseline = 1.24x (-19%)** — stable
+across runs. Decode: 17.13 / 20.53 tok/s across two identical runs vs 22.59
+baseline — the 32-token burst has NO warmup and GPU clock ramps during it
+(±20% run-to-run variance measured); flash decode is ~neutral (N=1 probe is
+parity at the dispatch floor; the KS=8 merge adds ~8 small dispatches/layer
+that offset the attention savings). T=1 prefill: 46.1 vs 47.6 ms/tok (~parity).
+**Decode lever remains 12.5 whole-step capture** (per-layer exe launches
+dominate: ~50 runner.run/token). 72 tests pass; odd-L (272) probe case passes.
