@@ -1441,3 +1441,30 @@ section). pleEmbed host file I/O is 4.2 ms/iter (4%) — secondary.
 PR_SET_PTRACER_ANY hook under yama ptrace_scope=1, and even then collects
 nothing on already-initialized HSA. Host phase timers (WICK_PROF) +
 WICK_NOMOE ablation are the working profiling path on this stack.
+
+## 34. Sprint 12.6 — MoE dispatch scan kernel + BM32 down tile (TTFT 843->826ms)
+
+Three sub-items, all in the grouped-prefill dispatch path:
+
+1. **ID-map reuse gate<->up**: already satisfied — `flat_idx` (expert*cap+slot)
+   is computed once and drives both the scatter into [E,cap,H] and the gather
+   back; i8wmma.gateUp fuses gate+up into one kernel. No change needed.
+2. **Bitmap/popcount-style stable rank**: `affine.expertStarts` — one fly scan
+   kernel (grid E=256, BA=1024 chunks, masked compare+reduce over the sorted
+   assignment ids) computes starts[e] = #{a: se[a] < e}. Replaces the
+   onehot[A,E] compare + sumAxis + triangular[E,E] bmm chain (~6 dispatches,
+   ~2MB f32 intermediates at A=2048). Exact integer math (A < 2^24 so the old
+   f32 path was exact too — bit-identical starts).
+3. **Idle-lane packing in K=512 Q5_K down**: `affine.batched5` BM 16->32.
+   cap=32 now fits one M-tile: each down weight tile is read ONCE instead of
+   twice (the second BM16 tile was mostly padding — mean occupancy 8/32).
+   Masked ceil-div grid keeps it correct for any cap.
+
+**Measured (canonical gate WICK_I8WMMA=1 WICK_I8DENSE=1 WICK_FLASH=1, same-day
+back-to-back selftests):** TTFT 256-token chunked prefill **843ms -> 826ms
+(1.02x, -17ms)**. Quality gates GREEN: GREEDY32 bit-exact, France 16/16,
+diverse top-logit 15.7109 == f16-grouped ref (delta 0.0). The win is modest
+because prefill is bandwidth-bound (§10.11): the dispatch savings (~6
+kernels/layer) and halved down-weight traffic (partly L2-absorbed before)
+are incremental, not structural. Commit 99efdbc.
+
