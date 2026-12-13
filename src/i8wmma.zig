@@ -105,7 +105,7 @@ const GU_UNROLL = 8;
 /// read is conflict-free. No per-lane strided global loads, no ds_bpermute.
 /// A = weights (M = channel), B = activations (N = token). Affine correction:
 /// one dx/qsum per lane + per-row scales via shuffle.
-fn accBoth(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, lds_xd: fly.Value, lds_xs: fly.Value, lds_w: fly.Value, block_base: fly.Value, meta_base: fly.Value, token_base: fly.Value, lane16: fly.Value, half: fly.Value, wave: fly.Value, e: fly.Value, comptime M: i64, comptime G: i64, comptime I: i64, comptime K: i64) struct { gate: fly.Value, up: fly.Value } {
+fn accBoth(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, lds_xd: fly.Value, lds_xs: fly.Value, lds_w: fly.Value, lds_meta: fly.Value, block_base: fly.Value, meta_base: fly.Value, token_base: fly.Value, lane16: fly.Value, half: fly.Value, wave: fly.Value, e: fly.Value, comptime M: i64, comptime G: i64, comptime I: i64, comptime K: i64) struct { gate: fly.Value, up: fly.Value } {
     const fzero = b.constant(.f32, 0.0);
     const izero = b.constant(.i32, 0);
     const tid = b.threadId(.x).to(.i64);
@@ -141,18 +141,22 @@ fn accBoth(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, l
             lds_xd.emitIter().addOffset(st_gl.mul(16).add(st_tok)).ptrStore(args.xd.emitIter().addOffset(so).ptrLoad());
             lds_xs.emitIter().addOffset(st_gl.mul(16).add(st_tok)).ptrStore(args.xs.emitIter().addOffset(so).ptrLoad());
         }
+        {
+            // 13.2: meta for all 8 groups = 4KB contiguous; one coalesced burst.
+            const src = args.meta.emitIter().addOffset(meta_base.add(g0.mul(256)).add(tid.mul(16)));
+            lds_meta.emitIter().addOffset(tid.mul(16)).view(fly.L(16, 1)).store(src.view(fly.L(16, 1)).load());
+        }
         b.barrier();
         const lc_g = wave.mul(16).add(lane16);
         const lc_u = lc_g.add(64);
         inline for (0..GU_UNROLL) |u| {
-            const g = g0.add(u);
             const dx = lds_xd.emitIter().addOffset(u * 16).addOffset(lane16).ptrLoad();
             const qs = lds_xs.emitIter().addOffset(u * 16).addOffset(lane16).ptrLoad().to(.f32);
-            const mb = meta_base.add(g.mul(256)).add(wave.mul(2).add(half).mul(8));
-            const scg_v = args.meta.emitIter().addOffset(mb).view(fly.L(8, 1)).load().to(.f32);
-            const mng_v = args.meta.emitIter().addOffset(mb.add(64)).view(fly.L(8, 1)).load().to(.f32);
-            const scu_v = args.meta.emitIter().addOffset(mb.add(128)).view(fly.L(8, 1)).load().to(.f32);
-            const mnu_v = args.meta.emitIter().addOffset(mb.add(192)).view(fly.L(8, 1)).load().to(.f32);
+            const mrow = lds_meta.emitIter().addOffset(u * 256).addOffset(wave.mul(2).add(half).mul(8));
+            const scg_v = mrow.view(fly.L(8, 1)).load().to(.f32);
+            const mng_v = mrow.addOffset(64).view(fly.L(8, 1)).load().to(.f32);
+            const scu_v = mrow.addOffset(128).view(fly.L(8, 1)).load().to(.f32);
+            const mnu_v = mrow.addOffset(192).view(fly.L(8, 1)).load().to(.f32);
             var ig = izero.splat(8);
             var iu = izero.splat(8);
             inline for (0..2) |ks| {
@@ -209,7 +213,8 @@ pub fn gateUp(comptime E: i64, comptime M: i64, comptime I: i64, comptime K: i64
             const lds_xd = b.sharedArray(.f32, 8 * 16, 16);
             const lds_xs = b.sharedArray(.i32, 8 * 16, 16);
             const lds_w = b.sharedArray(.i8, 8 * 2 * 129 * 8, 16);
-            const r2 = accBoth(b, args, atom, lds_xq, lds_xd, lds_xs, lds_w, block_base, meta_base, token_base, lane16, half, wave, e, M, G, I, K);
+            const lds_meta = b.sharedArray(.f16, 8 * 256, 16);
+            const r2 = accBoth(b, args, atom, lds_xq, lds_xd, lds_xs, lds_w, lds_meta, block_base, meta_base, token_base, lane16, half, wave, e, M, G, I, K);
             const gate = r2.gate;
             const up = r2.up;
             inline for (0..8) |v| {
