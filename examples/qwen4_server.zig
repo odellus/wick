@@ -837,6 +837,25 @@ pub const Engine = struct {
 
     /// MTP speculative decode: draft + T=2 batched verify. Emits each committed
     /// token to the sink; stops at IM_END (eos), max_tokens, or MAXLEN.
+    /// 12.5: async readahead of the PLE n-gram table into page cache. Issued
+    /// after compilation (compile-time host memory pressure would evict it)
+    /// so per-iter pleEmbed preads hit RAM instead of NVMe.
+    pub fn plePrefetch(self: *Engine) void {
+        const pt = self.loaded.ple_table orelse return;
+        for (self.files) |f| {
+            var found = false;
+            for (f.infos) |i| {
+                if (i.name.ptr == pt.name.ptr) found = true;
+            }
+            if (!found) continue;
+            const len: i64 = pt.dims[0] * @divTrunc(pt.dims[1], 32) * 18;
+            const off: i64 = @intCast(f.data_offset + pt.offset);
+            _ = std.os.linux.fadvise(f.file.handle, off, len, 3); // POSIX_FADV_WILLNEED
+            log.info("PLE table prefetch: {d} MB WILLNEED", .{@divTrunc(len, 1024 * 1024)});
+            break;
+        }
+    }
+
     pub fn specGenerate(self: *Engine, max_tokens: usize, sink: TokenSink) !void {
         if (self.ws_v2run != null) return self.specGenerateWS(max_tokens, sink);
         const st1s = blankLayers(self.cfg);
@@ -1381,6 +1400,7 @@ pub fn main(init: std.process.Init) !void {
     // Server always speculates (T=2): lm_head i8 default-on; WICK_I8=0 forces f16.
     const use_i8 = if (init.environ_map.get("WICK_I8")) |v| !std.mem.eql(u8, v, "0") else true;
     const eng = try Engine.init(alloc, io, platform, use_i8);
+    eng.plePrefetch();
     defer {
         eng.deinit();
         std.heap.page_allocator.destroy(eng);
