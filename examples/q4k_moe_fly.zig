@@ -27,6 +27,11 @@ fn forwardFlyFused(x: Tensor, q: Tensor, sc: Tensor, mn: Tensor) Tensor {
     return wick.i8wmma.gateUp(E, M, I, K, true, q8.xq, q8.xd, q8.xs, WT.fromZml(q), WT.fromZml(sc), WT.fromZml(mn)).z;
 }
 
+fn forwardFlyP(x: Tensor, qp: Tensor, sc: Tensor, mn: Tensor) Tensor {
+    const q8 = wick.i8wmma.quantize(E, M, K, WT.fromZml(x));
+    return wick.i8wmma.gateUpP(E, M, I, K, false, q8.xq, q8.xd, q8.xs, WT.fromZml(qp), WT.fromZml(sc), WT.fromZml(mn)).z;
+}
+
 fn forwardAff(x: Tensor, q: Tensor, sc: Tensor, mn: Tensor) Tensor {
     return wick.affine.batched(M, N, K, E, WT.fromZml(x), WT.fromZml(q), WT.fromZml(sc), WT.fromZml(mn)).z;
 }
@@ -100,10 +105,18 @@ pub fn main(init: std.process.Init) !void {
         ref_q8[i * N + n] = aq;
         ref_true[i * N + n] = at;
     };
+    const per_e: usize = @intCast((I / 64) * (K / 32) * 2048);
+    const src_e: usize = @intCast(N * (K / 2));
+    const qp = try allocator.alloc(u8, @as(usize, @intCast(E)) * per_e);
+    defer allocator.free(qp);
+    for (0..@as(usize, @intCast(E))) |e| {
+        wick.i8wmma.packWeightsExpert(qp[e * per_e ..][0..per_e], q[e * src_e ..][0..src_e], @intCast(I), @intCast(K));
+    }
     const xs: Tensor = .init(.{ E, M, K }, .f16);
     const qs: Tensor = .init(.{ E, N, K / 2 }, .i8);
     const ss: Tensor = .init(.{ E, N, K / 32 }, .f16);
     const ms: Tensor = .init(.{ E, N, K / 32 }, .f16);
+    const qps: Tensor = .init(.{ E, I / 64, K / 32, 4, 2, 16, 16 }, .i8);
     var exe = try platform.compileFn(allocator, io, forwardFly, .{ xs, qs, ss, ms }, .{});
     defer exe.deinit();
     var xb = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(xs.shape(), std.mem.sliceAsBytes(x)));
@@ -114,6 +127,8 @@ pub fn main(init: std.process.Init) !void {
     defer sb.deinit();
     var mb = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(ms.shape(), std.mem.sliceAsBytes(mn)));
     defer mb.deinit();
+    var qpb = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(qps.shape(), qp));
+    defer qpb.deinit();
     var runner = try exe.runner(allocator);
     defer runner.deinit(allocator);
     var yb: zml.Buffer = undefined;
@@ -137,6 +152,33 @@ pub fn main(init: std.process.Init) !void {
     log.info("rel_RMS vs Q8 ref: {d:.6}   vs true f32 ref (Q8 noise): {d:.6}", .{ @sqrt(se_q8 / ref_pow), @sqrt(se_true / ref_pow) });
     if (frac < 0.999 and std.c.getenv("WICK_GU_PROBE") == null) return error.FlyMismatch;
     yb.deinit();
+    // 13.3b gateUpP correctness + timing vs the same Q8-dequant ref.
+    var pexe = try platform.compileFn(allocator, io, forwardFlyP, .{ xs, qps, ss, ms }, .{});
+    defer pexe.deinit();
+    var prunner = try pexe.runner(allocator);
+    defer prunner.deinit(allocator);
+    var yp: zml.Buffer = undefined;
+    prunner.run(io, .{ xb, qpb, sb, mb }, .{&yp}, .{ .wait = true });
+    const yps = try yp.toSliceAlloc(allocator, io);
+    defer yps.free(allocator);
+    var pmax: f32 = 0; var pclose: usize = 0;
+    const pitems = yps.constItems(f16);
+    for (0..M * N) |i| {
+        const yv: f32 = @floatCast(pitems[i]);
+        const d = @abs(yv - ref_q8[i]);
+        pmax = @max(pmax, d);
+        if (d <= 0.02 or d <= 0.02 * @abs(ref_q8[i])) pclose += 1;
+    }
+    const pfrac = @as(f64, @floatFromInt(pclose)) / @as(f64, @floatFromInt(M * N));
+    log.info("gateUpP (13.3b direct-global) vs Q8 ref: max_abs={d:.5} close_frac={d:.4}", .{ pmax, pfrac });
+    if (pfrac < 0.999) return error.FlyPMismatch;
+    const PIT: usize = 100;
+    for (0..10) |_| prunner.run(io, .{ xb, qpb, sb, mb }, .{&yp}, .{ .wait = true });
+    const tp = std.Io.Timestamp.now(io, .awake);
+    for (0..PIT) |_| prunner.run(io, .{ xb, qpb, sb, mb }, .{&yp}, .{ .wait = true });
+    const p_ms = @as(f64, @floatFromInt(tp.untilNow(io, .awake).toNanoseconds())) / 1e6 / @as(f64, @floatFromInt(PIT));
+    log.info("gateUpP direct-global: {d:.4} ms/iter  weight-read {d:.1} GB/s", .{ p_ms, aff_bytes / (p_ms / 1e3) / 1e9 });
+    yp.deinit();
     const ITERS: usize = 100;
     const aff_bytes: f64 = @as(f64, @floatFromInt(E * N * K)) * 0.625;
     for (0..10) |_| runner.run(io, .{ xb, qb, sb, mb }, .{&yb}, .{ .wait = true });
