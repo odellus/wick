@@ -289,6 +289,19 @@ const iq4nl = [16]i8{ -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 5
 /// per 32 along the last axis. Q4_K is natively affine: w = (d*d_sub)*q - (min*m_sub);
 /// this only repacks nibbles (Q4_K pairs elements l and l+32) and rounds scale/min
 /// to f16. `n` = out_sc.len*32 (multiple of 256); out_q.len = n/2.
+/// Sprint 12.3: pack raw Q8_0 blocks into symmetric i8 codes + f16 per-group
+/// scale (LOSSLESS — extracts the exact codes/scale, no dequant/requant).
+/// raw = n/32 blocks of 34B (f16 d + 32 i8 codes); out_q[n] i8, out_sc[n/32] f16.
+/// Codes stay in GGUF [out, in] row-major order = i8wmma.gemmSym [N, K] layout.
+pub fn q80Pack(raw: []const u8, out_q: []u8, out_sc: []f16) void {
+    const NB = out_sc.len;
+    for (0..NB) |b| {
+        const blk = raw[b * 34 ..][0..34];
+        out_sc[b] = @bitCast(std.mem.readInt(u16, blk[0..2], .little));
+        for (0..32) |j| out_q[b * 32 + j] = blk[2 + j];
+    }
+}
+
 pub fn q4kAffine(raw: []const u8, out_q: []u8, out_sc: []f16, out_mn: []f16) void {
     const n = out_sc.len * 32;
     std.debug.assert(n % 256 == 0);
@@ -757,6 +770,31 @@ const Loader = struct {
     /// on GREEDY32 and saves ~0.5GB, speed-neutral).
     fn t2q(self: *Loader, name: []const u8, in: i64, out: i64) !q4.QW {
         return self.finishQW(.init(.{ in, out }, .f16), try self.t2partBytes(name, in, out, 0, out), 0, @intCast(in));
+    }
+
+    /// Sprint 12.3: NATIVE Q8_0 packed loading (lossless — no dequant, no
+    /// requant). Extracts raw i8 codes + f16 per-group-of-32 scale directly
+    /// from the GGUF Q8_0 blocks. Keeps GGUF [out, in] row-major order, which
+    /// is exactly i8wmma.gemmSym's [N, K] weight layout (group-of-32 along
+    /// in=K), so NO transpose. Returns {q[out,in] i8, sc[out,in/32] f16}.
+    fn q80packed(self: *Loader, name: []const u8, in: i64, out: i64) !struct { q: Tensor, sc: Tensor } {
+        const info = self.find(name);
+        std.debug.assert(info.dtype == .q8_0);
+        std.debug.assert(info.count() == @as(usize, @intCast(in * out)) and @mod(in, 32) == 0);
+        std.debug.assert(info.byteSize() <= self.rawbuf.len);
+        self.findFile(info).readRaw(self.io, info, self.rawbuf[0..info.byteSize()]) catch |e|
+            std.debug.panic("read {s}: {}", .{ name, e });
+        const raw = self.rawbuf[0..info.byteSize()];
+        const n: usize = @intCast(in * out);
+        const NB = n / 32;
+        const q_bytes = try self.alloc.alloc(u8, n);
+        const sc_f16 = try self.alloc.alloc(f16, NB);
+        q80Pack(raw, q_bytes, sc_f16);
+        const sc_bytes = try self.alloc.dupe(u8, std.mem.sliceAsBytes(sc_f16));
+        self.alloc.free(sc_f16);
+        const q = try self.emit(.init(.{ out, in }, .i8), q_bytes);
+        const sc = try self.emit(.init(.{ out, @divTrunc(in, 32) }, .f16), sc_bytes);
+        return .{ .q = q, .sc = sc };
     }
 
     /// Plain f16 Tensor partial transpose (inject_w stays unquantized).

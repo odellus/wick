@@ -130,6 +130,17 @@ zig_binary(
         "@zml//zml",
     ],
 )
+zig_binary(
+    name = "q8_dense_probe",
+    main = "q8_dense_probe.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:wick",
+        "@zml//bazel",
+        "@zml//zml",
+    ],
+)
+
 
 
 zig_binary(
