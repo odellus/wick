@@ -172,6 +172,20 @@ pub fn main(init: std.process.Init) !void {
     const pfrac = @as(f64, @floatFromInt(pclose)) / @as(f64, @floatFromInt(M * N));
     log.info("gateUpP (13.3b direct-global) vs Q8 ref: max_abs={d:.5} close_frac={d:.4}", .{ pmax, pfrac });
     if (pfrac < 0.999) return error.FlyPMismatch;
+    // Direct gateUp vs gateUpP, ALL experts (bit-exact check).
+    var yb2: zml.Buffer = undefined;
+    runner.run(io, .{ xb, qb, sb, mb }, .{&yb2}, .{ .wait = true });
+    const ys2 = try yb2.toSliceAlloc(allocator, io);
+    defer ys2.free(allocator);
+    const gitems = ys2.constItems(f16);
+    var dmax: f32 = 0; var ndiff: usize = 0; var first: usize = 0;
+    for (0..@as(usize, @intCast(E * M * N))) |i| {
+        const d = @abs(@as(f32, @floatCast(gitems[i])) - @as(f32, @floatCast(pitems[i])));
+        if (d > 0) { if (ndiff == 0) first = i; ndiff += 1; }
+        dmax = @max(dmax, d);
+    }
+    log.info("gateUp vs gateUpP direct (all E): ndiff={d}/{d} max_abs={d:.6} first_idx={d}", .{ ndiff, E * M * N, dmax, first });
+    yb2.deinit();
     const PIT: usize = 100;
     for (0..10) |_| prunner.run(io, .{ xb, qpb, sb, mb }, .{&yp}, .{ .wait = true });
     const tp = std.Io.Timestamp.now(io, .awake);
