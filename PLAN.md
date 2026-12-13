@@ -216,7 +216,8 @@ Current trajectory: 12.0 (purge) → 12.1 (integer GEMM kernel) → 12.2 (expert
 - [x] 12.10a diagnosis (1a26194, BENCH §39): PF_PROF/NOREC/gemm_time_probe. GDN 14ms x30 / QSA 20ms x10; rec ~3ms/layer; GEMM ~2.5ms of 11ms non-rec GDN. Astra #6: QSA batching first (80-150ms), GEMM occupancy second, selective GDN fusion third, chunkwise GDN last.
 - [x] 12.10b QSA batching (df8428d, BENCH §40): QSA.prefillN WICK_QSAB — one KV dynUpdate1d + batched indexer state; flash path obviates batched scoring. QSA 20->11ms/layer, 256 397.4 / 510 417.4 tok/s, gates green.
 - [x] 12.10c orchestration + MTP catch (BENCH §41): PF_WHOLE accounting; padded MTP catch-up + CATCH_N=256 (catchupMtp 136->24ms). 256 479 / 510 479 tok/s, gates green. HC GEMM ~56ms/chunk characterized.
-- [ ] 12.10e kernel fusion (Astra #7 Phase D): hcMixPrefill/hcNormPrefill (80x/chunk), GDN rec occupancy, conv+q/k-norm, quantize-once. Test: gates green, chunks 510->~350ms, >=600 tok/s @256.
+- [x] 12.10e-part1 HC prefill fusion (e58db6f, BENCH §42): hcNormPrefill/hcMixPrefill wired at T=256 (forward+mix). 486 tok/s both sizes, gates green. ~7ms/chunk (elementwise only).
+- [ ] 12.10e-part2 GDN fusion: rec occupancy, conv+q/k-norm, quantize-once. Test: gates green, chunks 510->~350ms, >=600 tok/s @256.
 - [ ] 12.10d GEMM tile/occupancy + PREFILL_C 512. Overall test: >=600 tok/s @256, GREEDY32 bit-exact + affine 16/16 + diverse<0.5. Decode (secondary): llama.cpp-qwen4 MTP study, out_proj split-K, b/a fusion.
 - [x] 12.7 Docs + sync + full gates — DONE (BENCH §34-35): docs updated; commits w/ trailer; origin==local==remote. GATES GREEN: 72/72 unit; canonical selftest GREEDY32 bit-exact, France 16/16, diverse<0.5, TTFT 825ms. HONEST: prefill ~310 tok/s (>=600 NOT met), decode 17.75 tok/s (>=40 NOT met) — dispatch-bound ceiling, levers exhausted (§35); quality intact ✓.
 
