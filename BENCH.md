@@ -1714,3 +1714,29 @@ the bottleneck).
    fused conv+SiLU+l2norm fly kernel (CTA=one head x B tokens).
 4. Chunkwise GDN — lowest priority (recurrence already cheap).
 Targets: GDN non-rec 11->6ms/layer, QSA 20->9ms/layer.
+
+## 40. Sprint 12.10b — batched QSA prefill (df8428d)
+
+**QSA.prefillN (WICK_QSAB=1)** replaces the C=256 unrolled writeRow +
+indexer.step loop (the 32% QSA share from §39):
+- **KV: ONE dynamicUpdateSlice1d** append of all C rope'd K/V rows at pos
+  (vs 256 full-cache 1MB selects/layer). New `tensor.dynUpdate1d`.
+- **Indexer state batched:** qk proj once (M=256 gemm vs 256 gemvs); group
+  keys via sequential ratio-add (matches scalar psum order; st.psum==0 at
+  group-aligned chunk start so the fold-in adds exact zero); rope at group
+  starts via cosC.gatherRows; write only COMPLETE groups (g < nv/ratio) at
+  runtime offset pos/ratio (select mask); final psum = sequential sum of the
+  partial group's rem=nv%ratio keys (0 when rem==0). Padded-tail correct:
+  pad keys zeroed, partial groups never leak future tokens.
+- **Attention:** same flash.attnDyn over the final cache (budget>=L =>
+  exactly causal; indexer selection is unused for prefill attention — only
+  decode reads kgr/psum, so v3 batched scoring is unnecessary).
+Decode stepN untouched; dispatched in QsaPrefill/QsaPrefillG via useQsaBatch().
+
+**Gates green** (QSAB + all fused): GREEDY32 bit-exact, affine 16/16, diverse
+15.8359 (Δ0.125<0.5 vs ref 15.7109), TTFT 256 679->635ms.
+**PF_PROF: QSA 20->~11ms/layer; serialized chunk 625->497ms.**
+**PREFILL_BENCH 256: 383.4->397.4 tok/s; 510: 393.7->417.4 tok/s.**
+
+Now GDN ~12ms/layer x30 = 360ms (72%) dominates; QSA ~11ms x10 = 110ms (22%).
+Next: GDN non-rec ~8ms conv/norms/MoE/HC (12.10c), GEMM occupancy (12.10d).
