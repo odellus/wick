@@ -93,6 +93,13 @@ pub fn useFused5() bool {
     return std.c.getenv("WICK_FUSED5") != null;
 }
 
+/// WICK_QSAB=1: QSA prefill batches the indexer group-state construction and
+/// appends KV with ONE dynamicUpdateSlice (vs C writeRow full-cache selects +
+/// C unrolled indexer.step). 12.10b prefill lever. Requires WICK_FLASH.
+pub fn useQsaBatch() bool {
+    return std.c.getenv("WICK_QSAB") != null;
+}
+
 pub fn usePrefillProf() bool {
     return std.c.getenv("WICK_PREFILL_PROF") != null;
 }
@@ -1039,6 +1046,99 @@ pub const QSA = struct {
         }
         return .{ .out = o, .sts = sts };
     }
+
+    pub const PrefillResult = struct { out: Tensor, st: FullState };
+
+    /// C-token prefill (WICK_QSAB): batched projections, ONE dynamicUpdateSlice
+    /// KV append, and batched indexer group-state construction — replaces the
+    /// C unrolled writeRow + indexer.step. Returns the FINAL state only.
+    /// Invariant: pos % ratio == 0 (chunks start group-aligned; pos is a
+    /// multiple of PREFILL_C=256) so st.psum belongs to group pos/ratio.
+    /// Requires the flash path (budget >= L => selection exactly causal).
+    pub fn prefillN(self: QSA, comptime N: usize, x: Tensor, cosC: Tensor, sinC: Tensor, st: FullState, pos: Tensor, nv: Tensor, comptime cfg: Config) PrefillResult {
+        const B = x.dim(0);
+        std.debug.assert(B == 1);
+        const heads = cfg.num_attention_heads;
+        const kv = cfg.num_key_value_heads;
+        const hd = cfg.head_dim;
+        const rot = cfg.rotaryDim();
+        const eps = cfg.rms_norm_eps;
+        const L = st.K.dim(2);
+        const ratio = cfg.indexer_compress_ratio;
+        const idh = cfg.indexer_head_dim;
+        const nq = cfg.indexer_n_heads;
+        const MG = st.kgr.dim(1);
+        const NG: i64 = @divExact(@as(i64, @intCast(N)), ratio);
+        std.debug.assert(useFlash() and cfg.indexer_budget >= L);
+
+        const qg = dense(x, self.q_proj).reshape(.{ B, N, heads, 2 * hd });
+        const q = qg.slice1d(3, 0, hd);
+        const gate = qg.slice1d(3, hd, hd).reshape(.{ B, N, heads * hd });
+        const qn = rmsNorm(q, self.q_norm_w, eps).transpose(.{ 0, 2, 1, 3 });
+        const kn = rmsNorm(dense(x, self.k_proj).reshape(.{ B, N, kv, hd }), self.k_norm_w, eps).transpose(.{ 0, 2, 1, 3 });
+        const vv = dense(x, self.v_proj).reshape(.{ B, N, kv, hd }).transpose(.{ 0, 2, 1, 3 });
+        const cos4 = cosC.reshape(.{ 1, 1, N, rot });
+        const sin4 = sinC.reshape(.{ 1, 1, N, rot });
+        const qr = rope(qn, cos4, sin4, rot);
+        const kr = rope(kn, cos4, sin4, rot);
+
+        // ONE KV append (vs N writeRow full-cache selects). Pad rows are dirty
+        // but causally masked for valid queries and overwritten by decode.
+        const K_new = st.K.dynUpdate1d(2, kr, pos);
+        const V_new = st.V.dynUpdate1d(2, vv, pos);
+
+        // Batched indexer state: qk proj once (M=N); group keys via sequential
+        // ratio-add (matches scalar psum accumulation order; st.psum == 0 at
+        // group-aligned chunk start, so the fold-in adds exact zero).
+        const qk = dense(x, self.indexer.qk_proj); // [B,N,(nq+1)*idh]
+        const kraw = qk.slice1d(2, nq * idh, idh).reshape(.{ B, N, idh });
+        const zero_f = Tensor.scalar(0, kraw.dtype());
+        const tidx = Tensor.iota(.init(.{N}, .i32), 0).reshape(.{ 1, N, 1 });
+        const kvm = tidx.cmp(nv.reshape(.{ 1, 1, 1 }), .LT).broadcastTo(kraw.shape());
+        const kz = Tensor.select(kvm, kraw, zero_f.broadcastTo(kraw.shape()));
+        const k4 = kz.reshape(.{ B, NG, ratio, idh });
+        var gsum = k4.slice1d(2, 0, 1).reshape(.{ B, NG, idh });
+        inline for (1..@as(usize, @intCast(ratio))) |j| {
+            gsum = gsum.add(k4.slice1d(2, @intCast(j), 1).reshape(.{ B, NG, idh }));
+        }
+        const g0mask = Tensor.iota(.init(.{NG}, .i32), 0).reshape(.{ 1, NG, 1 }).cmp(Tensor.scalar(0, .i32), .EQ).broadcastTo(gsum.shape());
+        gsum = gsum.add(Tensor.select(g0mask, st.psum.reshape(.{ B, 1, idh }).broadcastTo(gsum.shape()), zero_f.broadcastTo(gsum.shape())));
+        const kg = gsum.scale(1.0 / @as(f64, @floatFromInt(ratio)));
+        const kgn = rmsNorm(kg, self.indexer.k_norm_w, eps); // [B,NG,idh]
+        const starts = Tensor.iota(.init(.{NG}, .i32), 0).mul(Tensor.scalar(ratio, .i32));
+        const cos_g = cosC.gatherRows(starts).reshape(.{ 1, NG, 1, rot });
+        const sin_g = sinC.gatherRows(starts).reshape(.{ 1, NG, 1, rot });
+        const kgr_rows = rope(kgn.reshape(.{ B, NG, 1, idh }), cos_g, sin_g, rot).reshape(.{ B, NG, idh });
+
+        // Write only COMPLETE groups (g < nv/ratio) at runtime offset pos/ratio.
+        const ratio_i = Tensor.scalar(ratio, .i32);
+        const zero_i = Tensor.scalar(0, .i32);
+        const complete = nv.div(ratio_i); // scalar i32
+        const g0 = pos.div(ratio_i);
+        const gidx = Tensor.iota(.init(.{MG}, .i32), 0).reshape(.{ 1, MG, 1 });
+        const rel = gidx.sub(g0.reshape(.{ 1, 1, 1 }));
+        const relc = rel.clamp(zero_i, Tensor.scalar(NG - 1, .i32)).reshape(.{MG});
+        const cand = kgr_rows.reshape(.{ NG, idh }).gatherRows(relc).reshape(.{ 1, MG, idh });
+        const ge0 = rel.cmp(zero_i, .GE).convert(.i32);
+        const ltc = rel.cmp(complete.reshape(.{ 1, 1, 1 }), .LT).convert(.i32);
+        const wmask = ge0.mul(ltc).cmp(zero_i, .GT).broadcastTo(st.kgr.shape());
+        const kgr_out = Tensor.select(wmask, cand.broadcastTo(st.kgr.shape()), st.kgr);
+
+        // Final psum: sequential sum of the partial group's rem = nv%ratio keys
+        // (kz already zero-pads beyond nv), reset to 0 when rem == 0.
+        const rem = nv.sub(complete.mul(ratio_i));
+        const pg_idx = Tensor.select(complete.cmp(Tensor.scalar(NG, .i32), .GE), Tensor.scalar(NG - 1, .i32), complete);
+        const pgroup = k4.dynSlice1d(1, pg_idx, 1).reshape(.{ B, ratio, idh });
+        var pacc = pgroup.slice1d(1, 0, 1).reshape(.{ B, idh });
+        inline for (1..@as(usize, @intCast(ratio))) |j| {
+            pacc = pacc.add(pgroup.slice1d(1, @intCast(j), 1).reshape(.{ B, idh }));
+        }
+        const psum_out = Tensor.select(rem.cmp(zero_i, .EQ).broadcastTo(pacc.shape()), zero_f.broadcastTo(pacc.shape()), pacc);
+
+        const out2 = flash.attnDyn(B, heads, kv, N, hd, L, qr, K_new, V_new, pos).convert(qg.dtype());
+        const o = dense(out2.mul(gate.sigmoid()), self.o_proj);
+        return .{ .out = o, .st = .{ .K = K_new, .V = V_new, .kgr = kgr_out, .psum = psum_out } };
+    }
 };
 
 // ---- Mixture of Experts ----
@@ -1897,11 +1997,14 @@ pub const Model = struct {
         return struct {
             pub fn f(layer: Layer, hyper: Tensor, st: FullState, cosC: Tensor, sinC: Tensor, pos: Tensor, nv: Tensor) struct { hyper: Tensor, st: FullState } {
                 const a = layer.attn_hc.forward(hyper, cfg);
-                const r = layer.mixer.full.stepN(C, a.mixed, cosC, sinC, st, pos, nv, cfg);
+                const r = if (useQsaBatch()) layer.mixer.full.prefillN(C, a.mixed, cosC, sinC, st, pos, nv, cfg) else blk: {
+                    const rn = layer.mixer.full.stepN(C, a.mixed, cosC, sinC, st, pos, nv, cfg);
+                    break :blk QSA.PrefillResult{ .out = rn.out, .st = rn.sts[C - 1] };
+                };
                 const h = inject(a.hyper, r.out, a.inject, cfg);
                 const m = layer.mlp_hc.forward(h, cfg);
                 const o = inject(m.hyper, layer.moe.step2(m.mixed, cfg), m.inject, cfg);
-                return .{ .hyper = o, .st = r.sts[C - 1] };
+                return .{ .hyper = o, .st = r.st };
             }
         };
     }
@@ -1936,11 +2039,14 @@ pub const Model = struct {
         return struct {
             pub fn f(layer: Layer, hyper: Tensor, st: FullState, cosC: Tensor, sinC: Tensor, pos: Tensor, nv: Tensor) struct { hyper: Tensor, st: FullState } {
                 const a = layer.attn_hc.forward(hyper, cfg);
-                const r = layer.mixer.full.stepN(C, a.mixed, cosC, sinC, st, pos, nv, cfg);
+                const r = if (useQsaBatch()) layer.mixer.full.prefillN(C, a.mixed, cosC, sinC, st, pos, nv, cfg) else blk: {
+                    const rn = layer.mixer.full.stepN(C, a.mixed, cosC, sinC, st, pos, nv, cfg);
+                    break :blk QSA.PrefillResult{ .out = rn.out, .st = rn.sts[C - 1] };
+                };
                 const h = inject(a.hyper, r.out, a.inject, cfg);
                 const m = layer.mlp_hc.forward(h, cfg);
                 const o = inject(m.hyper, layer.moe.grouped(m.mixed, cap, nv, cfg), m.inject, cfg);
-                return .{ .hyper = o, .st = r.sts[C - 1] };
+                return .{ .hyper = o, .st = r.st };
             }
         };
     }

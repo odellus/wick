@@ -362,6 +362,12 @@ pub const Tensor = struct {
         return .{ .z = a.z.slice(ax, zml.Tensor.Slice.dyn(start.z, len)) };
     }
 
+    /// Dynamic-start update on one axis: replace [start, start+update.len)
+    /// with `update` (runtime scalar start). Inference-only (no tape node).
+    pub fn dynUpdate1d(a: Tensor, ax: u3, update: Tensor, start: Tensor) Tensor {
+        return .{ .z = a.z.dynamicUpdateSlice1d(update.z, ax, start.z) };
+    }
+
     /// Concatenate tensors along an axis (all other dims must match).
     pub fn concat(tensors: []const Tensor, ax: u3) Tensor {
         std.debug.assert(tensors.len > 0 and tensors.len <= 512);
