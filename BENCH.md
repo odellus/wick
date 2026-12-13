@@ -1522,9 +1522,15 @@ hand-fused decoder-layer megakernel that owns norm+rope+recurrence/attention
 +MoE+residual in ONE launch per layer (cutting ~35 kernels/layer to ~1), or
 in-kernel cross-KS reduction in gemvSym (deletes ~200 split-K sumAxis
 dispatches/verify, ~7ms ceiling) — the latter risks GREEDY32 bit-exactness
-(f32 reduce-order vs XLA sumAxis) and needs a system-level memory fence +
-persistent zeroed counters that fly/ROCm does not cleanly expose. Both are
-kernel-engineering projects beyond incremental sprint scope; the bounded
-levers are exhausted and documented above.
+(f32 reduce-order vs XLA sumAxis) and needs release/acquire ordering across
+CTAs. CONCRETE BLOCKER (verified): fly's only atomic is `ptrAtomicAdd` lowered
+to `llvm.atomicrmw add .monotonic syncscope(workgroup|agent)` — monotonic,
+NO acquire/release and NO global fence exposed. The deterministic last-CTA
+reduce requires release (partial writer) + acquire (reducer) ordering or it
+races on stale partials; doing it safely means forking fly to add acq_rel
+atomics + a system fence, then re-verifying the gfx1151 memory model AND
+GREEDY32 bit-exactness — for a ~2-7ms ceiling that still leaves decode far
+below 40 tok/s. Both remaining levers are open-ended kernel-engineering
+projects; the bounded sprint levers are exhausted and documented above.
 
 
