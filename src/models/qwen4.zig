@@ -31,10 +31,18 @@ const Tensor = @import("../tensor.zig").Tensor;
 const tape = @import("../tape.zig");
 const affine = @import("../affine.zig");
 const i8wmma = @import("../i8wmma.zig");
+const flash = @import("../flash.zig");
 /// WICK_I8WMMA=1: grouped prefill uses the fly integer-WMMA Q4_K kernel with
 /// fused silu*up (11.11); implies affine packing. WICK_AFFINE stays the A/B.
 fn useI8Wmma() bool {
     return std.c.getenv("WICK_I8WMMA") != null;
+}
+
+/// WICK_FLASH=1: QSA attention uses the fly flash-attention kernel (12.4).
+/// Requires indexer_budget >= KV length so the selection mask is exactly
+/// causal (true for this deployment: budget 2048 >= MAXLEN 512).
+fn useFlash() bool {
+    return std.c.getenv("WICK_FLASH") != null;
 }
 
 const MAX_RANK = tape.MAX_RANK;
@@ -727,21 +735,26 @@ pub const QSA = struct {
         const qr = rope(qn, cos4, sin4, rot);
         const kr = rope(kn, cos4, sin4, rot);
 
-        // Sparse mask from indexer selections: allowed[b,t,j] = j in idx[b,t].
-        const idx = self.indexer.forward(x, cos, sin, cfg);
-        const S = idx.dim(2);
-        const kvpos = Tensor.iota(.init(.{T}, .i32), 0).reshape(.{ 1, 1, 1, T });
-        const member = idx.reshape(.{ B, T, S, 1 }).cmp(kvpos, .EQ);
-        const allowed = member.convert(.i32).sumAxis(2).reshape(.{ B, T, T }).cmp(Tensor.scalar(0, .i32), .GT);
-        const zero_f = Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, 1, T, T }, .f32));
-        const neginf = Tensor.scalar(-1e9, .f32).broadcastTo(.init(.{ B, 1, T, T }, .f32));
-        const mask_add = Tensor.select(allowed.reshape(.{ B, 1, T, T }), zero_f, neginf);
-
-        const rep = @divExact(heads, kv);
-        const kr2 = kr.repeatInterleave(1, rep);
-        const vv2 = vv.repeatInterleave(1, rep);
-        const att = bmmNd(qr, kr2.transpose(.{ 0, 1, 3, 2 })).scale(1.0 / @sqrt(@as(f64, @floatFromInt(hd)))).add(mask_add).softmax(3);
-        const out = bmmNd(att, vv2).transpose(.{ 0, 2, 1, 3 }).reshape(.{ B, T, heads * hd });
+        // 12.4: budget >= T => indexer selection is exactly causal; flash
+        // kernel replaces indexer mask expansion + materialized attention.
+        const out = if (useFlash() and cfg.indexer_budget >= T)
+            flash.attnDyn(B, heads, kv, T, hd, T, qr, kr, vv, Tensor.scalar(0, .i32).reshape(.{1})).convert(qg.dtype())
+        else blk: {
+            // Sparse mask from indexer selections: allowed[b,t,j] = j in idx[b,t].
+            const idx = self.indexer.forward(x, cos, sin, cfg);
+            const S = idx.dim(2);
+            const kvpos = Tensor.iota(.init(.{T}, .i32), 0).reshape(.{ 1, 1, 1, T });
+            const member = idx.reshape(.{ B, T, S, 1 }).cmp(kvpos, .EQ);
+            const allowed = member.convert(.i32).sumAxis(2).reshape(.{ B, T, T }).cmp(Tensor.scalar(0, .i32), .GT);
+            const zero_f = Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, 1, T, T }, .f32));
+            const neginf = Tensor.scalar(-1e9, .f32).broadcastTo(.init(.{ B, 1, T, T }, .f32));
+            const mask_add = Tensor.select(allowed.reshape(.{ B, 1, T, T }), zero_f, neginf);
+            const rep = @divExact(heads, kv);
+            const kr2 = kr.repeatInterleave(1, rep);
+            const vv2 = vv.repeatInterleave(1, rep);
+            const att = bmmNd(qr, kr2.transpose(.{ 0, 1, 3, 2 })).scale(1.0 / @sqrt(@as(f64, @floatFromInt(hd)))).add(mask_add).softmax(3);
+            break :blk bmmNd(att, vv2).transpose(.{ 0, 2, 1, 3 }).reshape(.{ B, T, heads * hd });
+        };
         return dense(out.mul(gate.sigmoid()), self.o_proj);
     }
 
@@ -771,19 +784,22 @@ pub const QSA = struct {
         const V_new = writeRow(st.V, vv, pos);
 
         const ir = self.indexer.step(x, cos, sin, st.kgr, st.psum, pos, cfg);
-        const S = ir.idx.dim(2);
-        const kvpos = Tensor.iota(.init(.{L}, .i32), 0).reshape(.{ 1, 1, 1, L });
-        const member = ir.idx.reshape(.{ B, 1, S, 1 }).cmp(kvpos, .EQ);
-        const allowed = member.convert(.i32).sumAxis(2).reshape(.{ B, 1, L }).cmp(Tensor.scalar(0, .i32), .GT);
-        const zero_f = Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, 1, 1, L }, .f32));
-        const neginf = Tensor.scalar(-1e9, .f32).broadcastTo(.init(.{ B, 1, 1, L }, .f32));
-        const mask_add = Tensor.select(allowed.reshape(.{ B, 1, 1, L }), zero_f, neginf);
-
-        const rep = @divExact(heads, kv);
-        const kr2 = K_new.repeatInterleave(1, rep);
-        const vv2 = V_new.repeatInterleave(1, rep);
-        const att = bmmNd(qr, kr2.transpose(.{ 0, 1, 3, 2 })).scale(1.0 / @sqrt(@as(f64, @floatFromInt(hd)))).add(mask_add).softmax(3);
-        const out = bmmNd(att, vv2).transpose(.{ 0, 2, 1, 3 }).reshape(.{ B, 1, heads * hd });
+        const out = if (useFlash() and cfg.indexer_budget >= L)
+            flash.attnDyn(B, heads, kv, 1, hd, L, qr, K_new, V_new, pos).convert(qg.dtype())
+        else blk: {
+            const S = ir.idx.dim(2);
+            const kvpos = Tensor.iota(.init(.{L}, .i32), 0).reshape(.{ 1, 1, 1, L });
+            const member = ir.idx.reshape(.{ B, 1, S, 1 }).cmp(kvpos, .EQ);
+            const allowed = member.convert(.i32).sumAxis(2).reshape(.{ B, 1, L }).cmp(Tensor.scalar(0, .i32), .GT);
+            const zero_f = Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, 1, 1, L }, .f32));
+            const neginf = Tensor.scalar(-1e9, .f32).broadcastTo(.init(.{ B, 1, 1, L }, .f32));
+            const mask_add = Tensor.select(allowed.reshape(.{ B, 1, 1, L }), zero_f, neginf);
+            const rep = @divExact(heads, kv);
+            const kr2 = K_new.repeatInterleave(1, rep);
+            const vv2 = V_new.repeatInterleave(1, rep);
+            const att = bmmNd(qr, kr2.transpose(.{ 0, 1, 3, 2 })).scale(1.0 / @sqrt(@as(f64, @floatFromInt(hd)))).add(mask_add).softmax(3);
+            break :blk bmmNd(att, vv2).transpose(.{ 0, 2, 1, 3 }).reshape(.{ B, 1, heads * hd });
+        };
         const o = dense(out.mul(gate.sigmoid()), self.o_proj);
         return .{ .out = o, .st = .{ .K = K_new, .V = V_new, .kgr = ir.kgr, .psum = ir.psum } };
     }
@@ -840,25 +856,32 @@ pub const QSA = struct {
             psums[t] = psum;
         }
 
-        const rep = @divExact(heads, kv);
-        const kvpos = Tensor.iota(.init(.{L}, .i32), 0).reshape(.{ 1, 1, 1, L });
-        var att_outs: [N]Tensor = undefined;
-        inline for (0..N) |t| {
-            const Kt = Ks[t];
-            const Vt = Vs[t];
-            const S = idxs[t].dim(2);
-            const member = idxs[t].reshape(.{ B, 1, S, 1 }).cmp(kvpos, .EQ);
-            const allowed = member.convert(.i32).sumAxis(2).reshape(.{ B, 1, L }).cmp(Tensor.scalar(0, .i32), .GT);
-            const zero_f = Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, 1, 1, L }, .f32));
-            const neginf = Tensor.scalar(-1e9, .f32).broadcastTo(.init(.{ B, 1, 1, L }, .f32));
-            const mask_add = Tensor.select(allowed.reshape(.{ B, 1, 1, L }), zero_f, neginf);
-            const kr2 = Kt.repeatInterleave(1, rep);
-            const vv2 = Vt.repeatInterleave(1, rep);
-            const qt = qr.slice1d(2, t, 1); // [B,heads,1,hd]
-            const att = bmmNd(qt, kr2.transpose(.{ 0, 1, 3, 2 })).scale(1.0 / @sqrt(@as(f64, @floatFromInt(hd)))).add(mask_add).softmax(3);
-            att_outs[t] = bmmNd(att, vv2).transpose(.{ 0, 2, 1, 3 }).reshape(.{ B, 1, heads * hd });
-        }
-        const out2 = Tensor.concat(&att_outs, 1); // [B,N,heads*hd]
+        // 12.4: one flash kernel over the FINAL KV cache with per-query causal
+        // limit pos+t == per-token causal snapshots (budget >= L => mask is
+        // exactly causal; no member expansion, no repeatInterleave).
+        const out2 = if (useFlash() and cfg.indexer_budget >= L)
+            flash.attnDyn(B, heads, kv, N, hd, L, qr, Kcur, Vcur, pos).convert(qg.dtype())
+        else blk: {
+            const rep = @divExact(heads, kv);
+            const kvpos = Tensor.iota(.init(.{L}, .i32), 0).reshape(.{ 1, 1, 1, L });
+            var att_outs: [N]Tensor = undefined;
+            inline for (0..N) |t| {
+                const Kt = Ks[t];
+                const Vt = Vs[t];
+                const S = idxs[t].dim(2);
+                const member = idxs[t].reshape(.{ B, 1, S, 1 }).cmp(kvpos, .EQ);
+                const allowed = member.convert(.i32).sumAxis(2).reshape(.{ B, 1, L }).cmp(Tensor.scalar(0, .i32), .GT);
+                const zero_f = Tensor.scalar(0, .f32).broadcastTo(.init(.{ B, 1, 1, L }, .f32));
+                const neginf = Tensor.scalar(-1e9, .f32).broadcastTo(.init(.{ B, 1, 1, L }, .f32));
+                const mask_add = Tensor.select(allowed.reshape(.{ B, 1, 1, L }), zero_f, neginf);
+                const kr2 = Kt.repeatInterleave(1, rep);
+                const vv2 = Vt.repeatInterleave(1, rep);
+                const qt = qr.slice1d(2, t, 1); // [B,heads,1,hd]
+                const att = bmmNd(qt, kr2.transpose(.{ 0, 1, 3, 2 })).scale(1.0 / @sqrt(@as(f64, @floatFromInt(hd)))).add(mask_add).softmax(3);
+                att_outs[t] = bmmNd(att, vv2).transpose(.{ 0, 2, 1, 3 }).reshape(.{ B, 1, heads * hd });
+            }
+            break :blk Tensor.concat(&att_outs, 1); // [B,N,heads*hd]
+        };
         const o = dense(out2.mul(gate.sigmoid()), self.o_proj);
         var sts: [N]FullState = undefined;
         inline for (0..N) |t| {

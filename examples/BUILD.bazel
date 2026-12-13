@@ -263,3 +263,13 @@ zig_binary(
         "@zml//zml",
     ],
 )
+zig_binary(
+    name = "flash_probe",
+    main = "flash_probe.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:wick",
+        "@zml//bazel",
+        "@zml//zml",
+    ],
+)

@@ -20,6 +20,7 @@ pub const nn = @import("nn.zig");
 pub const quant = @import("quant.zig");
 pub const affine = @import("affine.zig");
 pub const i8wmma = @import("i8wmma.zig");
+pub const flash = @import("flash.zig");
 pub const gguf = @import("gguf.zig");
 pub const tokenizer = @import("tokenizer.zig");
 pub const models = struct {
