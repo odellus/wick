@@ -121,6 +121,127 @@ fn runGemm(alloc: std.mem.Allocator, io: std.Io, comptime N: i64, comptime K: i6
     const f16_ms = @as(f64, @floatFromInt(t1.untilNow(io, .awake).toNanoseconds())) / 1e6 / @as(f64, @floatFromInt(ITERS));
     yf.deinit();
     log.info("{s}: gemmSym {d:.4} ms vs f16-dequant {d:.4} ms = {d:.2}x", .{ name, sym_ms, f16_ms, f16_ms / sym_ms });
+    // Decode GEMV (M=1): exact dequant, no activation quantization.
+    const Gns = struct {
+        fn gemv(xx: Tensor, qq: Tensor, scc: Tensor) Tensor {
+            return wick.i8wmma.gemvSym(1, 1, N, K, WT.fromZml(xx), WT.fromZml(qq), WT.fromZml(scc)).z;
+        }
+        fn f16v(xx: Tensor, qq: Tensor, scc: Tensor) Tensor {
+            const qw = WT.fromZml(qq).convert(.f16);
+            const scw = WT.fromZml(scc).repeatInterleave(1, 32);
+            const w = qw.mul(scw);
+            return xx.dotGeneral(w.transpose(.{ 1, 0 }).z, &.{.{ 1, 0 }}, &.{});
+        }
+    };
+    const ref1 = try alloc.alloc(f32, @intCast(N));
+    defer alloc.free(ref1);
+    for (0..@intCast(N)) |n| {
+        var a: f32 = 0;
+        for (0..@intCast(K)) |k| {
+            const w = @as(f32, @floatFromInt(@as(i8, @bitCast(q[n * @as(usize, @intCast(K)) + k])))) * @as(f32, @floatCast(sc[n * @as(usize, @intCast(@divTrunc(K, 32))) + k / 32]));
+            a += @as(f32, @floatCast(x[k])) * w;
+        }
+        ref1[n] = a;
+    }
+    const xs1: Tensor = .init(.{ 1, K }, .f16);
+    var gexe = try platform.compileFn(alloc, io, Gns.gemv, .{ xs1, qs, ss }, .{});
+    defer gexe.deinit();
+    var x1b = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(xs1.shape(), std.mem.sliceAsBytes(x[0..@intCast(K)])));
+    defer x1b.deinit();
+    var gr = try gexe.runner(alloc);
+    defer gr.deinit(alloc);
+    var yg: zml.Buffer = undefined;
+    gr.run(io, .{ x1b, qb, sb }, .{&yg}, .{ .wait = true });
+    const ygs = try yg.toSliceAlloc(alloc, io);
+    defer ygs.free(alloc);
+    var gse: f64 = 0; var gsr: f64 = 0; var gclose: usize = 0;
+    const ygi = ygs.constItems(f16);
+    for (0..@intCast(N)) |i| {
+        const yv: f32 = @floatCast(ygi[i]);
+        const df: f64 = yv - ref1[i];
+        gse += df * df;
+        gsr += @as(f64, ref1[i]) * ref1[i];
+        if (@abs(df) <= 0.002 or @abs(df) <= 0.002 * @abs(ref1[i])) gclose += 1;
+    }
+    const gfrac = @as(f64, @floatFromInt(gclose)) / @as(f64, @floatFromInt(N));
+    log.info("{s}: gemvSym M1 rel_RMS={d:.6} close_frac={d:.4}", .{ name, @sqrt(gse / gsr), gfrac });
+    if (gfrac < 0.999) return error.GemvMismatch;
+    yg.deinit();
+    for (0..10) |_| gr.run(io, .{ x1b, qb, sb }, .{&yg}, .{ .wait = true });
+    const t2 = std.Io.Timestamp.now(io, .awake);
+    for (0..ITERS) |_| gr.run(io, .{ x1b, qb, sb }, .{&yg}, .{ .wait = true });
+    const gemv_ms = @as(f64, @floatFromInt(t2.untilNow(io, .awake).toNanoseconds())) / 1e6 / @as(f64, @floatFromInt(ITERS));
+    yg.deinit();
+    var fvexe = try platform.compileFn(alloc, io, Gns.f16v, .{ xs1, qs, ss }, .{});
+    defer fvexe.deinit();
+    var fvr = try fvexe.runner(alloc);
+    defer fvr.deinit(alloc);
+    var yfv: zml.Buffer = undefined;
+    for (0..10) |_| fvr.run(io, .{ x1b, qb, sb }, .{&yfv}, .{ .wait = true });
+    const t3 = std.Io.Timestamp.now(io, .awake);
+    for (0..ITERS) |_| fvr.run(io, .{ x1b, qb, sb }, .{&yfv}, .{ .wait = true });
+    const f16v_ms = @as(f64, @floatFromInt(t3.untilNow(io, .awake).toNanoseconds())) / 1e6 / @as(f64, @floatFromInt(ITERS));
+    yfv.deinit();
+    log.info("{s}: gemvSym M1 {d:.4} ms vs f16-dequant M1 {d:.4} ms = {d:.2}x", .{ name, gemv_ms, f16v_ms, f16v_ms / gemv_ms });
+    // True model baselines: f16-RESIDENT [in,out] matmul, and i8 [in,out] +
+    // group-of-32 scale dequant (XLA operand-load fusion, BENCH §9 variant D).
+    const wT = try alloc.alloc(f16, @intCast(K * N));
+    defer alloc.free(wT);
+    const qT = try alloc.alloc(u8, @intCast(K * N));
+    defer alloc.free(qT);
+    const sT = try alloc.alloc(f16, @intCast(@divTrunc(K, 32) * N));
+    defer alloc.free(sT);
+    for (0..@intCast(N)) |n| for (0..@intCast(K)) |k| {
+        const code: i8 = @bitCast(q[n * @as(usize, @intCast(K)) + k]);
+        const s = sc[n * @as(usize, @intCast(@divTrunc(K, 32))) + k / 32];
+        wT[k * @as(usize, @intCast(N)) + n] = @floatCast(@as(f32, @floatFromInt(code)) * @as(f32, @floatCast(s)));
+        qT[k * @as(usize, @intCast(N)) + n] = @bitCast(code);
+    };
+    for (0..@intCast(@divTrunc(K, 32))) |g| for (0..@intCast(N)) |n| {
+        sT[g * @as(usize, @intCast(N)) + n] = sc[n * @as(usize, @intCast(@divTrunc(K, 32))) + g];
+    };
+    const Rns = struct {
+        fn res(xx: Tensor, ww: Tensor) Tensor {
+            return xx.dotGeneral(ww, &.{.{ 1, 0 }}, &.{});
+        }
+        fn grp(xx: Tensor, qq: Tensor, scc: Tensor) Tensor {
+            const w = WT.fromZml(qq).convert(.f16).mul(WT.fromZml(scc).repeatInterleave(0, 32));
+            return xx.dotGeneral(w.z, &.{.{ 1, 0 }}, &.{});
+        }
+    };
+    const wsT: Tensor = .init(.{ K, N }, .f16);
+    const qsT: Tensor = .init(.{ K, N }, .i8);
+    const ssT: Tensor = .init(.{ @divTrunc(K, 32), N }, .f16);
+    var wb = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(wsT.shape(), std.mem.sliceAsBytes(wT)));
+    defer wb.deinit();
+    var qtb = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(qsT.shape(), std.mem.sliceAsBytes(qT)));
+    defer qtb.deinit();
+    var stb = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(ssT.shape(), std.mem.sliceAsBytes(sT)));
+    defer stb.deinit();
+    inline for (.{ .{ "M1", xs1 }, .{ "M16", xs } }) |mc| {
+        const xbm = if (comptime std.mem.eql(u8, mc[0], "M1")) x1b else xb;
+        var rexe = try platform.compileFn(alloc, io, Rns.res, .{ mc[1], wsT }, .{});
+        defer rexe.deinit();
+        var rr = try rexe.runner(alloc);
+        defer rr.deinit(alloc);
+        var yr: zml.Buffer = undefined;
+        for (0..10) |_| rr.run(io, .{ xbm, wb }, .{&yr}, .{ .wait = true });
+        const tr0 = std.Io.Timestamp.now(io, .awake);
+        for (0..ITERS) |_| rr.run(io, .{ xbm, wb }, .{&yr}, .{ .wait = true });
+        const res_ms = @as(f64, @floatFromInt(tr0.untilNow(io, .awake).toNanoseconds())) / 1e6 / @as(f64, @floatFromInt(ITERS));
+        yr.deinit();
+        var gexe2 = try platform.compileFn(alloc, io, Rns.grp, .{ mc[1], qsT, ssT }, .{});
+        defer gexe2.deinit();
+        var gr2 = try gexe2.runner(alloc);
+        defer gr2.deinit(alloc);
+        var yg2: zml.Buffer = undefined;
+        for (0..10) |_| gr2.run(io, .{ xbm, qtb, stb }, .{&yg2}, .{ .wait = true });
+        const tg0 = std.Io.Timestamp.now(io, .awake);
+        for (0..ITERS) |_| gr2.run(io, .{ xbm, qtb, stb }, .{&yg2}, .{ .wait = true });
+        const grp_ms = @as(f64, @floatFromInt(tg0.untilNow(io, .awake).toNanoseconds())) / 1e6 / @as(f64, @floatFromInt(ITERS));
+        yg2.deinit();
+        log.info("{s} {s}: f16-resident {d:.4} ms  i8-group-dequant {d:.4} ms = {d:.2}x", .{ name, mc[0], res_ms, grp_ms, res_ms / grp_ms });
+    }
 }
 
 pub fn main(init: std.process.Init) !void {

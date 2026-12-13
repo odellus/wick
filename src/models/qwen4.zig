@@ -103,6 +103,12 @@ pub const QW = struct {
     s: ?Tensor,
     red: u3 = 0, // axis along which group scales repeat
     rep: i64 = 1, // quantization group size (elements per scale)
+    /// Sprint 12.3: native Q8_0 symmetric pack (WICK_I8DENSE). When set, q is
+    /// i8 codes [out,in] (GGUF order, NOT transposed) and sym.sc is f16
+    /// [out,in/32]; dense() runs i8-WMMA gemmSym instead of dequant. s=null.
+    sym: ?Sym = null,
+
+    pub const Sym = struct { sc: Tensor };
 
     pub fn dequant(self: QW) Tensor {
         const s = self.s orelse return self.q;
@@ -118,10 +124,38 @@ pub const QW = struct {
 /// (dequantized first).
 pub fn dense(x: Tensor, w: anytype) Tensor {
     if (@TypeOf(w) == QW) {
+        if (w.sym) |sym| return denseSym(x, w.q, sym.sc);
         return dense(x, w.dequant());
     } else {
         return denseT(x, w);
     }
+}
+
+/// Sprint 12.3: symmetric Q8_0 integer-WMMA dense path. q[out,in] i8 codes +
+/// sc[out,in/32] f16 stay packed on device; activations Q8-quantized per
+/// group-of-32, i8xi8->i32 WMMA, cheap symmetric epilogue (BENCH §28-29:
+/// 3.0-3.1x vs f16-dequant on attn_qkv_gate N12288/K2048). M-masking handles
+/// any token count (prefill M=B*T, decode M=1, MTP M=2/3).
+fn denseSym(x: Tensor, q: Tensor, sc: Tensor) Tensor {
+    const in = x.dim(x.rank() - 1);
+    const M: i64 = @intCast(@divExact(x.count(), @as(usize, @intCast(in))));
+    const N = q.dim(0);
+    const xdt = x.dtype();
+    const xf = if (xdt != .f16) x.convert(.f16) else x;
+    const xr = xf.reshape(.{ M, in });
+    // Small M (decode 1, spec 2, MTP 3, short prefill): exact-dequant GEMV,
+    // no activation quantization noise. Large M: i8-WMMA gemmSym (3x beat).
+    const y = if (M == 1) i8wmma.gemvSym(1, M, N, in, xr, q, sc)
+        else if (M == 2) i8wmma.gemvSym(2, M, N, in, xr, q, sc)
+        else if (M <= 4) i8wmma.gemvSym(4, M, N, in, xr, q, sc)
+        else if (M <= 8) i8wmma.gemvSym(8, M, N, in, xr, q, sc)
+        else blk: {
+            const q8 = i8wmma.quantize(1, M, in, xr);
+            break :blk i8wmma.gemmSym(M, N, in, q8.xq, q8.xd, q, sc);
+        };
+    var d = dimsCopy(x);
+    d[x.rank() - 1] = N;
+    return y.convert(xdt).reshape(d[0..x.rank()]);
 }
 
 fn denseT(x: Tensor, w: Tensor) Tensor {

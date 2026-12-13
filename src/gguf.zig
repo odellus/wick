@@ -572,6 +572,8 @@ const Loader = struct {
     total_params: usize = 0,
     i8: bool = false,
     affine: bool = false,
+    sym: bool = false,
+    sym_count: usize = 0,
 
     fn find(self: *Loader, name: []const u8) Info {
         for (self.files) |f| {
@@ -761,6 +763,16 @@ const Loader = struct {
 
     /// Transpose rows [off..off+rows) of a fused GGUF (in, out_total) tensor.
     fn t2part(self: *Loader, name: []const u8, in: i64, out_total: i64, off: i64, rows: i64) !q4.QW {
+        // Sprint 12.3 (WICK_I8DENSE): native Q8_0 weights stay packed i8 and
+        // run through gemmSym. Requires N%64==0 (WMMA channel tile) and
+        // K%256==0 (8-group unroll); shallow K<512 stays f16 (quantize
+        // prologue dominates, BENCH §29). Lossless — NOT the rejected
+        // f16->i8 requant of q4_K (BENCH §10).
+        if (self.sym and @rem(rows, 64) == 0 and in >= 512 and @rem(in, 256) == 0 and self.find(name).dtype == .q8_0) {
+            const p = try self.q80packedPart(name, in, out_total, off, rows);
+            self.sym_count += 1;
+            return .{ .q = p.q, .s = null, .sym = .{ .sc = p.sc } };
+        }
         // Dense projections stay f16: per-channel i8 requant of q4_K flips
         // greedy argmax (BENCH §10, 10.8b gate failure). QW{s=null} = identity.
         return .{ .q = try self.emit(.init(.{ in, rows }, .f16), try self.t2partBytes(name, in, out_total, off, rows)), .s = null };
@@ -777,23 +789,25 @@ const Loader = struct {
     /// from the GGUF Q8_0 blocks. Keeps GGUF [out, in] row-major order, which
     /// is exactly i8wmma.gemmSym's [N, K] weight layout (group-of-32 along
     /// in=K), so NO transpose. Returns {q[out,in] i8, sc[out,in/32] f16}.
-    fn q80packed(self: *Loader, name: []const u8, in: i64, out: i64) !struct { q: Tensor, sc: Tensor } {
+    fn q80packedPart(self: *Loader, name: []const u8, in: i64, out_total: i64, off: i64, rows: i64) !struct { q: Tensor, sc: Tensor } {
         const info = self.find(name);
         std.debug.assert(info.dtype == .q8_0);
-        std.debug.assert(info.count() == @as(usize, @intCast(in * out)) and @mod(in, 32) == 0);
+        std.debug.assert(info.dims.len == 2 and info.dims[0] == in and info.dims[1] == out_total and @mod(in, 32) == 0);
         std.debug.assert(info.byteSize() <= self.rawbuf.len);
         self.findFile(info).readRaw(self.io, info, self.rawbuf[0..info.byteSize()]) catch |e|
             std.debug.panic("read {s}: {}", .{ name, e });
         const raw = self.rawbuf[0..info.byteSize()];
-        const n: usize = @intCast(in * out);
-        const NB = n / 32;
+        const G = @divTrunc(in, 32);
+        const n: usize = @intCast(rows * in);
+        const NB: usize = @intCast(rows * G);
         const q_bytes = try self.alloc.alloc(u8, n);
         const sc_f16 = try self.alloc.alloc(f16, NB);
-        q80Pack(raw, q_bytes, sc_f16);
+        // Q8_0 blocks are per-row along in: row range = contiguous block range.
+        q80Pack(raw[@as(usize, @intCast(off * G)) * 34 ..][0 .. NB * 34], q_bytes, sc_f16);
         const sc_bytes = try self.alloc.dupe(u8, std.mem.sliceAsBytes(sc_f16));
         self.alloc.free(sc_f16);
-        const q = try self.emit(.init(.{ out, in }, .i8), q_bytes);
-        const sc = try self.emit(.init(.{ out, @divTrunc(in, 32) }, .f16), sc_bytes);
+        const q = try self.emit(.init(.{ rows, in }, .i8), q_bytes);
+        const sc = try self.emit(.init(.{ rows, G }, .f16), sc_bytes);
         return .{ .q = q, .sc = sc };
     }
 
@@ -1037,6 +1051,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
         .files = files,
         .i8 = use_i8,
         .affine = std.c.getenv("WICK_AFFINE") != null or std.c.getenv("WICK_I8WMMA") != null,
+        .sym = std.c.getenv("WICK_I8DENSE") != null,
         .scratch = try alloc.alloc(f32, @intCast(V * H)),
         .rawbuf = try alloc.alloc(u8, @intCast(@divTrunc(V * H, 32) * 34 + 4096)),
     };
@@ -1132,6 +1147,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
         .inject_w = null,
     };
     m.lm_head = try ld.t2q("output.weight", H, V);
+    log.info("loadQwen4: {d:.2} GB emitted, sym dense weights: {d} (WICK_I8DENSE)", .{ @as(f64, @floatFromInt(ld.total_bytes)) / 1e9, ld.sym_count });
 
     // PLE (per-layer n-gram embeddings): present only in some checkpoints.
     // Emitted AFTER the Model leaves so uploadTree(Model) then uploadTree(Ple)
