@@ -421,6 +421,103 @@ pub fn hcMix(comptime HC: i64, comptime H: i64, m_up: Tensor, normed: Tensor) Te
 
 
 
+/// Prefill group-RMSNorm (T tokens): one CTA per (token, branch) row of H.
+/// Same arithmetic as decode hcNorm (sequential 8-square sum + LDS tree),
+/// norm_w indexed by branch only. hyper [T, HC*H] -> normed [T, HC*H].
+pub fn hcNormPrefill(comptime HC: i64, comptime H: i64, comptime T: i64, comptime eps: f64, hyper: Tensor, nw: Tensor) Tensor {
+    const S = struct {
+        const Cfg = struct {};
+        const Kernel = fly.Kernel(Cfg, .{
+            .name = "hc_norm_prefill",
+            .inputs = &.{ "x", "w" },
+            .outputs = &.{"y"},
+            .run = run,
+        });
+        fn run(b: *fly.Builder, cfg: Cfg) fly.FinishError!void {
+            _ = cfg;
+            const args = Kernel.args(b);
+            const fzero = b.constant(.f32, 0.0);
+            const tid = b.threadId(.x).to(.i64);
+            const row = b.blockId(.x).to(.i64);
+            const gbase = row.mul(H);
+            const wbase = row.remUnsigned(HC).mul(H);
+            const lds_r = b.sharedArray(.f32, 256, 16);
+            var sq = fzero;
+            inline for (0..@divExact(H, 256)) |j| {
+                const off = gbase.add(tid.mul(@divExact(H, 256))).add(@as(i64, @intCast(j)));
+                const xv = args.x.emitIter().addOffset(off).ptrLoad();
+                sq = sq.add(xv.mul(xv));
+            }
+            lds_r.emitIter().addOffset(tid).ptrStore(sq);
+            b.barrier();
+            inline for (.{ 128, 64, 32, 16, 8, 4, 2, 1 }) |stride| {
+                var g = b.openIf(tid.cmp(.lt, stride));
+                {
+                    const a = lds_r.emitIter().addOffset(tid).ptrLoad();
+                    const bb2 = lds_r.emitIter().addOffset(tid.add(@as(i64, stride))).ptrLoad();
+                    lds_r.emitIter().addOffset(tid).ptrStore(a.add(bb2));
+                    g.close();
+                }
+                b.barrier();
+            }
+            const ms = lds_r.emitIter().addOffset(b.constant(.i64, 0)).ptrLoad().div(b.constant(.f32, @as(f64, @floatFromInt(H))));
+            const r = b.rsqrt(ms.add(b.constant(.f32, eps)));
+            inline for (0..@divExact(H, 256)) |j| {
+                const i = tid.mul(@divExact(H, 256)).add(@as(i64, @intCast(j)));
+                const xv = args.x.emitIter().addOffset(gbase.add(i)).ptrLoad();
+                const wv = args.w.emitIter().addOffset(wbase.add(i)).ptrLoad().to(.f32);
+                args.y.emitIter().addOffset(gbase.add(i)).ptrStore(xv.mul(r).mul(wv));
+            }
+        }
+    };
+    const y = S.Kernel.call(
+        .{ .x = hyper.z, .w = nw.z },
+        .{ .y = .init(.{ T, HC * H }, .f32) },
+        .{ .cfg = .{}, .grid = .{ T * HC, 1, 1 }, .threads = 256 },
+    ).y;
+    return Tensor.fromZml(y);
+}
+
+/// Prefill HC output mix (T tokens): sigmoid(m_up)*normed summed over HC
+/// branches, scale 1/HC. One thread per output (t,h); sequential branch add
+/// matches decode hcMix order. No LDS. m_up/normed [T,HC*H] -> mixed [T,H].
+pub fn hcMixPrefill(comptime HC: i64, comptime H: i64, comptime T: i64, m_up: Tensor, normed: Tensor) Tensor {
+    const S = struct {
+        const Cfg = struct {};
+        const Kernel = fly.Kernel(Cfg, .{
+            .name = "hc_mix_prefill",
+            .inputs = &.{ "m", "n" },
+            .outputs = &.{"y"},
+            .run = run,
+        });
+        fn run(b: *fly.Builder, cfg: Cfg) fly.FinishError!void {
+            _ = cfg;
+            const args = Kernel.args(b);
+            const one = b.constant(.f32, 1.0);
+            const tid = b.threadId(.x).to(.i64);
+            const t = b.blockId(.y).to(.i64);
+            const h = b.blockId(.x).to(.i64).mul(256).add(tid);
+            const base = t.mul(HC * H).add(h);
+            const m0 = args.m.emitIter().addOffset(base).ptrLoad();
+            const s0 = one.div(one.add(b.exp(m0.neg())));
+            var acc = s0.mul(args.n.emitIter().addOffset(base).ptrLoad());
+            inline for (1..@intCast(HC)) |g| {
+                const idx = base.add(@as(i64, @intCast(g)) * H);
+                const mv = args.m.emitIter().addOffset(idx).ptrLoad();
+                const sig = one.div(one.add(b.exp(mv.neg())));
+                acc = acc.add(sig.mul(args.n.emitIter().addOffset(idx).ptrLoad()));
+            }
+            args.y.emitIter().addOffset(t.mul(H).add(h)).ptrStore(acc.mul(b.constant(.f32, 1.0 / @as(f64, @floatFromInt(HC)))));
+        }
+    };
+    const y = S.Kernel.call(
+        .{ .m = m_up.z, .n = normed.z },
+        .{ .y = .init(.{ T, H }, .f32) },
+        .{ .cfg = .{}, .grid = .{ @divExact(H, 256), T, 1 }, .threads = 256 },
+    ).y;
+    return Tensor.fromZml(y);
+}
+
 /// Fused mix_down Q8_0 GEMV + split-K reduce + scale(1/HC) + SiLU (decode).
 /// Virtual split-K-in-CTA: 32 CTAs x 128 threads, ch_local=tid/16, split=tid%16
 /// (8 channels/CTA, 16 splits/channel). Each thread reproduces gemvSym's

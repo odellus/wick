@@ -1388,11 +1388,13 @@ pub const GatedResidual = struct {
         const H = cfg.hidden_size;
         const h4 = hyper.reshape(.{ B, T, hc, H });
         const f3 = useFused3() and B == 1 and T == 1 and hc == 4 and H == 2048;
-        const normed = if (f3) fused.hcNorm(4, 2048, 1e-6, hyper.reshape(.{ 1, hc * H }), self.norm_w).reshape(.{ B, T, hc * H }) else rmsNorm(h4, self.norm_w.reshape(.{ hc, H }), cfg.rms_norm_eps).reshape(.{ B, T, hc * H });
+        const pf3 = useFused3() and B == 1 and T == 256 and hc == 4 and H == 2048;
+        const normed = if (f3) fused.hcNorm(4, 2048, 1e-6, hyper.reshape(.{ 1, hc * H }), self.norm_w).reshape(.{ B, T, hc * H }) else if (pf3) fused.hcNormPrefill(4, 2048, 256, 1e-6, hyper.reshape(.{ 256, hc * H }), self.norm_w).reshape(.{ B, T, hc * H }) else rmsNorm(h4, self.norm_w.reshape(.{ hc, H }), cfg.rms_norm_eps).reshape(.{ B, T, hc * H });
         const f4 = f3 and useFused4() and self.mix_down.sym != null and cfg.hc_lowrank == 256;
         const hidden = if (f4) fused.hcDown(256, 8192, 4, normed.reshape(.{ 1, hc * H }), self.mix_down.q, self.mix_down.sym.?.sc).reshape(.{ B, T, cfg.hc_lowrank }) else dense(normed, self.mix_down).scale(1.0 / @as(f64, @floatFromInt(hc))).silu();
         const m_raw = dense(hidden, self.mix_up);
         if (f3) return fused.hcMix(4, 2048, m_raw.reshape(.{ 1, hc * H }), normed.reshape(.{ 1, hc * H })).reshape(.{ B, T, H });
+        if (pf3) return fused.hcMixPrefill(4, 2048, 256, m_raw.reshape(.{ 256, hc * H }), normed.reshape(.{ 256, hc * H })).reshape(.{ B, T, H });
         return m_raw.sigmoid().reshape(.{ B, T, hc, H }).mul(normed.reshape(.{ B, T, hc, H })).sumAxis(2).scale(1.0 / @as(f64, @floatFromInt(hc))).reshape(.{ B, T, H });
     }
 
@@ -1405,11 +1407,12 @@ pub const GatedResidual = struct {
         const H = cfg.hidden_size;
         const h4 = hyper.reshape(.{ B, T, hc, H });
         const f3 = useFused3() and B == 1 and T == 1 and hc == 4 and H == 2048;
-        const normed = if (f3) fused.hcNorm(4, 2048, 1e-6, hyper.reshape(.{ 1, hc * H }), self.norm_w).reshape(.{ B, T, hc * H }) else rmsNorm(h4, self.norm_w.reshape(.{ hc, H }), cfg.rms_norm_eps).reshape(.{ B, T, hc * H });
+        const pf3 = useFused3() and B == 1 and T == 256 and hc == 4 and H == 2048;
+        const normed = if (f3) fused.hcNorm(4, 2048, 1e-6, hyper.reshape(.{ 1, hc * H }), self.norm_w).reshape(.{ B, T, hc * H }) else if (pf3) fused.hcNormPrefill(4, 2048, 256, 1e-6, hyper.reshape(.{ 256, hc * H }), self.norm_w).reshape(.{ B, T, hc * H }) else rmsNorm(h4, self.norm_w.reshape(.{ hc, H }), cfg.rms_norm_eps).reshape(.{ B, T, hc * H });
         const f4 = f3 and useFused4() and self.mix_down.sym != null and cfg.hc_lowrank == 256;
         const hidden = if (f4) fused.hcDown(256, 8192, 4, normed.reshape(.{ 1, hc * H }), self.mix_down.q, self.mix_down.sym.?.sc).reshape(.{ B, T, cfg.hc_lowrank }) else dense(normed, self.mix_down).scale(1.0 / @as(f64, @floatFromInt(hc))).silu();
         const m_raw = dense(hidden, self.mix_up);
-        const mixed = if (f3) fused.hcMix(4, 2048, m_raw.reshape(.{ 1, hc * H }), normed.reshape(.{ 1, hc * H })).reshape(.{ B, T, H }) else m_raw.sigmoid().reshape(.{ B, T, hc, H }).mul(normed.reshape(.{ B, T, hc, H })).sumAxis(2).scale(1.0 / @as(f64, @floatFromInt(hc))).reshape(.{ B, T, H });
+        const mixed = if (f3) fused.hcMix(4, 2048, m_raw.reshape(.{ 1, hc * H }), normed.reshape(.{ 1, hc * H })).reshape(.{ B, T, H }) else if (pf3) fused.hcMixPrefill(4, 2048, 256, m_raw.reshape(.{ 256, hc * H }), normed.reshape(.{ 256, hc * H })).reshape(.{ B, T, H }) else m_raw.sigmoid().reshape(.{ B, T, hc, H }).mul(normed.reshape(.{ B, T, hc, H })).sumAxis(2).scale(1.0 / @as(f64, @floatFromInt(hc))).reshape(.{ B, T, H });
         const inj = dense(normed, self.inject_w.?).scale(1.0 / @as(f64, @floatFromInt(hc))).sigmoid().scale(2);
         return .{ .mixed = mixed, .hyper = hyper, .inject = inj };
     }
