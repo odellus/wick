@@ -710,5 +710,48 @@ tuned). 11.5/11.6 (integrate into grouped MoE / dense + server quality gates)
 pending — requires runtime-M kernel refactor (comptime Config dims today) and
 GPU packed residency upload.**
 
+## 14. Sprint 12 — native integer compute + flash attention (close-out)
+
+Mission (user): stop dequanting to f16; run native quantized integer compute
+through MLIR/fly, add flash attention, do all four levers (integer compute,
+flash attn, fusion/launch-overhead, MoE dispatch). Targets: prefill >=600
+tok/s, decode >=40 tok/s on ROCm gfx1151.
+
+**What landed (all quality-gated: GREEDY32 bit-exact, France 16/16,
+diverse<0.5, 72/72 unit):**
+- `src/i8wmma.zig` — integer-WMMA Q4_K MoE gate_up (LDS-staged Q8 activations,
+  plane-split weight dwords + shuffle, fused silu*up). `MoE.grouped` uses it
+  under WICK_I8WMMA=1.
+- `src/flash.zig` — f16-WMMA online-softmax flash attention, one kernel for
+  N=1/2/32/256; causal-over-final-cache insight (indexer budget>=MAXLEN =>
+  mask exactly causal). WICK_FLASH=1: TTFT 1.24x.
+- `dense()` QW.sym path — lossless Q8_0 packed loader + `denseSym`
+  (gemvSym exact-dequant split-K M<=8, gemmSym M>8). WICK_I8DENSE=1:
+  residency -1.47GB; per-gemm 1.35-1.6x.
+- `src/affine.zig` — `expertStarts` (one fly scan kernel replaces
+  onehot+triangular-bmm dispatch chain), `batched5` BM32 (each Q5_K down tile
+  read once), `gemvIdx/gemv5Idx` (idx-indexed integer MoE decode).
+- PLE n-gram table `fadvise(WILLNEED)` post-compile prefetch (ple host I/O
+  4.2->0.05ms/iter).
+
+**Honest perf verdict (BENCH §28-35 ledger).** Prefill ~310 tok/s (TTFT
+825ms/256), warmed decode 17.75 tok/s — targets NOT met. Root cause measured
+by WICK_PROF phase timers + WICK_NOMOE ablation + XLA-dump fusion counts:
+decode is **GPU-dispatch-bound** (~1400 kernels/verify at ~47us/kernel;
+non-MoE 77%, MoE 23%), not compute/bandwidth-bound. Three structural levers
+tested and measured NOT-VIABLE: whole-step capture (0.5x — XLA fusion
+degrades on the giant graph, 1696>1400), integer MoE decode (0.87-0.93x —
+f16 gather+bmm already efficient, MoE is minority cost), PLE prefetch
+(end-to-end neutral — I/O overlaps draft tail). Prefill is bandwidth-bound
+on a 256GB/s part; native-quant parity + dispatch trims are incremental.
+
+**Remaining structural lever (open-ended):** a hand-fused decoder-layer
+megakernel (norm+rope+recurrence/attention+MoE+residual in one launch/layer)
+or in-kernel cross-KS reduction in gemvSym (~7ms ceiling, but risks GREEDY32
+bit-exactness via f32 reduce-order and needs a system fence + persistent
+zeroed counters fly/ROCm doesn't cleanly expose). The bounded sprint levers
+are exhausted; this is the next project.
+
+
 
 

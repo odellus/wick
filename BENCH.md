@@ -1468,3 +1468,63 @@ because prefill is bandwidth-bound (§10.11): the dispatch savings (~6
 kernels/layer) and halved down-weight traffic (partly L2-absorbed before)
 are incremental, not structural. Commit 99efdbc.
 
+## 35. Sprint 12.5 PLE prefetch + Sprint 12 close-out (honest target status)
+
+**PLE n-gram table prefetch (8b66d44).** pleEmbed gathers ~128 random 72-byte
+IQ4_NL rows/iter from the 11GB PLE table; cold preads cost ~4ms/iter host time.
+`Engine.plePrefetch` issues `POSIX_FADV_WILLNEED` on the table range AFTER
+compilation (an upload-time hint is evicted by compile-time host memory
+pressure; post-compile there is ~34GB headroom so the readahead sticks).
+Bit-identical. Canonical selftest GREEN (GREEDY32 bit-exact, France 16/16,
+diverse<0.5, TTFT 825ms). Warmed greedy decode: ple host time **0.05ms/iter**,
+**17.75 tok/s — end-to-end NEUTRAL** vs 17.80 baseline: warmed greedy repeats
+cache the rows anyway, and ple I/O partly overlaps the async draft tail. The
+prefetch removes a host I/O stall for cold/diverse workloads; it is not a
+tok/s lever for the warmed greedy bench.
+
+### Sprint 12 lever ledger (all measured, canonical gate I8WMMA+I8DENSE+FLASH)
+
+| lever | result | verdict |
+|---|---|---|
+| 12.1 integer-WMMA Q4_K gate_up (LDS staging) | parity M=16, packed residency | kept (residency) |
+| 12.2 MoE.grouped integer (i8wmma gateUp + batched5 down) | TTFT 869 vs 894ms | kept (+3%) |
+| 12.3 integer dense Q8_0 (gemvSym/gemmSym) | per-gemm 1.35-1.6x, residency -1.47GB; e2e decode 0.81x | kept (residency); decode dispatch-bound |
+| 12.4 flash attention (fly f16-WMMA online softmax) | TTFT 1.24x, probe 1.45-1.71x | kept (+24% prefill) |
+| 12.5 whole-step capture (3 exes) | decode 0.5x; XLA fusion 1696>1400 | NOT VIABLE (§32) |
+| 12.5 integer MoE decode (gemvIdx/gemv5Idx) | warmed 0.87x/0.93x | NOT VIABLE (§33) |
+| 12.5 PLE table prefetch | ple host 4.2->0.05ms; e2e neutral | kept (cold I/O) |
+| 12.6 dispatch scan kernel + BM32 down tile | TTFT 843->826ms (1.02x) | kept (+2%) |
+
+### Final measured state (this sprint, same-day back-to-back)
+
+- **Prefill:** TTFT 256-token chunked **825ms ~= 310 tok/s** (T=1 unchunked
+  14.4s = 17.5x slower). Target >=600 tok/s: **NOT MET** (~0.52x of target).
+- **Decode (warmed 256-token essay, 3 reqs):** **17.75 tok/s**. Target >=40
+  tok/s: **NOT MET** (~0.44x of target).
+- **Quality (all intact):** GREEDY32 bit-exact, France 16/16, diverse top-logit
+  within 0.5 of f16-grouped ref 15.7109, **72/72 unit tests pass**.
+
+### Why the targets are not met (measured root cause)
+
+Decode is **GPU-dispatch-bound**, not compute- or bandwidth-bound: WICK_PROF +
+WICK_NOMOE ablation give non-MoE verify **66.1ms = ~1400 GPU kernels at
+~47us/kernel** (77% of iter), MoE only 20.1ms (23%). Async chaining already
+hides HOST launch overhead; collapsing runner.run into a whole-step graph
+makes XLA fusion WORSE (1696 fusions in the giant exe vs ~1400 per-layer sum),
+so capture is 0.5x. Integer MoE can't win because f16 gather+bmm is already
+efficient and MoE is the minority cost. The prefill is bandwidth-bound
+(§10.11): native-quant compute parity + dispatch trims give incremental gains,
+not the 2x needed for 600 tok/s on a 256GB/s part (bandwidth-scaled parity
+~640 assumes the Metal reference's 400GB/s bus).
+
+**Remaining structural lever (open-ended, not attempted this sprint):** a
+hand-fused decoder-layer megakernel that owns norm+rope+recurrence/attention
++MoE+residual in ONE launch per layer (cutting ~35 kernels/layer to ~1), or
+in-kernel cross-KS reduction in gemvSym (deletes ~200 split-K sumAxis
+dispatches/verify, ~7ms ceiling) — the latter risks GREEDY32 bit-exactness
+(f32 reduce-order vs XLA sumAxis) and needs a system-level memory fence +
+persistent zeroed counters that fly/ROCm does not cleanly expose. Both are
+kernel-engineering projects beyond incremental sprint scope; the bounded
+levers are exhausted and documented above.
+
+
