@@ -22,6 +22,7 @@ const std = @import("std");
 const zml = @import("zml");
 const Tensor = @import("tensor.zig").Tensor;
 const q4 = @import("models/qwen4.zig");
+const i8wmma = @import("i8wmma.zig");
 
 const log = std.log.scoped(.gguf);
 
@@ -905,6 +906,23 @@ const Loader = struct {
     }
 
 
+    /// 13.3b: repack gu Q4 bytes [E,2I,K/2] -> fragment-native [E,I/64,G,4,2,16,16].
+    fn guQpBytes(self: *Loader, q: []const u8, E: i64, I: i64, H: i64) ![]u8 {
+        const per_e: usize = @intCast(@divExact(I, 64) * @divExact(H, 32) * 2048);
+        const src_e: usize = @intCast(2 * I * @divExact(H, 2));
+        const out = try self.alloc.alloc(u8, @as(usize, @intCast(E)) * per_e);
+        const Ctx = struct { q: []const u8, out: []u8, I: usize, K: usize, per_e: usize, src_e: usize };
+        const W = struct {
+            fn f(c: Ctx, elo: usize, ehi: usize) void {
+                for (elo..ehi) |e| {
+                    i8wmma.packWeightsExpert(c.out[e * c.per_e ..][0..c.per_e], c.q[e * c.src_e ..][0..c.src_e], c.I, c.K);
+                }
+            }
+        };
+        parallelChunks(Ctx, .{ .q = q, .out = out, .I = @intCast(I), .K = @intCast(H), .per_e = per_e, .src_e = src_e }, @intCast(E), 1, W.f);
+        return out;
+    }
+
     /// Affine-int5 pack of one Q5_K expert tensor (byte codes, no transpose).
     fn affPackOne5(self: *Loader, info: Info, n: usize) !struct { q: []u8, sc: []u8, mn: []u8 } {
         const raw = try self.alloc.alloc(u8, info.byteSize());
@@ -1130,6 +1148,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
             layer.moe.gu_q = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 2) }, .i8), a.q);
             layer.moe.gu_sc = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 32) }, .f16), a.sc);
             layer.moe.gu_mn = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 32) }, .f16), a.mn);
+            layer.moe.gu_qp = try ld.emit(.init(.{ E, @divExact(I, 64), @divExact(H, 32), 4, 2, 16, 16 }, .i8), try ld.guQpBytes(a.q, E, I, H));
         }
         if (dnaff) |a| {
             layer.moe.dn_q = try ld.emit(.init(.{ E, H, I }, .i8), a.q);
@@ -1240,6 +1259,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
                 ml.moe.gu_q = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 2) }, .i8), a.q);
                 ml.moe.gu_sc = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 32) }, .f16), a.sc);
                 ml.moe.gu_mn = try ld.emit(.init(.{ E, 2 * I, @divExact(H, 32) }, .f16), a.mn);
+                ml.moe.gu_qp = try ld.emit(.init(.{ E, @divExact(I, 64), @divExact(H, 32), 4, 2, 16, 16 }, .i8), try ld.guQpBytes(a.q, E, I, H));
             }
             if (mdnaff) |a| {
                 ml.moe.dn_q = try ld.emit(.init(.{ E, H, I }, .i8), a.q);

@@ -1213,6 +1213,9 @@ pub const MoE = struct {
     gu_q: ?Tensor = null,
     gu_sc: ?Tensor = null,
     gu_mn: ?Tensor = null,
+    // 13.3b: fragment-native direct-global Q4 gate_up [E,I/64,H/32,4,2,16,16]
+    // u8 (i8wmma.packWeightsExpert). gateUpP reads it with no weight LDS.
+    gu_qp: ?Tensor = null,
     // Affine-int5 packed down (11.12): Q5_K is natively affine 5-bit
     // (w = d*q - min, q in [0,31]); byte codes [E,H,I] + f16 sc/mn [E,H,I/32].
     // Null => f16 QW path (default, byte-identical).
@@ -1381,12 +1384,12 @@ pub const MoE = struct {
         // Expert compute: each weight matrix read once. Affine-int4 packed
         // gate_up (when present) dequants in the Triton kernel; else f16 QW.
         const i8w = useI8Wmma();
-        const gu_fused = i8w and self.gu_q != null;
+        const gu_fused = i8w and self.gu_qp != null;
         const gu = if (std.c.getenv("WICK_NOMOE_GU") != null) Tensor.scalar(0, x.dtype()).broadcastTo(.init(.{ E, cap, if (gu_fused) I else 2 * I }, x.dtype())) else if (self.gu_q) |gq| blk: {
             const xa = if (xpad2.dtype() != .f16) xpad2.convert(.f16) else xpad2;
             const ya = if (i8w) blk2: {
                 const q8 = i8wmma.quantize(E, cap, H, xa);
-                break :blk2 i8wmma.gateUp(E, cap, I, H, true, q8.xq, q8.xd, q8.xs, gq, self.gu_sc.?, self.gu_mn.?);
+                break :blk2 i8wmma.gateUpP(E, cap, I, H, true, q8.xq, q8.xd, q8.xs, self.gu_qp.?, self.gu_sc.?, self.gu_mn.?);
             } else affine.batched(cap, 2 * I, H, E, xa, gq, self.gu_sc.?, self.gu_mn.?);
             // bmmNd returns the activation dtype; match it so downstream
             // route-weight math (f32 in the server) sees the same dtype.

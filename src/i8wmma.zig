@@ -241,6 +241,191 @@ pub fn gateUp(comptime E: i64, comptime M: i64, comptime I: i64, comptime K: i64
     return Tensor.fromZml(y);
 }
 
+const frag_lo8 = blk: {
+    var a: [8]i64 = undefined;
+    for (0..8) |i| a[i] = @intCast(i);
+    break :blk a;
+};
+const frag_hi8 = blk: {
+    var a: [8]i64 = undefined;
+    for (0..8) |i| a[i] = @intCast(i + 8);
+    break :blk a;
+};
+const concat16 = blk: {
+    var a: [16]i64 = undefined;
+    for (0..16) |i| a[i] = @intCast(i);
+    break :blk a;
+};
+
+/// 13.3b: host prepack of ONE expert's gu Q4 weights [2I,K/2] (even/odd
+/// nibbles) into the fragment-native direct-global layout [I/64,G,4,2,16,16]:
+/// [block][g][wave][side][lane][16B]. K-separated nibbles (byte j = q[j]|q[j+8]<<4
+/// per 16-code K-step) so fragment construction is contiguous concat, no interleave.
+/// Pure permutation of the same Q4 codes — bit-exact weights.
+pub fn packWeightsExpert(out: []u8, src: []const u8, I: usize, K: usize) void {
+    const G = K / 32;
+    const B = I / 64;
+    const KH = K / 2;
+    for (0..B) |blk| {
+        for (0..G) |g| {
+            for (0..4) |w| {
+                for (0..2) |side| {
+                    for (0..16) |lane| {
+                        const c = blk * 64 + w * 16 + lane + side * I;
+                        const in = src[c * KH + g * 16 ..][0..16];
+                        const dst_off = (((blk * G + g) * 4 + w) * 2 + side) * 256 + lane * 16;
+                        for (0..2) |ks| {
+                            for (0..8) |j| {
+                                const k = ks * 16 + j;
+                                const lo = (in[k / 2] >> @as(u3, @intCast((k % 2) * 4))) & 15;
+                                const hi = (in[(k + 8) / 2] >> @as(u3, @intCast(((k + 8) % 2) * 4))) & 15;
+                                out[dst_off + ks * 8 + j] = lo | (hi << 4);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 13.3b: A-fragment from a 16B K-separated packed group (both K-steps).
+fn weightFragPacked(packed16: fly.Value, comptime ks: i64) fly.Value {
+    const bytes8 = if (ks == 0) packed16.shuffleVector(packed16, &frag_lo8) else packed16.shuffleVector(packed16, &frag_hi8);
+    return bytes8.bitAnd(15).shuffleVector(bytes8.shrU(4).bitAnd(15), &concat16);
+}
+
+/// 13.3b: accBoth with direct-global fragment-native weights (no weight LDS,
+/// no cooperative staging, no interleave). Activation staging + VecG metadata
+/// + affine correction unchanged from accBoth.
+fn accBothP(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, lds_xd: fly.Value, lds_xs: fly.Value, sc_row_g: fly.Value, sc_row_u: fly.Value, token_base: fly.Value, lane16: fly.Value, half: fly.Value, wave: fly.Value, e: fly.Value, blk: fly.Value, comptime M: i64, comptime G: i64, comptime I: i64, comptime K: i64) struct { gate: fly.Value, up: fly.Value } {
+    const fzero = b.constant(.f32, 0.0);
+    const izero = b.constant(.i32, 0);
+    const tid = b.threadId(.x).to(.i64);
+    const st_gl = tid.divUnsigned(16);
+    const st_tok = tid.remUnsigned(16);
+    const qp_block = e.mul(@divExact(I, 64)).add(blk).mul(G);
+    const qp_local = wave.mul(512).add(lane16.mul(16));
+    var loop = b.openFor(b.constant(.i64, 0), b.constant(.i64, G), b.constant(.i64, GU_UNROLL), .{ fzero.splat(8), fzero.splat(8) });
+    {
+        const g0 = loop.iv;
+        var gate = loop.carried[0];
+        var up = loop.carried[1];
+        {
+            const row = e.mul(M).add(token_base).add(st_tok);
+            const g = g0.add(st_gl);
+            const src = args.xq.emitIter().addOffset(row.mul(G * 32).add(g.mul(32)));
+            const dst = lds_xq.emitIter().addOffset(st_gl.mul(512).add(st_tok.mul(16)));
+            dst.view(fly.L(16, 1)).store(src.view(fly.L(16, 1)).load());
+            dst.addOffset(256).view(fly.L(16, 1)).store(src.addOffset(16).view(fly.L(16, 1)).load());
+            const so = row.mul(G).add(g);
+            lds_xd.emitIter().addOffset(st_gl.mul(16).add(st_tok)).ptrStore(args.xd.emitIter().addOffset(so).ptrLoad());
+            lds_xs.emitIter().addOffset(st_gl.mul(16).add(st_tok)).ptrStore(args.xs.emitIter().addOffset(so).ptrLoad());
+        }
+        b.barrier();
+        const scg8 = args.sc.emitIter().addOffset(sc_row_g.add(g0)).view(fly.L(GU_UNROLL, 1)).load();
+        const mng8 = args.mn.emitIter().addOffset(sc_row_g.add(g0)).view(fly.L(GU_UNROLL, 1)).load();
+        const scu8 = args.sc.emitIter().addOffset(sc_row_u.add(g0)).view(fly.L(GU_UNROLL, 1)).load();
+        const mnu8 = args.mn.emitIter().addOffset(sc_row_u.add(g0)).view(fly.L(GU_UNROLL, 1)).load();
+        inline for (0..GU_UNROLL) |u| {
+            const g = g0.add(u);
+            const dx = lds_xd.emitIter().addOffset(u * 16).addOffset(lane16).ptrLoad();
+            const qs = lds_xs.emitIter().addOffset(u * 16).addOffset(lane16).ptrLoad().to(.f32);
+            const scg_own = scg8.extract(u).to(.f32);
+            const mng_own = mng8.extract(u).to(.f32);
+            const scu_own = scu8.extract(u).to(.f32);
+            const mnu_own = mnu8.extract(u).to(.f32);
+            var scg_v = fzero.splat(8);
+            var mng_v = fzero.splat(8);
+            var scu_v = fzero.splat(8);
+            var mnu_v = fzero.splat(8);
+            inline for (0..8) |i| {
+                scg_v = scg_v.insert(i, scg_own.shuffle(.idx, half.add(2 * i).to(.i32), 32));
+                mng_v = mng_v.insert(i, mng_own.shuffle(.idx, half.add(2 * i).to(.i32), 32));
+                scu_v = scu_v.insert(i, scu_own.shuffle(.idx, half.add(2 * i).to(.i32), 32));
+                mnu_v = mnu_v.insert(i, mnu_own.shuffle(.idx, half.add(2 * i).to(.i32), 32));
+            }
+            const gate_off = qp_block.add(g).mul(2048).add(qp_local);
+            const packed_g = args.qp.emitIter().addOffset(gate_off).view(fly.L(16, 1)).load();
+            const packed_u = args.qp.emitIter().addOffset(gate_off.add(256)).view(fly.L(16, 1)).load();
+            var ig = izero.splat(8);
+            var iu = izero.splat(8);
+            inline for (0..2) |ks| {
+                const a_g = weightFragPacked(packed_g, ks);
+                const a_u = weightFragPacked(packed_u, ks);
+                const b_frag = lds_xq.emitIter().addOffset((u * 2 + ks) * 256).addOffset(lane16.mul(16)).view(fly.L(16, 1)).load();
+                ig = b.mmaAtomCall(atom, a_g, b_frag, ig);
+                iu = b.mmaAtomCall(atom, a_u, b_frag, iu);
+            }
+            gate = gate.add(scg_v.mul(ig.to(.f32)).sub(mng_v.mul(qs)).mul(dx));
+            up = up.add(scu_v.mul(iu.to(.f32)).sub(mnu_v.mul(qs)).mul(dx));
+        }
+        b.barrier();
+        loop.yield(.{ gate, up });
+    }
+    return .{ .gate = loop.results[0], .up = loop.results[1] };
+}
+
+/// 13.3b: gateUp with fragment-native direct-global Q4 weights (qp). Drop-in
+/// for gateUp but qp[E,I/64,K/32,4,2,16,16] u8 (packWeightsExpert) replaces q.
+pub fn gateUpP(comptime E: i64, comptime M: i64, comptime I: i64, comptime K: i64, comptime fuse: bool, xq: Tensor, xd: Tensor, xs: Tensor, qp: Tensor, sc: Tensor, mn: Tensor) Tensor {
+    const G = @divExact(K, 32);
+    const N = 2 * I;
+    const S = struct {
+        const Cfg = struct {};
+        const Kernel = fly.Kernel(Cfg, .{
+            .name = "q4k_gu_i8wmma_p",
+            .inputs = &.{ "xq", "xd", "xs", "qp", "sc", "mn" },
+            .outputs = &.{"y"},
+            .run = run,
+        });
+        fn run(b: *fly.Builder, cfg: Cfg) fly.FinishError!void {
+            _ = cfg;
+            const args = Kernel.args(b);
+            const tid = b.threadId(.x).to(.i64);
+            const wave = tid.divUnsigned(32);
+            const lane = tid.remUnsigned(32);
+            const lane16 = lane.remUnsigned(16);
+            const half = lane.divUnsigned(16);
+            const e = b.blockId(.z).to(.i64);
+            const blk = b.blockId(.x).to(.i64);
+            const chan_base = blk.mul(64).add(wave.mul(16));
+            const chan = chan_base.add(lane16);
+            const up_chan = chan.add(I);
+            const token_base = b.blockId(.y).to(.i64).mul(16);
+            const sc_row = e.mul(N).add(chan).mul(G);
+            const sc_row_u = e.mul(N).add(up_chan).mul(G);
+            const atom = b.mmaAtom(fly.MmaFlavor.gfx11_wmma_i8.atomType(b.ctx));
+            const lds_xq = b.sharedArray(.i8, 8 * 2 * 16 * 16, 16);
+            const lds_xd = b.sharedArray(.f32, 8 * 16, 16);
+            const lds_xs = b.sharedArray(.i32, 8 * 16, 16);
+            const r2 = accBothP(b, args, atom, lds_xq, lds_xd, lds_xs, sc_row, sc_row_u, token_base, lane16, half, wave, e, blk, M, G, I, K);
+            const gate = r2.gate;
+            const up = r2.up;
+            inline for (0..8) |v| {
+                const tok = token_base.add(lane16);
+                const ch = chan_base.add(v * 2).add(half);
+                const row = e.mul(M).add(tok);
+                if (fuse) {
+                    const gv = gate.extract(v);
+                    const sig = b.constant(.f32, 1.0).div(b.constant(.f32, 1.0).add(b.exp(gv.neg())));
+                    args.y.emitIter().addOffset(row.mul(I).add(ch)).ptrStore(gv.mul(sig).mul(up.extract(v)).to(.f16));
+                } else {
+                    args.y.emitIter().addOffset(row.mul(N).add(ch)).ptrStore(gate.extract(v).to(.f16));
+                    args.y.emitIter().addOffset(row.mul(N).add(ch).add(I)).ptrStore(up.extract(v).to(.f16));
+                }
+            }
+        }
+    };
+    const out_dims = if (fuse) .{ E, M, I } else .{ E, M, N };
+    const y = S.Kernel.call(
+        .{ .xq = xq.z, .xd = xd.z, .xs = xs.z, .qp = qp.z, .sc = sc.z, .mn = mn.z },
+        .{ .y = .init(out_dims, .f16) },
+        .{ .cfg = .{}, .grid = .{ @divExact(I, 64), @divExact(M, 16), @intCast(E) }, .threads = 128 },
+    ).y;
+    return Tensor.fromZml(y);
+}
+
 /// Sprint 12.3: SYMMETRIC Q8_0 integer-WMMA dense GEMM (the integer compute beat).
 /// Weights q[N,K] i8 (symmetric codes -127..127), sc[N,K/32] f16 per-group scale.
 /// Activations xq[M,K] i8, xd[M,K/32] f32 (from `quantize`, xs unused).
