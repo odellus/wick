@@ -1662,3 +1662,55 @@ timing (WICK_PREFILL_PROF) to rank GDN-rec vs QSA-stepN vs dense vs HC; QSA
 stepN is still a 256-step unrolled writeRow+indexer loop (10 layers); chunkwise
 (blockwise delta-rule) GDN with WMMA if the persistent recurrence still
 dominates; HC 8192-wide f32 residual fusion gaps (Astra #3).
+
+## 39. Sprint 12.10 diagnosis — where the 625ms chunk actually goes (1a26194)
+
+**Tooling landed:** `WICK_PREFILL_PROF=1` (per-layer host timers in
+prefillChunk, serialized wait=true), `WICK_NOREC=1` (skip gdnRecPrefill,
+timing-only ablation), `examples/gemm_time_probe.zig` (exact-shape
+quantize/gemmSym/gemmSymW, 50 synced reps, us + TOPS).
+
+**Compact q/k (speed-neutral, kept):** prefillN drops repeatTile — q l2norm
+on nk=16 heads, gdnRecPrefill takes NK (qbase=h%NK). Gates green (GREEDY32
+bit-exact, affine 16/16, diverse 15.4766 Δ0.234, TTFT 679ms). Less memory,
+same wall — like gemmSymW, the GDN GEMM path is not traffic-bound on q/k.
+
+**PF_PROF steady-state 256-chunk (~625ms serialized):**
+GDN ~14ms/layer x30 = 425ms (68%); QSA ~20ms/layer x10 = 200ms (32%).
+
+**NOREC ablation:** GDN 14 -> 11ms/layer (recurrence only ~3ms/layer, ~95ms
+total; chunk 677 -> 654ms, only 23ms end-to-end — serialized != additive).
+**The persistent recurrence is CHEAP; the GDN projection path ~11ms/layer
+dominates.** (Astra caveat: the 11ms includes MoE/HC/residuals, not just
+projections.)
+
+**GEMM probe (M256, exact GDN shapes):**
+| shape | quantize | gemmSym | gemmSymW |
+|---|---|---|---|
+| qkv N8192 K2048 | 113-116us | 862-1179us (7.3-10.0 TOPS) | 624-720us (11.9-13.8) |
+| z N4096 K2048 | 116-131us | 417-426us | 414-457us |
+| out N2048 K4096 | 110us | 431-477us | 387-424us |
+| b/a N32 K2048 | 119us | n/a (N<64 tile) | f16-dequant 110.9us |
+
+b/a never reaches gemmSym in the model: denseSym N<128 dequants the tiny
+weight to f16 + matmul (probe now benches that path; gemmSym @divExact
+panics N<64 — guarded). GEMM+quantize ~2.2-2.7ms/layer of the ~11ms non-rec
+GDN cost: **~8ms/layer is conv/norms/dispatch/MoE/HC — NOT the GEMM.**
+gemmSymW faster in isolation but neutral end-to-end (weight re-read is not
+the bottleneck).
+
+**Astra #6 priorities for 383->600 (~250ms / 37% cut needed):**
+1. **Batched QSA indexer+KV (80-150ms, HIGH confidence)** — group ratio=4,
+   chunk pos multiple of 256 so groups align; batch qk GEMM, group-mean keys
+   (reshape[64,4,D].reduce), ONE dynamicUpdateSlice for KV instead of 256
+   writeRow (each a 1MB full-cache select), batched causal scoring+topk.
+   Partial-group trap: scalar kgr/psum evolves k0,(k0+k1)/2,... — don't leak
+   future; padded tail complete_groups=nv/4, remainder=nv%4, pos+=nv.
+   v1=batch proj+KV writes (keep indexer), v2=batch group construction,
+   v3=batch scoring.
+2. GEMM tile/dequant/occupancy (60-160ms): 64ch x 32tok tile, VGPR watch,
+   K_STAGE=64, one-time weights repack; disassemble gemmSym K loop.
+3. Selective GDN fusion (15-70ms): quantize X ONCE for qkv/z/b/a; Stage B
+   fused conv+SiLU+l2norm fly kernel (CTA=one head x B tokens).
+4. Chunkwise GDN — lowest priority (recurrence already cheap).
+Targets: GDN non-rec 11->6ms/layer, QSA 20->9ms/layer.
