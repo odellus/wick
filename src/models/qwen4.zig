@@ -995,12 +995,18 @@ pub const MoE = struct {
         const idx = tk.indices.reshape(.{k}); // [k] i32
         const xe = flat.reshape(.{ 1, 1, H }).broadcastTo(.init(.{ k, 1, H }, x.dtype()));
         const g = if (useMoeInt()) blk: {
-            if (self.gu_q) |gq| break :blk affine.batchedIdx(1, 2 * I, H, k, xe.convert(.f16), idx, gq, self.gu_sc.?, self.gu_mn.?).convert(x.dtype());
+            if (self.gu_q) |gq| {
+                const x2 = flat.convert(.f16).broadcastTo(.init(.{ k, H }, .f16));
+                break :blk affine.gemvIdx(2 * I, H, k, x2, idx, gq, self.gu_sc.?, self.gu_mn.?).reshape(.{ k, 1, 2 * I }).convert(x.dtype());
+            }
             break :blk bmmNd(xe, gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant());
         } else bmmNd(xe, gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant()); // [k,1,2I]
         const act = g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
         const eo = if (useMoeInt()) blk: {
-            if (self.dn_q) |dq| break :blk affine.batched5Idx(1, H, I, k, act.convert(.f16), idx, dq, self.dn_sc.?, self.dn_mn.?).convert(x.dtype());
+            if (self.dn_q) |dq| {
+                const a2 = act.reshape(.{ k, I }).convert(.f16);
+                break :blk affine.gemv5Idx(H, I, k, a2, idx, dq, self.dn_sc.?, self.dn_mn.?).reshape(.{ k, 1, H }).convert(x.dtype());
+            }
             break :blk bmmNd(act, gatherExpert(self.down, idx, E, I, H).dequant());
         } else bmmNd(act, gatherExpert(self.down, idx, E, I, H).dequant()); // [k,1,H]
         const routed = eo.mul(w.reshape(.{ k, 1, 1 })).sumAxis(0).reshape(.{ 1, H });
@@ -1028,12 +1034,18 @@ pub const MoE = struct {
         const idx = tk.indices.reshape(.{Tk}); // [T*k] i32
         const xe = flat.reshape(.{ T, 1, 1, H }).broadcastTo(.init(.{ T, k, 1, H }, x.dtype())).reshape(.{ Tk, 1, H });
         const g = if (useMoeInt()) blk: {
-            if (self.gu_q) |gq| break :blk affine.batchedIdx(1, 2 * I, H, Tk, xe.convert(.f16), idx, gq, self.gu_sc.?, self.gu_mn.?).convert(x.dtype());
+            if (self.gu_q) |gq| {
+                const x2 = flat.convert(.f16).reshape(.{ T, 1, H }).broadcastTo(.init(.{ T, k, H }, .f16)).reshape(.{ Tk, H });
+                break :blk affine.gemvIdx(2 * I, H, Tk, x2, idx, gq, self.gu_sc.?, self.gu_mn.?).reshape(.{ Tk, 1, 2 * I }).convert(x.dtype());
+            }
             break :blk bmmNd(xe, gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant());
         } else bmmNd(xe, gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant()); // [Tk,1,2I]
         const act = g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
         const eo = if (useMoeInt()) blk: {
-            if (self.dn_q) |dq| break :blk affine.batched5Idx(1, H, I, Tk, act.convert(.f16), idx, dq, self.dn_sc.?, self.dn_mn.?).convert(x.dtype());
+            if (self.dn_q) |dq| {
+                const a2 = act.reshape(.{ Tk, I }).convert(.f16);
+                break :blk affine.gemv5Idx(H, I, Tk, a2, idx, dq, self.dn_sc.?, self.dn_mn.?).reshape(.{ Tk, 1, H }).convert(x.dtype());
+            }
             break :blk bmmNd(act, gatherExpert(self.down, idx, E, I, H).dequant());
         } else bmmNd(act, gatherExpert(self.down, idx, E, I, H).dequant()); // [Tk,1,H]
         const routed = eo.mul(w.reshape(.{ Tk, 1, 1 })).reshape(.{ T, k, H }).sumAxis(1).reshape(.{ T, H });

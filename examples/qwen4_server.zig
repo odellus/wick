@@ -847,11 +847,18 @@ pub const Engine = struct {
         var dh_prev = self.dh_prev.?;
         self.dh_prev = null;
         var cand = self.cand;
+        const prof = std.c.getenv("WICK_PROF") != null;
+        var prof_draft: i64 = 0;
+        var prof_verify: i64 = 0;
+        var prof_ple: i64 = 0;
+        var prof_commit: i64 = 0;
+        var prof_iters: u32 = 0;
         while (ngen < max_tokens) {
             if (cand == IM_END or sink.stopped()) break;
             const p = self.pos_val;
             if (p + 2 > MAXLEN) break;
             // 1) MTP draft of token p+1.
+            const tp0 = std.Io.Timestamp.now(self.io, .awake);
             var mib = try idsBuf(self.io, self.platform, cand);
             var memb: zml.Buffer = undefined;
             self.errun.run(self.io, .{ self.wbufs.embed, mib }, .{&memb}, .{ .wait = true });
@@ -871,7 +878,9 @@ pub const Engine = struct {
             deinitFull(&self.mst);
             self.mst = mst_out;
             dh_prev.deinit();
+            prof_draft += @intCast(tp0.untilNow(self.io, .awake).toNanoseconds());
             // 2) T=2 verify of [cand, d1] at positions p, p+1.
+            const tp1 = std.Io.Timestamp.now(self.io, .awake);
             const ids2d = [2]i32{ cand, d1 };
             var ib2 = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{2}, .i32), std.mem.asBytes(&ids2d)));
             var dh2: zml.Buffer = undefined;
@@ -887,7 +896,9 @@ pub const Engine = struct {
             self.rarun.run(self.io, .{pb_b}, .{ &cb, &sb }, .{ .wait = false });
             try self.hist.append(self.alloc, cand);
             try self.hist.append(self.alloc, d1);
+            const tpp = std.Io.Timestamp.now(self.io, .awake);
             const emb_bytes = try gguf.pleEmbed(self.alloc, self.io, &self.files, self.loaded.ple_table.?, self.loaded.ple_meta.?, self.hist.items, @intCast(p), @intCast(p + 2), &self.ple_cache);
+            prof_ple += @intCast(tpp.untilNow(self.io, .awake).toNanoseconds());
             defer self.alloc.free(emb_bytes);
             var demb2 = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{ 1, 2, self.cfg.hidden_size }, .f16), emb_bytes));
             var ple1: BPle = undefined;
@@ -924,6 +935,8 @@ pub const Engine = struct {
             const y2 = argmaxSlice(sl2.bytes[self.row_bytes .. 2 * self.row_bytes]);
             sl2.free(self.alloc);
             dlog2.deinit();
+            prof_verify += @intCast(tp1.untilNow(self.io, .awake).toNanoseconds());
+            const tp2 = std.Io.Timestamp.now(self.io, .awake);
             var row0: zml.Buffer = undefined;
             self.r0run.run(self.io, .{dh2}, .{&row0}, .{ .wait = true });
             const ok = y1 == d1;
@@ -972,6 +985,18 @@ pub const Engine = struct {
                 self.ple_conv_b = ple1.conv;
                 ple2.conv.deinit();
                 _ = self.hist.pop();
+            }
+            prof_commit += @intCast(tp2.untilNow(self.io, .awake).toNanoseconds());
+            prof_iters += 1;
+            if (prof and prof_iters % 32 == 0) {
+                const n: f64 = @floatFromInt(prof_iters);
+                log.info("PROF {d} iters: draft {d:.2} ms, verify {d:.2} ms (ple {d:.2}), commit {d:.2} ms", .{
+                    prof_iters,
+                    @as(f64, @floatFromInt(prof_draft)) / 1e6 / n,
+                    @as(f64, @floatFromInt(prof_verify)) / 1e6 / n,
+                    @as(f64, @floatFromInt(prof_ple)) / 1e6 / n,
+                    @as(f64, @floatFromInt(prof_commit)) / 1e6 / n,
+                });
             }
             dh2.deinit(); ca.deinit(); sa.deinit(); cb.deinit(); sb.deinit(); pa_b.deinit(); pb_b.deinit();
             if (ok and d1 == IM_END) break;
@@ -1345,6 +1370,10 @@ pub fn main(init: std.process.Init) !void {
     const alloc = init.gpa;
     const io = init.io;
     _ = &zml.bazel.runfiles;
+    // WICK_PTRACE=1: allow rocprofv3 --attach under yama ptrace_scope=1.
+    if (init.environ_map.get("WICK_PTRACE") != null) {
+        _ = std.os.linux.prctl(0x59616d61, std.math.maxInt(usize), 0, 0, 0); // PR_SET_PTRACER_ANY
+    }
     const platform = try zml.Platform.auto(alloc, io, .{});
     defer platform.deinit(alloc, io);
     log.info("platform target = {s}", .{@tagName(platform.target)});
