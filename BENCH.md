@@ -1164,3 +1164,54 @@ i8wmma.gateUp (close the ~1.2x affine gap — affine now leads i8wmma on
 TTFT), decode-path quantized experts, dense affine gemm integration (11.4),
 >=600 tok/s prefill decision (11.6).
 
+## 28. Sprint 12.1 — coalesced weight LDS staging in the fly integer-WMMA Q4_K kernel
+
+The structural gap in `i8wmma.gateUp` was `weightFrag`: each lane loaded its
+weight nibbles **per-lane from global**, strided by channel (plane-split 4B
+dword + `shuffleXor(16)` join). Replaced with **cooperative coalesced staging**:
+per 256-K block all 128 threads load the 128-channel x 128B packed-weight tile
+from global with consecutive threads on consecutive 16B (along K within a
+channel row), store transposed to LDS `[g][ks][chan][8B]`, then each lane reads
+its WMMA A-fragment conflict-free (lanes 0..15 consecutive channels -> 32
+distinct banks; lanes 16..31 broadcast). No cross-lane shuffle for weights.
+
+**Bank-conflict fix:** the naive `[g][ks][chan(128)]` layout has group stride
+512 dwords = 0 mod 32 -> 8-way store conflict (8 threads, same channel, different
+groups alias). Padding the channel dim to **129** breaks the aliasing.
+
+**Measured (examples/q4k_moe_fly, E256/M16/I512/K2048, gfx1151, ratios vs
+affine-f16 in the same process; GPU clock idles 609MHz so ratios are the honest
+metric, absolute ms drifts):**
+
+| variant | fly/affine | fused/affine | rel_RMS vs Q8 | spills |
+|---|---|---|---|---|
+| baseline per-lane global weightFrag | 0.75x | 0.89x | 2.1e-4 | 0 |
+| **LDS staging, chan pad 129 (KEPT)** | **0.87x** | **0.93x** | **2.1e-4** | **0** |
+| LDS + scale/min staged to LDS | 0.80x | 0.86x | 2.1e-4 | 0 |
+| LDS chunked 4-group (occupancy 2->4/CU) | 0.63x | 0.65x | 2.1e-4 | 0 |
+| LDS + scale vector preload | 0.72x | 0.75x | 2.1e-4 | 0 |
+| LDS + `setFastMath(true)` | 0.66x | 0.73x | 2.1e-4 | 0 |
+
+`scratch_memory_size = 0` in the XLA dump confirms **0 VGPR spills**. Correctness
+unchanged throughout (close_frac 1.0, rel_RMS 2.1e-4 < 1e-3).
+
+**Finding (honest):** coalesced LDS staging lifts the fly Q4_K affine kernel
+0.75x -> 0.87x (fused 0.93x) — parity-class with affine-f16, NOT a compute beat
+at M=16. The **affine min-correction is the wall**: 32 cross-lane shuffles +
+~112 f32 ops per group (sc/mn for gate+up applied to 8 acc elements each) vs 32
+WMMA. The f16-dequant path fuses scale/min into the MMA operand load and avoids
+this. Occupancy chunking, scale-LDS, scale-preload and fastmath all REGRESS
+(extra barriers / register pressure). The inkspren **HIP** reference (BENCH §25)
+hits 1.56x with `-ffp-contract=fast` + a tighter schedule — fly-MLIR codegen does
+not match that schedule; the gap is codegen, not algorithm.
+
+**Consequence for the sprint:** the integer compute BEAT lives in the
+**symmetric Q8_0** path (dense attn/ssm/shared/hc, 37% of prefill per the Metal
+profile): no min, no qsum -> correction is just `dx*sc*idot` (~4x cheaper), and
+weights stay packed i8 (1 B/wt) + f16 scale. The Q4_K affine gate_up integer
+kernel is kept for **packed residency** (0.625 B/wt vs 2 B/wt f16 = 3.2x less
+weight memory, the 72GB->~22GB lever) and decode bandwidth, where it is
+bandwidth-bound and wins. 12.1 reusable staging infrastructure lands here;
+the symmetric GEMM + beat follows in 12.3.
+
+
