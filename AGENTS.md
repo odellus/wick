@@ -1,0 +1,60 @@
+# AGENTS.md — Wick durable instructions
+
+## Mission
+Wick: JAX-style differentiable programming in Zig on ZML; end-to-end Qwen4-35B-A3B
+inference on ROCm gfx1151 (remote coast-after-3, thomas-wood@192.168.1.175, repo
+~/src/wick). Targets: prefill >=600 tok/s, decode >=40 tok/s. Work autonomously via
+plan-todo loop (TODO.md / PLAN.md); verify numerically (GREEDY32 bit-exact, France
+16/16, diverse <0.5); keep DESIGN/BENCH/TODO/PLAN living; commit each unit with
+trailer `Session-Id: <your session id>`; keep origin==local==remote.
+
+## HARD RULE: never declare blocked — consult Astra first
+When stuck (persistent build error, failing quality gate, kernel-design uncertainty,
+"this is hard" feeling): BEFORE ever calling goal_blocked or saying "I can't", send a
+message to **openai/gpt-6.3-astra via OpenRouter** and act on its answer. Declaring
+blocked because kernels need writing is itself the failure. WRITE THE KERNELS.
+
+### Astra consultation protocol (execute kernel, persistent)
+```python
+from crow_cli.config import Config
+import openai
+cfg = Config.load()
+provider = cfg.llm.providers['openrouter']
+client = openai.OpenAI(api_key=provider.api_key, base_url=provider.base_url)
+model = "openai/gpt-6.3-astra"
+
+# Build the conversation: project layout + ACTUAL file contents + concrete questions.
+messages = [{"role":"user","content": layout + files + questions}]
+resp = client.chat.completions.create(model=model, messages=messages, max_tokens=16000)
+answer = resp.choices[0].message.content
+# IMPORTANT: save full reply to a file; tool stdout elides long prints.
+open('/home/thomas/.cache/astra_reply_1.md','w').write(answer)
+print(answer[:6000])   # then print further slices, or fs.read the file
+# Multi-turn: messages.append({"role":"assistant","content":answer});
+#             messages.append({"role":"user","content":followup}); re-create.
+```
+- **max_tokens=16000** (long answers; 8000 truncated). Also persist to file and read
+  in slices — the execute tool elides >~10k chars of stdout.
+- Give it: project layout summary, the real source files (remote via rfile), measured
+  numbers, DSL/API constraints, and numbered concrete questions. It reviews kernels
+  well (caught a real decay-ordering bug in gdnRec, 2026-12).
+- Append messages for follow-ups; keep the conversation in kernel vars across cells.
+
+## Compaction rule
+When this session compacts, the handoff summary MUST point to this file
+(./AGENTS.md) for the Astra protocol and hard rules. Read it before continuing.
+
+## Environment quick reference
+- Remote helpers: `exec(open('/home/thomas/.cache/wick_remote_helpers.py').read())`
+  then `R='/home/thomas-wood/src/wick'`. rproc/rstart/redit/rwrite/rfile. Kernel
+  resets frequently — reload if rproc undefined.
+- Build: `cd zml && ./bazel.sh build @wick//:wick @wick//examples:<name>
+  --@zml//platforms:rocm=true`. Run: `export LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib;
+  export ZML_AUTOTUNE_CACHE_DIR=$HOME/.cache/zml_autotune;
+  ./bazel-bin/external/wick+/examples/<name>`.
+- Canonical gates: WICK_SELFTEST=1 WICK_I8WMMA=1 WICK_I8DENSE=1 WICK_FLASH=1
+  (+WICK_FUSED=1 gdnProj, +WICK_FUSED2=1 gdnRec). Selftest ~10min. Warmed decode
+  bench: /tmp/wick_decode_bench.sh (server WICK_PORT=8000).
+- fly DSL: src/i8wmma.zig is the template; src/fused.zig the hand-fused kernels.
+  fly atomics are monotonic-only (no fence/acq_rel) — cross-CTA producer/consumer
+  spins are UNSAFE; use dependent kernel launches.
