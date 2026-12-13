@@ -1369,3 +1369,36 @@ different informational reference). TTFT 256 chunked 869 ms (3.4 ms/tok);
 T=1 56.5 ms/tok = 16.7x. Decode 16.86 tok/s (clock-ramp variance band).
 Confirms i8dense+flash interaction is clean: f32 activations into the flash
 kernel's .to(.f16) path reproduce GREEDY32 exactly. All three levers compose.
+
+## 32. Sprint 12.5 — whole-step decode capture (correct; perf investigation)
+
+**Infrastructure landed (gated WICK_WHOLESTEP=1, default off):**
+- `Model.VerifyAll2(cfg, ple_at)`: ALL 40 layers + PLE + head + the two MTP
+  h_prev rows in ONE exe. Per-layer weights are separate inputs (~1100 buffers);
+  recurrent/KV state threaded through the trace; returns logits[2,V], row0/row1,
+  and both rollback snapshots st1/st2. `DraftAll`/`CatchAll` fold embed+RoPE into
+  the MTP draft/catch. `specGenerateWS` = 3 launches/iteration vs ~50.
+- **Heap-stable Engine + runners (robustness fix, all paths):** init now
+  heap-allocates the Engine (`!*Engine`) and creates every runner pointing at the
+  Engine's own exe fields. Previously runners pointed at init-local exe copies
+  (dangling); the huge whole-step compile reused those stack slots and corrupted
+  num_partitions (0xAAAAAAAA) in the per-layer/prefill runners. Heap storage
+  eliminates the whole bug class. Also fixed: union output arrays (st1s/st2s)
+  must have their tags initialized before results.fill (it reads the tag to pick
+  the payload); a fn argument tensor id may appear only once (pos_a/pos_b need
+  distinct specs).
+
+**Correctness: FULL selftest GREEN** — GREEDY32 bit-exact, France chunked==T1
+bit-exact (300-tok prompt), diverse passed. The fused verify reproduces the
+per-layer math exactly.
+
+**HONEST PERF: decode 11.64 tok/s vs 22.59 baseline (~0.5x — SLOWER).** TTFT 967ms
+(~baseline). The per-layer path already hides host launch overhead behind GPU
+execution via async chaining (wait=false), so collapsing launches does not help;
+the single giant exe is slower per iteration (fresh 2x85MB state alloc per call
+without donation + constrained cross-layer fusion). Whole-step capture is NOT
+the decode lever for Wick as-is. Next: donation (reuseBuffer st2<-st) to remove
+the alloc, and XLA-dump profiling of the giant exe vs per-layer kernel counts;
+if still slower, the real decode bottleneck is GPU compute (MoE expert
+gather/dequant + M=2 gemms) -> 12.2/12.6 integer MoE + dispatch reuse.
+
