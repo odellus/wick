@@ -140,12 +140,14 @@ pub const Engine = struct {
     h2exe: zml.Exe, r0exe: zml.Exe, r1exe: zml.Exe, cexe: zml.Exe,
     pce_exe: zml.Exe, pcg_exe: zml.Exe, pcq_exe: zml.Exe, pcp_exe: zml.Exe, pcra_exe: zml.Exe,
     pcl_exe: zml.Exe, mce_exe: zml.Exe, mc_exe: zml.Exe, mcra_exe: zml.Exe,
-    // Affine grouped-prefill variants (11.9): compiled with a Q4_K-affine
-    // layer spec; selected per layer when gu_q is set (blk.8+). Null when
-    // WICK_AFFINE is off. Decode exes keep the null-gu signature; decodeBufs
-    // strips affine leaves from the weight tree at those call sites.
+    // Affine grouped-prefill variants (11.9/11.12), selected per layer by
+    // (gu_q, dn_q): pcg/pcq = (null,set) blk.0-7; pcga/pcqa = (set,set)
+    // blk.8-31; pcgb/pcqb = (null,null) blk.32-39 (Q5_K gate/up, Q6_K down).
+    // Null when the combo is absent. Decode exes strip gu_*/dn_*.
     pcga_exe: ?zml.Exe, pcqa_exe: ?zml.Exe,
+    pcgb_exe: ?zml.Exe, pcqb_exe: ?zml.Exe,
     pcga_run: ?zml.Exe.Runner, pcqa_run: ?zml.Exe.Runner,
+    pcgb_run: ?zml.Exe.Runner, pcqb_run: ?zml.Exe.Runner,
     pce_run: zml.Exe.Runner, pcg_run: zml.Exe.Runner, pcq_run: zml.Exe.Runner, pcp_run: zml.Exe.Runner,
     pcra_run: zml.Exe.Runner, pcl_run: zml.Exe.Runner,
     mce_run: zml.Exe.Runner, mc_run: zml.Exe.Runner, mcra_run: zml.Exe.Runner,
@@ -218,9 +220,9 @@ pub const Engine = struct {
         errdefer e1exe.deinit();
         var raexe = try wick.jit(q4.Model.RopeAtF(cfg).f).compile(alloc, io, platform, .{pos_ra}, .{});
         errdefer raexe.deinit();
-        var gsexe = try wick.jit(q4.Model.GdnStep(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[0]), hyper1_g, wick.lower(st_spec.layers[0].linear) }, .{});
+        var gsexe = try wick.jit(q4.Model.GdnStep(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[0])), hyper1_g, wick.lower(st_spec.layers[0].linear) }, .{});
         errdefer gsexe.deinit();
-        var qsexe = try wick.jit(q4.Model.QsaStep(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[3]), hyper1_q, wick.lower(st_spec.layers[3].full), cos1, sin1, pos_q }, .{});
+        var qsexe = try wick.jit(q4.Model.QsaStep(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[3])), hyper1_q, wick.lower(st_spec.layers[3].full), cos1, sin1, pos_q }, .{});
         errdefer qsexe.deinit();
         var h1exe = try wick.jit(q4.Model.HeadF(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.final_mix), wick.lower(loaded.spec.lm_head), hyper1_h }, .{});
         errdefer h1exe.deinit();
@@ -251,9 +253,9 @@ pub const Engine = struct {
         const cpos_spec: zml.Tensor = .init(.{}, .i32);
         var e2exe = try wick.jit(q4.Model.EmbedF(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.embed), ids2 }, .{});
         errdefer e2exe.deinit();
-        var g2exe = try wick.jit(q4.Model.GdnStep2(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[0]), hyper2_g, wick.lower(st_spec.layers[0].linear) }, .{});
+        var g2exe = try wick.jit(q4.Model.GdnStep2(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[0])), hyper2_g, wick.lower(st_spec.layers[0].linear) }, .{});
         errdefer g2exe.deinit();
-        var q2exe = try wick.jit(q4.Model.QsaStep2(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[3]), hyper2_q, wick.lower(st_spec.layers[3].full), cos2a, sin2a, cos2b, sin2b, pos2_spec }, .{});
+        var q2exe = try wick.jit(q4.Model.QsaStep2(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[3])), hyper2_q, wick.lower(st_spec.layers[3].full), cos2a, sin2a, cos2b, sin2b, pos2_spec }, .{});
         errdefer q2exe.deinit();
         var p2exe = try wick.jit(q4.Model.PleStep2(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.ple.?), ple_emb2, hyper2_p, wick.lower(ple_st_spec) }, .{});
         errdefer p2exe.deinit();
@@ -301,11 +303,23 @@ pub const Engine = struct {
         // are the first Q4_K-affine layers of each type.
         var pcga_exe: ?zml.Exe = null;
         var pcqa_exe: ?zml.Exe = null;
+        var pcgb_exe: ?zml.Exe = null;
+        var pcqb_exe: ?zml.Exe = null;
         if (loaded.spec.layers[8].moe.gu_q != null) {
             pcga_exe = try wick.jit(q4.Model.GdnPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[8]), hyperC, wick.lower(st_spec.layers[0].linear) }, .{});
             errdefer if (pcga_exe) |*e| e.deinit();
             pcqa_exe = try wick.jit(q4.Model.QsaPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[11]), hyperC, wick.lower(st_spec.layers[3].full), cosC, sinC, posC_spec }, .{});
             errdefer if (pcqa_exe) |*e| e.deinit();
+        }
+        // (gu-null, dn-null) variant: blk.32-39 have Q5_K gate/up (not packed)
+        // and Q6_K down (not affine). Only needed when affine is on (blk.0-7
+        // are gu-null dn-set, so pcg/pcq carry dn there); in default mode pcg
+        // already has the null/null signature and this is skipped.
+        if (loaded.spec.layers[0].moe.dn_q != null and loaded.spec.layers[32].moe.dn_q == null) {
+            pcgb_exe = try wick.jit(q4.Model.GdnPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[32]), hyperC, wick.lower(st_spec.layers[0].linear) }, .{});
+            errdefer if (pcgb_exe) |*e| e.deinit();
+            pcqb_exe = try wick.jit(q4.Model.QsaPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[35]), hyperC, wick.lower(st_spec.layers[3].full), cosC, sinC, posC_spec }, .{});
+            errdefer if (pcqb_exe) |*e| e.deinit();
         }
         log.info("compiled decode + T=2 spec + C={d} grouped prefill + catch-up executables", .{PREFILL_C});
 
@@ -322,8 +336,11 @@ pub const Engine = struct {
             .pce_exe = pce_exe, .pcg_exe = pcg_exe, .pcq_exe = pcq_exe, .pcp_exe = pcp_exe,
             .pcra_exe = pcra_exe, .pcl_exe = pcl_exe, .mce_exe = mce_exe, .mc_exe = mc_exe, .mcra_exe = mcra_exe,
             .pcga_exe = pcga_exe, .pcqa_exe = pcqa_exe,
+            .pcgb_exe = pcgb_exe, .pcqb_exe = pcqb_exe,
             .pcga_run = if (pcga_exe) |e| try e.runner(alloc) else null,
             .pcqa_run = if (pcqa_exe) |e| try e.runner(alloc) else null,
+            .pcgb_run = if (pcgb_exe) |e| try e.runner(alloc) else null,
+            .pcqb_run = if (pcqb_exe) |e| try e.runner(alloc) else null,
             .e1run = try e1exe.runner(alloc), .rarun = try raexe.runner(alloc),
             .gsrun = try gsexe.runner(alloc), .qsrun = try qsexe.runner(alloc),
             .h1run = try h1exe.runner(alloc), .p1run = try p1exe.runner(alloc),
@@ -378,6 +395,10 @@ pub const Engine = struct {
         if (self.pcqa_run) |*r| r.deinit(self.alloc);
         if (self.pcga_exe) |*e| e.deinit();
         if (self.pcqa_exe) |*e| e.deinit();
+        if (self.pcgb_run) |*r| r.deinit(self.alloc);
+        if (self.pcqb_run) |*r| r.deinit(self.alloc);
+        if (self.pcgb_exe) |*e| e.deinit();
+        if (self.pcqb_exe) |*e| e.deinit();
         self.resid.deinit(self.alloc);
         deinitState(&self.st);
         self.ple_conv_b.deinit();
@@ -492,14 +513,29 @@ pub const Engine = struct {
         }
     }
 
-    /// Weight tree for decode exes (compiled with a null-gu spec): strip
-    /// affine leaves so the signature matches on Q4_K-affine layers. The
-    /// decode paths (step/step2) never read gu_* — only grouped does.
+    /// Decode exes use the f16 expert path only: null gu_* AND dn_* so the
+    /// signature is uniform across layers (down is Q5_K on blk.0-31/40 but
+    /// Q6_K on blk.32-39, so dn_* is non-uniform and must be stripped).
+    fn decodeSpec(l: q4.Layer) q4.Layer {
+        var t = l;
+        t.moe.gu_q = null;
+        t.moe.gu_sc = null;
+        t.moe.gu_mn = null;
+        t.moe.dn_q = null;
+        t.moe.dn_sc = null;
+        t.moe.dn_mn = null;
+        return t;
+    }
+
+    /// Weight tree for decode exes: strip gu_*/dn_* to match decodeSpec.
     fn decodeBufs(self: *Engine, i: usize) gguf.BufTree(q4.Layer) {
         var t = self.wbufs.layers[i];
         t.moe.gu_q = null;
         t.moe.gu_sc = null;
         t.moe.gu_mn = null;
+        t.moe.dn_q = null;
+        t.moe.dn_sc = null;
+        t.moe.dn_mn = null;
         return t;
     }
 
@@ -532,16 +568,17 @@ pub const Engine = struct {
                 self.ple_conv_b = ple_st_out.conv;
             }
             var dout: zml.Buffer = undefined;
-            const aff = self.wbufs.layers[i].moe.gu_q != null;
+            const gu = self.wbufs.layers[i].moe.gu_q != null;
+            const dn = self.wbufs.layers[i].moe.dn_q != null;
             if (self.cfg.isFullAttention(i)) {
                 var out_full: BFull = undefined;
-                var run = if (aff) self.pcqa_run.? else self.pcq_run;
+                var run = if (gu and dn) self.pcqa_run.? else if (dn) self.pcq_run else (self.pcqb_run orelse self.pcq_run);
                 run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].full, dcos, dsin, pos_b }, .{ &dout, &out_full }, .{ .wait = last_layer });
                 deinitFull(&self.st.layers[i].full);
                 self.st.layers[i].full = out_full;
             } else {
                 var out_lin: BLinear = undefined;
-                var run = if (aff) self.pcga_run.? else self.pcg_run;
+                var run = if (gu and dn) self.pcga_run.? else if (dn) self.pcg_run else (self.pcgb_run orelse self.pcg_run);
                 run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].linear }, .{ &dout, &out_lin }, .{ .wait = last_layer });
                 deinitLinear(&self.st.layers[i].linear);
                 self.st.layers[i].linear = out_lin;

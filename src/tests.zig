@@ -1732,3 +1732,38 @@ test "adam trains params with array/union/optional leaves (reflection)" {
     for (ov) |v| try std.testing.expect(@abs(v) < 0.1);
 }
 
+
+test "q5kAffine reconstructs Q5_K dequant (synthetic blocks)" {
+    const gguf = @import("gguf.zig");
+    const n = 512;
+    const raw = try alloc.alloc(u8, n / 256 * 176);
+    defer alloc.free(raw);
+    var prng: std.Random.DefaultPrng = .init(42);
+    const rnd = prng.random();
+    for (raw) |*b| b.* = rnd.int(u8);
+    for (0..n / 256) |b| {
+        const blk = raw[b * 176 ..][0..176];
+        std.mem.writeInt(u16, blk[0..2], @bitCast(@as(f16, 0.5)), .little);
+        std.mem.writeInt(u16, blk[2..4], @bitCast(@as(f16, 0.25)), .little);
+    }
+    const info: gguf.Info = .{ .name = "t", .dims = &.{n}, .dtype = .q5_K, .offset = 0 };
+    const ref = try alloc.alloc(f32, n);
+    defer alloc.free(ref);
+    gguf.dequantRange(info, raw, ref, 0, n);
+    const q = try alloc.alloc(u8, n);
+    defer alloc.free(q);
+    const sc = try alloc.alloc(f16, n / 32);
+    defer alloc.free(sc);
+    const mn = try alloc.alloc(f16, n / 32);
+    defer alloc.free(mn);
+    gguf.q5kAffine(raw, q, sc, mn);
+    var max_rel: f32 = 0;
+    for (0..n) |e| {
+        const w = @as(f32, @floatFromInt(q[e])) * @as(f32, @floatCast(sc[e / 32])) - @as(f32, @floatCast(mn[e / 32]));
+        const d = @abs(w - ref[e]);
+        const rel = d / @max(@abs(ref[e]), 1e-6);
+        max_rel = @max(max_rel, rel);
+    }
+    // f16 scale/min rounding only; codes exact.
+    try std.testing.expect(max_rel < 0.002);
+}

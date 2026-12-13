@@ -856,6 +856,12 @@ pub const MoE = struct {
     gu_q: ?Tensor = null,
     gu_sc: ?Tensor = null,
     gu_mn: ?Tensor = null,
+    // Affine-int5 packed down (11.12): Q5_K is natively affine 5-bit
+    // (w = d*q - min, q in [0,31]); byte codes [E,H,I] + f16 sc/mn [E,H,I/32].
+    // Null => f16 QW path (default, byte-identical).
+    dn_q: ?Tensor = null,
+    dn_sc: ?Tensor = null,
+    dn_mn: ?Tensor = null,
 
     pub fn forward(self: MoE, x: Tensor, cfg: Config) Tensor {
         const B = x.dim(0);
@@ -1006,7 +1012,11 @@ pub const MoE = struct {
         } else bmmNd(xpad2, self.gate_up.dequant()); // [E,cap,2I]
         // i8wmma fuse=true already applies silu(gate)*up -> [E,cap,I].
         const act = if (fused) gu else gu.slice1d(2, 0, I).silu().mul(gu.slice1d(2, I, I));
-        const eo = bmmNd(act, self.down.dequant()); // [E,cap,H]
+        const eo = if (self.dn_q) |dq| blk: {
+            const aa = if (act.dtype() != .f16) act.convert(.f16) else act;
+            const yd = affine.batched5(cap, H, I, E, aa, dq, self.dn_sc.?, self.dn_mn.?);
+            break :blk if (yd.dtype() != x.dtype()) yd.convert(x.dtype()) else yd;
+        } else bmmNd(act, self.down.dequant()); // [E,cap,H]
         // Combine: gather each assignment's result, weight, scatter-add per token.
         const yrows = eo.reshape(.{ E * cap, H }).gatherRows(flat_idx);
         const contrib = yrows.mul(sw.reshape(.{ A, 1 })).mul(vf);
