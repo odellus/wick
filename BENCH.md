@@ -1806,3 +1806,54 @@ Result: PREFILL_BENCH 256 534->527ms (479->486 tok/s), 510 1065->1049ms
 Session arc: 383 -> 486 tok/s (+27%). Toward 600: 527 -> 426ms (-19%) still
 needed; biggest remaining components are non-rec GDN layer work and the GDN
 recurrence (~90ms, occupancy-limited 32 CTAs/40 CUs).
+
+## 43. Sprint 12.10e-part2 — FUSED6 conv+q/k-norm, MOE_CAP 16, MoE accounting (6fcb2b0)
+
+**The accounting breakthrough (Astra #8).** PF_DISPATCH shows host dispatch
+78ms vs GPU drain ~400ms — prefill is GPU-bound, not launch-bound. The prior
+"MoE≈0" ablation was INVALID: `MoE.grouped` (the prefill path) did not honor
+WICK_NOMOE. Fixed: NOMOE 524->217.6ms at cap32 — **MoE = 307ms = 59% of the
+256-chunk**. Split ablations (NOMOE_GU/DN/SH) then hit the **DCE trap**:
+zeroing `eo` (NOMOE_DN) makes `act` dead, which makes `gu` (gateUp) dead too,
+so the 226ms "down" delta included gateUp. Corrected split at cap16 (471ms):
+
+| component | ms | note |
+|---|---|---|
+| gateUp + quantize | 160 | 63% of MoE — THE TARGET, i8 WMMA ~8.6 TOPS |
+| down + convert | 66 | batched5 f16 Triton dot, ~10.4 TOPS (already efficient) |
+| routing + combine + shared | 28 | |
+| GDN rec | 54 | |
+| z proj | 27 | |
+| HC | 20 | |
+| conv | 3 | after FUSED6 |
+| rest | ~113 | |
+
+MoE weight floor ~100ms (20GB/chunk @ ~200GB/s effective); roofline 9.6-12.3
+TOPS at cap16. **Only 44ms needed: 471 -> 426.67ms = 600 tok/s.**
+
+**FUSED6** `convQKNormPrefill(K,NK,NV,D,T,eps,win,cw)` (fused.zig): one CTA
+per (token,head), D=128 threads=channels; sequential K-tap conv+silu; q/k
+heads LDS square-sum tree (strides 64..1) + rsqrt(sum+eps) l2norm; v heads
+silu only. Returns qk[T,2NK,D]+v[T,NV,D]; host slices qh/kh. Wired in
+prefillN behind WICK_FUSED6 (B=1,N=256,K=4,nk16/nv32,dk=dv=128). ~3ms win —
+XLA had already fused most of the conv chain.
+
+**MOE_CAP 32->16**: grouped computes E*cap rows regardless of load; halving
+cap saved 53ms. Gates green but diverse Δ0.477 is BORDERLINE (<0.5) — any
+further arithmetic change risks the gate; layout-only changes are safe.
+
+**down5 tried and reverted**: i8 WMMA Q5 down was speed-NEUTRAL (down already
+10.4 TOPS) and its i8 rounding failed diverse (Δ0.758). Kernel removed.
+
+**Result: PREFILL_BENCH 256 471ms = 544 tok/s, 510 935ms = 545 tok/s. TTFT
+473ms. Gates: GREEDY32 bit-exact, affine 16/16, diverse Δ0.477<0.5.**
+Session arc 383 -> 544 tok/s (+42%).
+
+**Next (Astra #8 plan, 13.x):** gateUp is 160ms of the 471. (13.2) prepack
+gu_sc/gu_mn metadata to packed f16x2(scale,min) in native WMMA fragment
+layout — eliminates 256 shuffles + 32 strided f16 loads per 8-group iter,
+values EXACT (no gate drift). (13.3) prepack Q4 weights to fragment layout,
+drop 16.5KB LDS staging (cap16 has no weight reuse), K-separated nibbles
+(q0|q8<<4). GU_UNROLL=4 occupancy experiment first. Alternative exact lever:
+per-expert loads[E] early-exit (skip all-pad 2nd 16-tok tile at cap32).
+
