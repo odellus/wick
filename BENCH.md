@@ -1532,5 +1532,87 @@ atomics + a system fence, then re-verifying the gfx1151 memory model AND
 GREEDY32 bit-exactness — for a ~2-7ms ceiling that still leaves decode far
 below 40 tok/s. Both remaining levers are open-ended kernel-engineering
 projects; the bounded sprint levers are exhausted and documented above.
+**SUPERSEDED by Sprint 12.8 (§36): the megakernel is being written, not blocked.**
+
+## §36 Sprint 12.8 — hand-fused decoder-layer megakernel + native Q8_0 (IN PROGRESS)
+
+User directive: "you must write hand-fused decoder-layer megakernel", "STOP
+DEQUANTING… implement q4… abandon f16." The §35 "blocker" framing is rejected:
+fly's monotonic-only atomics rule out cross-CTA producer/consumer spins, but the
+megakernel is built as a set of dependent fused launches (no grid sync needed),
+each collapsing many XLA dispatches into ONE fly kernel with the SAME f32 math.
+
+**Native quantization (lossless, no dequant, no requant):** the GGUF stores
+mix_up (hc_*_up [256,8192]), ssm b/a (ssm_beta_alpha [2048,64]), and inject_w
+(hc_*_down_inject rows 256..260) as **Q8_0 (type=8)**. The 12.3 loader left them
+f16-dequantized behind guards (`in>=512`, `rows%64==0`). 12.8 relaxes the guards
+and packs them natively (i8 codes + f16 group-of-32 scales, straight from the
+GGUF blocks — bit-identical storage, zero quantization error):
+- mix_up: K=256 now native (gemvSym decode KSPLIT=1 / gemmSym prefill). Was f16.
+- ssm b/a (N=32), inject_w (N=4): new `i8wmma.gemvSymSmall` — single-CTA 128-thread
+  exact-dequant GEMV (N channels x 128/N K-splits, LDS left-fold). decode M=1
+  native; prefill/MTP dequantizes the tiny weight to f16 (negligible).
+- inject_w field ?Tensor -> ?QW; loader t2partTQW packs it.
+
+**Fused fly kernels (src/fused.zig), each ONE launch replacing many dispatches:**
+- `gdnProj` (WICK_FUSED=1): concat Q8_0 in_proj_qkv+in_proj_z codes, exact f32
+  dequant dot (KSPLIT=1 ⇒ bit-identical to gemvSym), fused depthwise-conv(K4)+SiLU
+  epilogue + new_conv state. Replaces ~8 dispatches/GDN-layer. **GATES GREEN:
+  GREEDY32 bit-exact, France 16/16, diverse<0.5, TTFT 826ms.**
+- `gdnRec` (WICK_FUSED2=1): delta-rule recurrence (decay→kv_mem→delta→S update→
+  ot) + gated RMSNorm, one CTA/head (grid 32, 128 threads=dv cols), q/k in LDS,
+  sequential dk + LDS-tree RMS. Replaces ~14 dispatches/GDN-layer. **GATES GREEN:
+  GREEDY32 bit-exact** (reordered f32 reductions preserve greedy equivalence —
+  the recurrence is non-expansive, fresh rounding ~1e-7). Caught+fixed a real
+  decay-ordering bug via Astra review (kv_mem must use DECAYED S).
+- `hcNorm`/`hcMix` (WICK_FUSED3=1): hyper-connection group-RMSNorm (4 CTAs) and
+  sigmoid(mix_up)*normed branch-sum (64 feature-tile CTAs). 80x/token leverage.
+- `hcDown` (WICK_FUSED4=1): mix_down virtual split-K-in-CTA (32 CTAs, 8ch x 16
+  splits, gemvSym-identical partials) + LDS left-fold + scale(1/4) + SiLU.
+
+**Method:** Astra (openai/gpt-6.3-astra via OpenRouter, max_tokens=16000) reviews
+each kernel before/after wiring (AGENTS.md protocol). It caught the gdnRec decay
+bug and gave the mix_down packed-staging index math. Quality gates bisect per
+kernel via independent env flags. Decode is dispatch-bound (~1400 kernels/verify
+@ ~47us); each fused launch removes dispatches without changing the math.
+
+**Status (VERIFIED GREEN, committed cded747):** full canonical selftest with all
+four fused flags + I8WMMA/I8DENSE/FLASH: GREEDY32 bit-exact (16.81 tok/s selftest
+stream), France/affine 16/16, diverse top-logit 15.7891 vs f16-grouped ref 15.7109
+(Δ0.078<0.5), TTFT-256 chunked 837ms (~306 tok/s), clean exit. The fly
+pointer-offset bug class (`.add(x)` on a pointer = coerceArith panic, must be
+`.addOffset(x)`) was scrubbed across hcDown/hcMix/gemvSymSmall (AGENTS.md trap).
+Targets (prefill>=600, decode>=40) NOT yet met — megakernel extension ongoing.
+
+## 37. Sprint 12.9 — PREFILL priority: inkspren gfx1151 kernel port
+
+User pivot: PREFILL speed is the priority (>=600 tok/s; Wick ~306). User pointed
+to **inkspren** (remote `~/src/inkspren`, built gfx1151) — its prefill kernels are
+the reference. inkspren hits **3574-3904 tok/s prefill on gfx1201** (9070 XT,
+640GB/s; docs/rocm-optimization-notes.md); llama.cpp-qwen4 (same box/model) hits
+749-967 tok/s with `-ub 2048`.
+
+**Key finding — dense GEMM token tiling.** inkspren `k_mv_q8_wmma`
+(crates/inkspren-gpu/src/kernels/q8_wmma.hip) tiles **64 channels x 64 tokens per
+128-thread CTA** (NT=4 token tiles of 16), LDS-staged prequantized activations
+(36B/32-group, 9-dword bank-conflict-free padding) + raw Q8_0 int8 WMMA (zero
+weight dequant) + multi-segment single launch. Wick `gemmSym` tiles **64x16** —
+at PREFILL_C=256 (M=256) grid.y=16, so every dense GEMM re-reads its weights
+**16x** from global vs inkspren's **4x**. The §36 "bandwidth-bound" framing
+under-counted this re-read traffic.
+
+**Ported:** `i8wmma.gemmSymW` (WICK_GEMM_W=1, M>=64) — 64ch x 64tok CTAs, weights
+staged to LDS once per 8-group iter and reused across 4 token tiles (4x less
+global weight traffic). Per-element accumulation order identical to gemmSym ⇒
+bit-exact. LDS ~35KB (1 CTA/CU) vs inkspren's deliberate 9.2KB (12 waves/SIMD,
+Wave 2 note: 47KB→9.2KB was a big occupancy win) — refine if occupancy-bound.
+
+**inkspren recipe backlog (measured wins on their part):** counted expert dispatch
+(device counting sort, busy experts count>=8 → Q8 WMMA, sparse tails → vector);
+shared quantized activation buffer gate/up/down; multi-segment single launch;
+whole-step HIP graphs; INT8 WMMA attention S=K*Q^T; `#pragma unroll 1` outer K
+loop (icache); address_space(1) global ptrs (kill flat_load). Next: gemmW A/B
+TTFT, PREFILL_C 256→512, rocprofv3 prefill timeline to rank levers.
+
 
 

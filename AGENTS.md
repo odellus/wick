@@ -53,8 +53,17 @@ When this session compacts, the handoff summary MUST point to this file
   export ZML_AUTOTUNE_CACHE_DIR=$HOME/.cache/zml_autotune;
   ./bazel-bin/external/wick+/examples/<name>`.
 - Canonical gates: WICK_SELFTEST=1 WICK_I8WMMA=1 WICK_I8DENSE=1 WICK_FLASH=1
-  (+WICK_FUSED=1 gdnProj, +WICK_FUSED2=1 gdnRec). Selftest ~10min. Warmed decode
-  bench: /tmp/wick_decode_bench.sh (server WICK_PORT=8000).
+  (+WICK_FUSED=1 gdnProj, +WICK_FUSED2=1 gdnRec, +WICK_FUSED3=1 hcNorm/hcMix,
+  +WICK_FUSED4=1 hcDown). Selftest ~10min. Warmed decode bench:
+  /tmp/wick_decode_bench.sh (server WICK_PORT=8000).
 - fly DSL: src/i8wmma.zig is the template; src/fused.zig the hand-fused kernels.
   fly atomics are monotonic-only (no fence/acq_rel) — cross-CTA producer/consumer
   spins are UNSAFE; use dependent kernel launches.
+- **fly pointer trap (hit 4x): `Value.add(x)` is ARITHMETIC (coerceArith), NOT
+  pointer offset. On a pointer from `emitIter().addOffset(...)`, offset with
+  `.addOffset(x)` — `.add(x)` panics "unsupported scalar type !fly.ptr<...>".
+  Scrub with `grep -nE '\.add\(@as\(i64' src/*.zig` — every hit must be INSIDE
+  an addOffset arg (i64 index math), never `ptr.addOffset(B).add(s)`.**
+- PREFILL priority (user): inkspren @ remote ~/src/inkspren — q8_wmma.hip tiles
+  64ch x 64tok/CTA (NT=4) vs Wick gemmSym 64x16 (16x weight re-read at C=256).
+  Ported as i8wmma.gemmSymW (WICK_GEMM_W=1). See TODO/PLAN 12.9, BENCH §36.
