@@ -61,41 +61,45 @@ pub fn quantize(comptime E: i64, comptime M: i64, comptime K: i64, x: Tensor) st
 /// q[E,2I,K/2] i8 packed nibbles (low=even k), sc/mn[E,2I,K/32] f16.
 /// fuse=false: y[E,M,2I] f16 (gate rows 0..I, up rows I..2I), drop-in for affine.batched.
 /// fuse=true:  y[E,M,I] f16 = silu(gate)*up.
-const interleave32 = blk: {
-    var a: [32]i64 = undefined;
-    for (0..16) |i| { a[2 * i] = i; a[2 * i + 1] = 16 + i; }
-    break :blk a;
-};
-const split_lo = blk: { var a: [16]i64 = undefined; for (0..16) |i| a[i] = i; break :blk a; };
-const split_hi = blk: { var a: [16]i64 = undefined; for (0..16) |i| a[i] = 16 + i; break :blk a; };
 const interleave16 = blk: {
     var a: [16]i64 = undefined;
     for (0..8) |i| { a[2 * i] = i; a[2 * i + 1] = 8 + i; }
     break :blk a;
 };
-const concat8 = blk: { var a: [8]i64 = undefined; for (0..8) |i| a[i] = i; break :blk a; };
 const GU_UNROLL = 8;
-
-/// Combined gate+up accumulation, inkspren routed_q4 structure (BENCH §25):
-/// A = weights (M = channel), B = activations (N = token). Activations staged
-/// in LDS once per 256-K block by all 128 threads. Weight nibbles loaded as
-/// plane-split dwords (lanes 0-15 / 16-31 read complementary 4B halves, joined
-/// by ds_bpermute) and unpacked in the i8 domain. The affine correction needs
-/// only ONE dx/qsum per lane (its own token); per-row scales come from shuffles.
-fn accBoth(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, lds_xd: fly.Value, lds_xs: fly.Value, q_row_g: fly.Value, q_row_u: fly.Value, sc_row_g: fly.Value, sc_row_u: fly.Value, token_base: fly.Value, lane16: fly.Value, half: fly.Value, e: fly.Value, comptime M: i64, comptime G: i64) struct { gate: fly.Value, up: fly.Value } {
+/// Combined gate+up accumulation with COALESCED cooperative weight LDS staging
+/// (Sprint 12.1). Per 256-K block, all 128 threads cooperatively load the
+/// 128-channel x 128B packed-weight tile from global in a coalesced pattern
+/// (consecutive threads -> consecutive 16B along K within a channel row), then
+/// store it transposed to LDS [g][ks][chan][8B] so each lane's WMMA A-fragment
+/// read is conflict-free. No per-lane strided global loads, no ds_bpermute.
+/// A = weights (M = channel), B = activations (N = token). Affine correction:
+/// one dx/qsum per lane + per-row scales via shuffle.
+fn accBoth(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, lds_xd: fly.Value, lds_xs: fly.Value, lds_w: fly.Value, block_base: fly.Value, sc_row_g: fly.Value, sc_row_u: fly.Value, token_base: fly.Value, lane16: fly.Value, half: fly.Value, wave: fly.Value, e: fly.Value, comptime M: i64, comptime G: i64, comptime I: i64, comptime K: i64) struct { gate: fly.Value, up: fly.Value } {
     const fzero = b.constant(.f32, 0.0);
     const izero = b.constant(.i32, 0);
     const tid = b.threadId(.x).to(.i64);
     const st_gl = tid.divUnsigned(16);
     const st_tok = tid.remUnsigned(16);
-    const plane0 = half.cmp(.eq, 0);
+    const w_lc = tid.divUnsigned(8);
+    const w_g = tid.remUnsigned(8);
+    const N = 2 * I;
+    const KH = @divExact(K, 2);
     var loop = b.openFor(b.constant(.i64, 0), b.constant(.i64, G), b.constant(.i64, GU_UNROLL), .{ fzero.splat(8), fzero.splat(8) });
     {
         const g0 = loop.iv;
         var gate = loop.carried[0];
         var up = loop.carried[1];
-        // Stage: thread (gl, tok) loads group g0+gl of token token_base+tok.
-        // LDS xq layout [gl][ks][tok][16B] so inner 16B lane reads are contiguous.
+        inline for (0..8) |it| {
+            const lc = w_lc.add(it * 16);
+            const is_gate = lc.cmp(.lt, 64);
+            const c = is_gate.select(block_base.add(lc), block_base.add(I).add(lc).sub(64));
+            const qrow = e.mul(N).add(c).mul(KH);
+            const src = args.q.emitIter().addOffset(qrow.add(g0.add(w_g).mul(16)));
+            const dst_base = w_g.mul(2 * 129 * 8).add(lc.mul(8));
+            lds_w.emitIter().addOffset(dst_base).view(fly.L(8, 1)).store(src.view(fly.L(8, 1)).load());
+            lds_w.emitIter().addOffset(dst_base.add(129 * 8)).view(fly.L(8, 1)).store(src.addOffset(8).view(fly.L(8, 1)).load());
+        }
         {
             const row = e.mul(M).add(token_base).add(st_tok);
             const g = g0.add(st_gl);
@@ -108,6 +112,8 @@ fn accBoth(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, l
             lds_xs.emitIter().addOffset(st_gl.mul(16).add(st_tok)).ptrStore(args.xs.emitIter().addOffset(so).ptrLoad());
         }
         b.barrier();
+        const lc_g = wave.mul(16).add(lane16);
+        const lc_u = lc_g.add(64);
         inline for (0..GU_UNROLL) |u| {
             const g = g0.add(u);
             const dx = lds_xd.emitIter().addOffset(u * 16).addOffset(lane16).ptrLoad();
@@ -129,8 +135,8 @@ fn accBoth(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, l
             var ig = izero.splat(8);
             var iu = izero.splat(8);
             inline for (0..2) |ks| {
-                const a_g = weightFrag(args, q_row_g, g, ks, half, plane0);
-                const a_u = weightFrag(args, q_row_u, g, ks, half, plane0);
+                const a_g = weightFragLds(lds_w, u, ks, lc_g);
+                const a_u = weightFragLds(lds_w, u, ks, lc_u);
                 const b_frag = lds_xq.emitIter().addOffset((u * 2 + ks) * 256).addOffset(lane16.mul(16)).view(fly.L(16, 1)).load();
                 ig = b.mmaAtomCall(atom, a_g, b_frag, ig);
                 iu = b.mmaAtomCall(atom, a_u, b_frag, iu);
@@ -144,15 +150,12 @@ fn accBoth(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, l
     return .{ .gate = loop.results[0], .up = loop.results[1] };
 }
 
-/// One 16-code i8 weight fragment (A operand, K-step ks of group g) for this
-/// lane's channel. Plane-split dword load + ds_bpermute join + i8 nibble unpack.
-fn weightFrag(args: anytype, q_row: fly.Value, g: fly.Value, comptime ks: i64, half: fly.Value, plane0: fly.Value) fly.Value {
-    const off = q_row.add(g.mul(16)).add(ks * 8).add(half.mul(4));
-    const w = args.q.emitIter().addOffset(off).view(fly.L(4, 1)).load().bitCast(.i32).extract(0);
-    const o = w.shuffleXor(16, 32);
-    const lo = plane0.select(w, o).splat(1).bitCast(.i8);
-    const hi = plane0.select(o, w).splat(1).bitCast(.i8);
-    const bytes8 = lo.shuffleVector(hi, &concat8);
+/// One 16-code i8 weight fragment (A operand, K-step ks of group g) read from
+/// the transposed LDS tile [g][ks][chan][8B]. Conflict-free: lanes 0..15 read
+/// consecutive channels (8B stride -> 32 distinct banks); lanes 16..31 broadcast.
+fn weightFragLds(lds_w: fly.Value, comptime g: i64, comptime ks: i64, lc: fly.Value) fly.Value {
+    const off = (g * 2 + ks) * 129 * 8;
+    const bytes8 = lds_w.emitIter().addOffset(off).addOffset(lc.mul(8)).view(fly.L(8, 1)).load();
     return bytes8.bitAnd(15).shuffleVector(bytes8.shrU(4).bitAnd(15), &interleave16);
 }
 
@@ -176,23 +179,21 @@ pub fn gateUp(comptime E: i64, comptime M: i64, comptime I: i64, comptime K: i64
             const lane16 = lane.remUnsigned(16);
             const half = lane.divUnsigned(16);
             const e = b.blockId(.z).to(.i64);
-            const chan_base = b.blockId(.x).to(.i64).mul(64).add(wave.mul(16));
+            const block_base = b.blockId(.x).to(.i64).mul(64);
+            const chan_base = block_base.add(wave.mul(16));
             const chan = chan_base.add(lane16);
             const up_chan = chan.add(I);
             const token_base = b.blockId(.y).to(.i64).mul(16);
-            // Per-lane row bases (flat addressing over row-major tensors).
-            const q_row_g = e.mul(N).add(chan).mul(@divExact(K, 2));
-            const q_row_u = e.mul(N).add(up_chan).mul(@divExact(K, 2));
             const sc_row = e.mul(N).add(chan).mul(G);
             const sc_row_u = e.mul(N).add(up_chan).mul(G);
             const atom = b.mmaAtom(fly.MmaFlavor.gfx11_wmma_i8.atomType(b.ctx));
             const lds_xq = b.sharedArray(.i8, 8 * 2 * 16 * 16, 16);
             const lds_xd = b.sharedArray(.f32, 8 * 16, 16);
             const lds_xs = b.sharedArray(.i32, 8 * 16, 16);
-            const r2 = accBoth(b, args, atom, lds_xq, lds_xd, lds_xs, q_row_g, q_row_u, sc_row, sc_row_u, token_base, lane16, half, e, M, G);
+            const lds_w = b.sharedArray(.i8, 8 * 2 * 129 * 8, 16);
+            const r2 = accBoth(b, args, atom, lds_xq, lds_xd, lds_xs, lds_w, block_base, sc_row, sc_row_u, token_base, lane16, half, wave, e, M, G, I, K);
             const gate = r2.gate;
             const up = r2.up;
-            // acc[v] on lane l = channel chan_base + 2v + half, token token_base + l%16.
             inline for (0..8) |v| {
                 const tok = token_base.add(lane16);
                 const ch = chan_base.add(v * 2).add(half);
