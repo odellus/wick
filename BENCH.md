@@ -459,10 +459,11 @@ f16, amortized over any real generation.
 
 **Ceiling analysis.** Verify GPU drain ~50 ms is kernel-efficiency bound:
 bandwidth floor ~36 ms for the 9.2 GB/token T=2 traffic (~62% efficiency).
-Closing that gap requires better ZML ROCm kernels — out of scope for Wick
-(never reimplement kernels). Remaining host levers are marginal (draft mrun
-~6 ms single exe, catchup ~2 ms). ~24 tok/s is the honest ceiling on this
-stack, straddling the llama.cpp CPU tg32 target of 24.80.
+Closing that gap is Sprint 12 work (native integer quantized compute +
+fusion + whole-step capture), NOT a ceiling. The ~24 tok/s here was the
+f16-dequant / unfused-launch stack straddling llama.cpp CPU tg32 24.80;
+the Metal reference (same model) shows decode is launch/barrier-overhead
+bound, addressable by fusion + graph capture. Superseded by Phase 12.
 
 ## 12. Server TTFT: C=8 chunked prefill + async spec chaining (sprint 10.9)
 
@@ -549,16 +550,17 @@ PJRT/IO are thread-affine, so init cannot move to a big-stack thread (execution
 then crashes on the main thread). Fix: raise `RLIMIT_STACK` to 64 MB at startup
 so the main stack grows during compilation; everything stays on one thread.
 
-**Bottleneck + honest ceiling.** Per-chunk cost splits into a fixed ~390 ms
+**Bottleneck (f16-dequant stack; superseded by Sprint 12).** Per-chunk cost splits into a fixed ~390 ms
 (72 GB f16 weight read -> ~281 ms bandwidth floor + overhead) and a marginal
 ~1.56 ms/tok from the **sequential delta-rule scan** (`GDN.stepN` unrolls C
 recurrent steps). MoE weight-read floor is ~60 GB -> 236 ms, so C=256 with a
-*parallel* scan has a theoretical ~1085 tok/s. The reachable ceiling is bounded
-by two hardware/format facts vs the Metal reference (~1005-1060 tok/s on M3 Max,
+*parallel* scan has a theoretical ~1085 tok/s. The f16-dequant stack was bounded
+by two format facts vs the Metal reference (~1005-1060 tok/s on M3 Max,
 this model UD-Q4_K): (1) this box is ~256 GB/s vs M3 Max ~400 GB/s (1.56x); (2)
-Wick is f16-resident (~72 GB) while Metal runs native Q4_K (~20 GB) with
-dequant-in-kernel — which Wick forbids (ZML owns kernels). **Full Metal parity
-requires native Q4_K WMMA kernels and is out of scope.**
+Wick was f16-resident (~72 GB) while Metal runs native Q4_K (~20 GB) with
+dequant-in-kernel. **Superseded (Sprint 12): native quantized integer WMMA
+kernels ARE the program — the no-kernel constraint is lifted; fork MLIR/fly
+lowering if needed. This "out of scope" verdict is historical, not a limit.**
 
 **The scan lever was tested and is NOT viable (10.11).** The chunked WY gated
 delta rule was derived (gated→ungated via D=exp(cumsum g), v'=v/D, q'=q*D;
@@ -580,9 +582,12 @@ So the unrolled `stepN` is both faster-than-the-stable-WY and stable; the scan i
 only ~25% of prefill (30 GDN layers × 7.9 ms ≈ 237 ms of 960 ms), so even a free
 scan buys ≤~25%. **The dominant prefill cost is the 72 GB f16 weight-read floor,
 not the scan** — correcting the earlier hypothesis that the scan was THE lever.
-The reachable ceiling on this backend/format is ~263-330 tok/s; beyond that needs
-native-quantized kernels (forbidden). The WY code was reverted; the verified
-grouped-MoE server (263 tok/s) stands.
+The ~263-330 tok/s figure was the f16-dequant stack, NOT a hardware ceiling.
+The Metal reference (same model) proves prefill ~1000 tok/s is compute-bound in
+native-quant matmul, not bandwidth-walled. Sprint 12 pursues native integer
+quantized compute + flash attention + fusion (target >=600 tok/s). The WY scan
+code was reverted (f32-unstable Neumann form is a real numerical fact); the
+lever is native quant compute, not scan parallelization. Grouped-MoE server stands.
 
 ## Takeaways
 
@@ -600,7 +605,7 @@ grouped-MoE server (263 tok/s) stands.
   vs llama.cpp CPU tg32 24.80 (§11); the server adds grouped-MoE chunked prefill
   for 263 tok/s TTFT (12.2x vs T=1, 4.3x the old C=8 baseline, §13). The residual
   decode gap is ZML kernel efficiency; the prefill gap to native-Q4_K engines is
-  bandwidth + f16-resident format (§13 honest ceiling).
+  f16-dequant compute + unfused launches + f16-resident dense — all Sprint 12 levers.
 * **Decode gap closed:** the early prefill-only design (0.63 tok/s) was replaced
   by compiled per-layer decode with recurrent/KV state (§6) and then MTP
   speculation (§8, §11): 17.07 plain -> ~24 tok/s spec on the 35B model.

@@ -632,7 +632,7 @@ parallelization lever (chunked WY gated delta rule, 10.11) and found NOT viable:
 the stable forward-substitution form is 0.43x slower than the XLA-optimized
 unrolled stepN, and the fast nilpotent-Neumann-product form is f32-unstable on
 real activations (intermediate N^p ~1e12 -> NaN). The scan is only ~25% of
-prefill; the 72 GB f16 weight-read floor dominates (BENCH §13 honest ceiling).
+prefill; the f16-dequant weight-read floor dominated that stack (superseded by Sprint 12 native quantized integer compute).
 
 ## 12. Mission pivot: end-to-end inference, custom kernels in ZML (2026-12-12)
 

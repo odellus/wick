@@ -5,7 +5,7 @@
 
 Build/test gate (local): `cd zml && ./bazel.sh build @wick//:wick @wick//examples:linreg @wick//examples:mlp && ./bazel.sh test @wick//:test --test_output=errors`
 Remote: coast-after-3 = thomas-wood@192.168.1.175 (AMD gfx1151, 124GB, ROCm 7.1.1, no sudo ever; PATH needs $HOME/.local/bin:$HOME/.cargo/bin).
-Current trajectory: 8.1 → 8.2 → 8.3 → 8.4 → 8.5 → 8.6 → 8.7 → 8.8 → 8.9 (8.10 continuous). Sprint 11 (active): 11.1 → 11.8, see Phase 11.
+Current trajectory: 8.x → 9.x → 10.x → 11.x (DONE) → **Sprint 12 (ACTIVE): native quantized integer compute + flash attention + fusion**, see Phase 12. 12.0 purge → 12.1 integer GEMM → 12.2 experts → 12.3 dense → 12.4 flash attn → 12.5 fusion/capture → 12.6 MoE dispatch → 12.7 gates.
 
 Reference ground truth: HF `Qwen/Qwen4-35B-A3B` config.json + transformers `modeling_qwen4_moe.py` (saved /tmp/modeling_qwen4_moe.py; re-fetch from transformers main if lost). Key facts: 40 layers = 10×(3×GatedDeltaNet→MoE + 1×QSA→MoE); hidden 2048; GDN 16 QK heads/32 V heads dim 128, conv k=4, beta=sigmoid(b), g=-exp(A_log)·softplus(a+dt_bias), qk-l2norm, q/√128, RMSNormGated(sigmoid z); QSA 16 Q/2 KV heads dim 256, partial RoPE 64 theta 1e7, q/k per-head RMSNorm(1+w), sigmoid output gate from doubled q_proj; indexer 4Q/1K heads dim 128, compress ratio 4 (mean→norm→rope at group start), scores=relu(qk).sum(heads)/√128, budget 2048 tokens=512 groups causal-complete-only + tail; MoE 256 experts top-8 softmax-normalized + shared expert 512 sigmoid-gated, expert SwiGLU inter 512; hyper-connections hc_count=4 lowrank 256: group-RMSNorm → mix=sigmoid(up(silu(down/4))) mean over branches, inject=2·sigmoid(W·normed/4), residual = hyper_input + block_out⊗inject; embeds repeated ×4 at entry, final mixer (no inject) → lm_head 248320.
 
@@ -31,7 +31,7 @@ Reference ground truth: HF `Qwen/Qwen4-35B-A3B` config.json + transformers `mode
 
 ## Phase 10 — Wick-native qwen4 inference server on ROCm (sprint 4) — COMPLETE
 
-All items closed. Final state: OpenAI endpoint + T=2 MTP spec decode at ~23-24 tok/s (bit-exact GREEDY32), llama.cpp CPU parity-class; C=8 chunked prefill gives 3.0x TTFT (16.4 ms/tok). Residual decode gap is ZML ROCm kernel efficiency (out of scope). See BENCH §11-12.
+All items closed. Final state: OpenAI endpoint + T=2 MTP spec decode at ~23-24 tok/s (bit-exact GREEDY32), llama.cpp CPU parity-class; C=8 chunked prefill gives 3.0x TTFT (16.4 ms/tok). Residual decode gap is f16-dequant compute + unfused launches — Sprint 12 levers (constraint lifted). See BENCH §11-12, Phase 12.
 
 Current trajectory: 10.1 → 10.2 → 10.3 → 10.4b → 10.5 → 10.6 → 10.7 → 10.8b/c → 10.8 (~24 tok/s) → 10.9 (chunked prefill, 3x TTFT) → 10.10 (grouped MoE prefill, 263 tok/s TTFT). ALL DONE (10.11 WY scan tested, not viable, reverted). 10.1 is the GATING foundation (GPU execution); if ROCm won't load on gfx1151, diagnose before anything else.
 
@@ -40,17 +40,17 @@ ROCm build flag: `--@zml//platforms:rocm=true` (platforms/BUILD.bazel bool_flag;
 - [x] 10.1 GPU proof: examples/gpu_check.zig + BUILD entry; built rocm vs cpu. Verified: platform=rocm on gfx1151, logits max|Δ|=1.04e-7, matmul 820 vs 368 GFLOP/s (2.2x). Finding: tiny graph launch-bound (GPU slower); speed needs 35B weights + fusion. BENCH §5. No HSA override needed.
 - [x] 10.2 qwen4 decode: DONE. One compiled step graph; GDN recurrent state O(1) in T + QSA sparse KV w/ incremental indexer compression; mask-select appends (no scatter). Sparse tokens match 8/8; dense logits bit-exact (CPU 6e-8 / ROCm 2.3e-7). Decode 4267-4531 tok/s CPU, 1188-1395 ROCm vs re-prefill 0.1-0.7. zf gate bug fixed (forward+ref); torch parity 5.96e-8; 71/71 tests. BENCH §6, DESIGN §8.
 - [x] 10.3 INT4 weights + 35B correctness + per-layer decode (7192f1a + decode rewrite). VERIFIED ROCm: 'The capital of France is'->11751 Paris rank0 logit 17.149 (gt 17.114); PLE active layer1; GDN tile fix. Per-layer decode re-prefill matches forward (Paris), coherent greedy gen, baseline 1.76 tok/s (copies+launches bound; 10.4 optimizes). 71/71 tests.
-- [x] 10.4 Kernel tuning — CLOSED: algorithmic levers exhausted (see TODO 10.4 / BENCH §11). ~24 tok/s bit-exact MTP spec = llama.cpp CPU parity-class; inkspren needs native kernels (forbidden). Residual gap is ZML ROCm kernel efficiency, out of scope. Refs: ~/src/inkspren docs + ~/src/qwen4-35b-a3b-metal-kernel-tuning (18 patches: fusion, 2-rows/SIMD, MoE ID-map/topk, MTP-verify). 
+- [x] 10.4 Kernel tuning — CLOSED: algorithmic levers exhausted (see TODO 10.4 / BENCH §11). ~24 tok/s bit-exact MTP spec = llama.cpp CPU parity-class; inkspren uses native kernels — now the Sprint 12 program (no-kernel constraint lifted). Refs: ~/src/inkspren docs + ~/src/qwen4-35b-a3b-metal-kernel-tuning (18 patches: fusion, 2-rows/SIMD, MoE ID-map/topk, MTP-verify). 
 - [x] 10.4b MTP (REQUIRED): DONE depth-1. WICK_SPEC=1: MTP draft + true T=2 batched verify (step2 methods, weights once) + st1 rollback + MTP catch-up. 32-token stream bit-identical to greedy, 94.1% acceptance, 18.76 tok/s > 17.07 plain. Next lever: depth-k chain + INT4 residency (10.4).
 - [x] 10.5 OpenAI server: DONE (bd9aac1 + 74a11de tokenizer). examples/qwen4_server.zig Engine + /v1/models + /v1/chat/completions (SSE stream+non-stream), gpt2 BPE from GGUF, chat template, WICK_SELFTEST GREEDY32 bit-exact. Verified curl :8000 end-to-end.
 - [x] 10.6 BENCH.md + DESIGN.md server section + commits (dca839a); push remote/pull local.
 - [x] 10.7 i8 weight residency: QW{q,s,red,rep} infra end-to-end (53cf870). Characterized: expert per-channel i8 23.41 tok/s but wrong facts; group-64 quality-correct but slower (unfused repeatInterleave dequant). BENCH §10.
 - [x] 10.8b dense per-channel i8: IMPLEMENTED + MEASURED + REJECTED. 21.38 tok/s warm but FAIL quality gate (diverges @tok12 like expert i8). Reverted dense to f16 QW{s=null}; WICK_I8 = lm_head-only i8 (bit-exact, speed-neutral, -0.5GB). Full GREEDY32 gate both modes. LESSON: i8 requant of q4_K loses quality regardless of subset; speed needs a non-quantization lever.
 - [x] 10.8c group-32 i8 via bmm-decomp: probe E FUSES at lm_head width (3.43ms vs 12.7 repeatInterleave) but end-to-end rejected: experts+dense 12.19 tok/s FAIL @tok24; dense-only 13.46 tok/s BIT-EXACT but 35% slower (mid-width bmm loses to f16). Quantization CLOSED as speed lever; WICK_I8 stays lm_head-only.
-- [x] 10.8 Speed lever: DONE ~24 tok/s (24.69/23.38 warm, GREEDY32 bit-exact) via async layer chaining (5bc90d1) + lm_head i8 spec + PLE row cache/overlap (632088f). Depth-2 chain (WICK_SPEC=2, stepN 54830c0) bit-exact but 43% d2 accept -> 22.2 tie, rejected as fast path. Straddles llama.cpp CPU 24.80; residual gap is ZML ROCm kernel efficiency (~62% of bandwidth floor) — out of scope. BENCH §11.
+- [x] 10.8 Speed lever: DONE ~24 tok/s (24.69/23.38 warm, GREEDY32 bit-exact) via async layer chaining (5bc90d1) + lm_head i8 spec + PLE row cache/overlap (632088f). Depth-2 chain (WICK_SPEC=2, stepN 54830c0) bit-exact but 43% d2 accept -> 22.2 tie, rejected as fast path. Straddles llama.cpp CPU 24.80; residual gap is f16-dequant + launch overhead (~62% of bandwidth floor) — Sprint 12 levers. BENCH §11.
 - [x] 10.9 Batched chunk prefill: DONE (755808f). TTFT 3.0x (53.1->16.4 ms/tok @128 tok), server decode 20.91->23.08 tok/s (async spec ported). All gates green incl. chunked-vs-T1 equivalence + HTTP smoke. BENCH §12.
-- [x] 10.10 Prefill parity via grouped MoE — DONE (8a580b0 + 6befa1d, BENCH §13 / DESIGN §11). (user: prefill pathetic vs Metal ~1000 tok/s). Ordered: (a) pf_probe grouped-vs-step2 correctness C=16 (maxdiff < 1e-2, f16 gemm-order noise) + speed C=128/256 cap=32 warm; (b) pick server PREFILL_C by measured speed/compile sweet spot, switch {Gdn,Qsa}Prefill -> PrefillG, selftest ALL gates (GREEDY32 bit-exact, chunked-vs-T1, HTTP smoke); (c) BENCH §13 + DESIGN note + honest ceiling vs native kernels; (d) commit w/ Session-Id trailer, push remote/pull local, close TODO/PLAN. Criteria: selftest green; prefill >=5x the 61 tok/s baseline; no quality regression. RESULT: server TTFT 256 tok 263 tok/s = 4.3x the 61 baseline (per-layer probe 324 = 5.3x); GREEDY32 bit-exact + chunked==T1 (300-tok) green; decode 22 tok/s unchanged. MTP catch-up decoupled+batched; RLIMIT_STACK fix for the stepN(256) trace. Honest ceiling documented: ~600-700 reachable via parallel scan, full Metal parity needs native Q4_K WMMA (forbidden).
-- [x] 10.11 STRETCH: chunked WY gated delta rule — TESTED, NOT VIABLE, reverted (BENCH §13). Stable forward-sub 0.43x slower; fast Neumann product f32-unstable on real activations (N^p~1e12 -> NaN). Scan is only ~25% of prefill; the 72GB f16 weight-read floor dominates. Reachable ceiling ~263-330 tok/s; full parity needs forbidden native Q4_K kernels.
+- [x] 10.10 Prefill parity via grouped MoE — DONE (8a580b0 + 6befa1d, BENCH §13 / DESIGN §11). (user: prefill pathetic vs Metal ~1000 tok/s). Ordered: (a) pf_probe grouped-vs-step2 correctness C=16 (maxdiff < 1e-2, f16 gemm-order noise) + speed C=128/256 cap=32 warm; (b) pick server PREFILL_C by measured speed/compile sweet spot, switch {Gdn,Qsa}Prefill -> PrefillG, selftest ALL gates (GREEDY32 bit-exact, chunked-vs-T1, HTTP smoke); (c) BENCH §13 + DESIGN note + ceiling analysis vs native kernels (superseded by Sprint 12); (d) commit w/ Session-Id trailer, push remote/pull local, close TODO/PLAN. Criteria: selftest green; prefill >=5x the 61 tok/s baseline; no quality regression. RESULT: server TTFT 256 tok 263 tok/s = 4.3x the 61 baseline (per-layer probe 324 = 5.3x); GREEDY32 bit-exact + chunked==T1 (300-tok) green; decode 22 tok/s unchanged. MTP catch-up decoupled+batched; RLIMIT_STACK fix for the stepN(256) trace. Ceiling analysis (superseded): the f16-dequant stack capped ~600-700; native Q4_K integer compute is the Sprint 12 program.
+- [x] 10.11 STRETCH: chunked WY gated delta rule — TESTED, NOT VIABLE, reverted (BENCH §13). Stable forward-sub 0.43x slower; fast Neumann product f32-unstable on real activations (N^p~1e12 -> NaN). Scan is only ~25% of prefill; the 72GB f16 weight-read floor dominates. ~263-330 tok/s was the f16-dequant stack, not a ceiling; native Q4_K WMMA is Sprint 12.
 
 ## Phase 11 — end-to-end quantized inference via ZML kernels (constraint lifted; DESIGN §12 / BENCH §14)
 
@@ -180,6 +180,38 @@ affine 894ms=286 tok/s, 72/72 unit. Down affine5 buys ~2-3% TTFT (MoE is
 only ~30% of prefill). NEXT (11.12b): weight LDS staging (affine now LEADS
 i8wmma on TTFT), decode-path quantized experts, dense affine gemm (11.4),
 >=600 tok/s decision (11.6).
+
+## Phase 12 — NATIVE QUANTIZED INTEGER COMPUTE + FLASH ATTENTION + FUSION (ACTIVE)
+
+**Mandate (user, verbatim intent):** STOP DEQUANTING. The whole problem is that
+every matmul expands quantized weights to f16 and runs f16 MMA. Run native
+integer quantized compute through MLIR (i8/i4 WMMA). Add flash attention. Do
+ALL FOUR levers (integer compute, flash attn, fusion/launch-overhead, MoE
+dispatch). There are NO barriers — custom kernels are wanted; fork MLIR/fly
+lowering if needed. MAKE THIS FAST.
+
+**Why (measured reference, same model):** chrispatil/qwen4-35b-a3b-metal-kernel-tuning
+(llama.cpp Metal, M3 Max, UD-Q4_K_XL) profiles Qwen4-35B-A3B prefill ~1000 tok/s
+as COMPUTE-BOUND in native-quant matmul (dense MUL_MAT 37%, MoE MUL_MAT_ID 33%,
+FLASH_ATTN_EXT 14%, GATED_DELTA_NET 6%); decode is OVERHEAD-bound (2179 GPU
+dispatches / 1391 memory barriers per token; bus at ~125 of 400 GB/s). The 18
+kept patches are almost all fusion + idle-lane packing, not new math. Our gap is
+f16-dequant compute + unfused per-kernel launches + f16-resident dense + no flash
+attn — all addressable. Bandwidth-scaled prefill parity ~640 tok/s (256 vs 400
+GB/s); target >=600.
+
+Build/test gate (remote): `cd zml && ./bazel.sh build @wick//:wick @wick//examples:qwen4_server --@zml//platforms:rocm=true && ./bazel.sh test @wick//:test --@zml//platforms:rocm=true`. Run: `LD_LIBRARY_PATH=/opt/rocm-7.1.1/lib ZML_AUTOTUNE_CACHE_DIR=$HOME/.cache/zml_autotune WICK_SELFTEST=1 ./bazel-bin/external/wick+/examples/qwen4_server`. Quality gate: GREEDY32 bit-exact (decode) / diverse top-logit closeness <0.5 to f16-grouped ref 15.7109 (prefill); France 16/16.
+
+Current trajectory: 12.0 (purge) → 12.1 (integer GEMM kernel) → 12.2 (experts) → 12.3 (dense) → 12.4 (flash attn) → 12.5 (fusion/capture) → 12.6 (MoE dispatch) → 12.7 (docs/gates). 12.1 is the foundation; 12.5 is the biggest decode lever and can proceed in parallel once 12.1 lands.
+
+- [x] 12.0 Purge defeatist framing — DONE across BENCH/PLAN/TODO/DESIGN/AGENTS.md: remove "forbidden / out of scope / honest ceiling / reachable ceiling 263-330 / native kernels disallowed" verdicts; reframe as superseded historical record pointing to Phase 12. Verify: grep finds no active "forbidden/out of scope/ceiling" verdict (historical measurements may remain, labeled superseded).
+- [ ] 12.1 Integer quantized GEMM in fly (src/i8wmma.zig generalized): i8 act x i8 weight codes -> i32 gfx11_wmma_i8 -> affine/symmetric epilogue. Coalesced cooperative weight LDS staging (transposed layout for conflict-free reads), ILP unroll-8 sweet spot kept. Reusable for batched experts AND single dense. Verify: probe rel_RMS < 1e-3 vs f16 Q8 ref; standalone ms BEATS affine.batched (close the 1.2x gap); 0 spills (VGPR count printed).
+- [ ] 12.2 MoE.grouped gate_up + down -> integer GEMM (no f16 dequant). Verify: selftest GREEDY32 + France 16/16 + diverse logit <0.5; TTFT < 894ms.
+- [ ] 12.3 Native integer dense matmul (Q8_0 symmetric i8 + f16 per-channel scale) for attn/ssm/shared/hc; quantized-resident dense. Verify: logit-closeness gate; dense gemm faster than f16 XLA; residency drop measured.
+- [ ] 12.4 Flash attention for QSA (fly/MLIR, online softmax). Verify: parity vs XLA attn (f16 noise); prefill speedup.
+- [ ] 12.5 Fusion + whole-step capture: fuse epilogues into matmul stores; one-graph decode step. Verify: decode tok/s up from ~24; GREEDY32 bit-exact.
+- [ ] 12.6 MoE dispatch reuse (ID-map gate<->up) + bitmap popcount rank + idle-lane packing in Q5_K down. Verify: prefill up; quality intact.
+- [ ] 12.7 Docs + sync + full gates. Verify: BENCH/DESIGN updated; commits w/ trailer; push/pull origin==local==remote; prefill >=600 tok/s, decode >=40 tok/s, quality gates intact.
 
 
 
