@@ -298,6 +298,11 @@ fn weightFragPacked(packed16: fly.Value, comptime ks: i64) fly.Value {
 /// 13.3b: accBoth with direct-global fragment-native weights (no weight LDS,
 /// no cooperative staging, no interleave). Activation staging + VecG metadata
 /// + affine correction unchanged from accBoth.
+/// P3-U4 (Astra #9): register-prefetch the entire GU_P_U-group weight tile so
+/// multiple independent global loads are in flight (vs P1 load-right-before-WMMA
+/// which serializes global latency with compute). U=4 keeps packed-weight VGPR
+/// cost ~32/lane; staging uses the first U*16 threads, barrier outside the guard.
+const GU_P_U: i64 = 4;
 fn accBothP(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, lds_xd: fly.Value, lds_xs: fly.Value, sc_row_g: fly.Value, sc_row_u: fly.Value, token_base: fly.Value, lane16: fly.Value, half: fly.Value, wave: fly.Value, e: fly.Value, blk: fly.Value, comptime M: i64, comptime G: i64, comptime I: i64) struct { gate: fly.Value, up: fly.Value } {
     const fzero = b.constant(.f32, 0.0);
     const izero = b.constant(.i32, 0);
@@ -306,11 +311,12 @@ fn accBothP(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, 
     const st_tok = tid.remUnsigned(16);
     const qp_block = e.mul(@divExact(I, 64)).add(blk).mul(G);
     const qp_local = wave.mul(512).add(lane16.mul(16));
-    var loop = b.openFor(b.constant(.i64, 0), b.constant(.i64, G), b.constant(.i64, GU_UNROLL), .{ fzero.splat(8), fzero.splat(8) });
+    var loop = b.openFor(b.constant(.i64, 0), b.constant(.i64, G), b.constant(.i64, GU_P_U), .{ fzero.splat(8), fzero.splat(8) });
     {
         const g0 = loop.iv;
         var gate = loop.carried[0];
         var up = loop.carried[1];
+        var stg = b.openIf(st_gl.cmp(.lt, GU_P_U));
         {
             const row = e.mul(M).add(token_base).add(st_tok);
             const g = g0.add(st_gl);
@@ -321,14 +327,22 @@ fn accBothP(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, 
             const so = row.mul(G).add(g);
             lds_xd.emitIter().addOffset(st_gl.mul(16).add(st_tok)).ptrStore(args.xd.emitIter().addOffset(so).ptrLoad());
             lds_xs.emitIter().addOffset(st_gl.mul(16).add(st_tok)).ptrStore(args.xs.emitIter().addOffset(so).ptrLoad());
+            stg.close();
         }
         b.barrier();
-        const scg8 = args.sc.emitIter().addOffset(sc_row_g.add(g0)).view(fly.L(GU_UNROLL, 1)).load();
-        const mng8 = args.mn.emitIter().addOffset(sc_row_g.add(g0)).view(fly.L(GU_UNROLL, 1)).load();
-        const scu8 = args.sc.emitIter().addOffset(sc_row_u.add(g0)).view(fly.L(GU_UNROLL, 1)).load();
-        const mnu8 = args.mn.emitIter().addOffset(sc_row_u.add(g0)).view(fly.L(GU_UNROLL, 1)).load();
-        inline for (0..GU_UNROLL) |u| {
-            const g = g0.add(u);
+        // P3: prefetch the whole tile's packed gate/up weights up front.
+        var pg: [GU_P_U]fly.Value = undefined;
+        var pu: [GU_P_U]fly.Value = undefined;
+        inline for (0..GU_P_U) |u| {
+            const off = qp_block.add(g0.add(u)).mul(2048).add(qp_local);
+            pg[u] = args.qp.emitIter().addOffset(off).view(fly.L(16, 1)).load();
+            pu[u] = args.qp.emitIter().addOffset(off.add(256)).view(fly.L(16, 1)).load();
+        }
+        const scg8 = args.sc.emitIter().addOffset(sc_row_g.add(g0)).view(fly.L(GU_P_U, 1)).load();
+        const mng8 = args.mn.emitIter().addOffset(sc_row_g.add(g0)).view(fly.L(GU_P_U, 1)).load();
+        const scu8 = args.sc.emitIter().addOffset(sc_row_u.add(g0)).view(fly.L(GU_P_U, 1)).load();
+        const mnu8 = args.mn.emitIter().addOffset(sc_row_u.add(g0)).view(fly.L(GU_P_U, 1)).load();
+        inline for (0..GU_P_U) |u| {
             const dx = lds_xd.emitIter().addOffset(u * 16).addOffset(lane16).ptrLoad();
             const qs = lds_xs.emitIter().addOffset(u * 16).addOffset(lane16).ptrLoad().to(.f32);
             const scg_own = scg8.extract(u).to(.f32);
@@ -345,14 +359,11 @@ fn accBothP(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, 
                 scu_v = scu_v.insert(i, scu_own.shuffle(.idx, half.add(2 * i).to(.i32), 32));
                 mnu_v = mnu_v.insert(i, mnu_own.shuffle(.idx, half.add(2 * i).to(.i32), 32));
             }
-            const gate_off = qp_block.add(g).mul(2048).add(qp_local);
-            const packed_g = args.qp.emitIter().addOffset(gate_off).view(fly.L(16, 1)).load();
-            const packed_u = args.qp.emitIter().addOffset(gate_off.add(256)).view(fly.L(16, 1)).load();
             var ig = izero.splat(8);
             var iu = izero.splat(8);
             inline for (0..2) |ks| {
-                const a_g = weightFragPacked(packed_g, ks);
-                const a_u = weightFragPacked(packed_u, ks);
+                const a_g = weightFragPacked(pg[u], ks);
+                const a_u = weightFragPacked(pu[u], ks);
                 const b_frag = lds_xq.emitIter().addOffset((u * 2 + ks) * 256).addOffset(lane16.mul(16)).view(fly.L(16, 1)).load();
                 ig = b.mmaAtomCall(atom, a_g, b_frag, ig);
                 iu = b.mmaAtomCall(atom, a_u, b_frag, iu);
@@ -396,9 +407,9 @@ pub fn gateUpP(comptime E: i64, comptime M: i64, comptime I: i64, comptime K: i6
             const sc_row = e.mul(N).add(chan).mul(G);
             const sc_row_u = e.mul(N).add(up_chan).mul(G);
             const atom = b.mmaAtom(fly.MmaFlavor.gfx11_wmma_i8.atomType(b.ctx));
-            const lds_xq = b.sharedArray(.i8, 8 * 2 * 16 * 16, 16);
-            const lds_xd = b.sharedArray(.f32, 8 * 16, 16);
-            const lds_xs = b.sharedArray(.i32, 8 * 16, 16);
+            const lds_xq = b.sharedArray(.i8, GU_P_U * 2 * 16 * 16, 16);
+            const lds_xd = b.sharedArray(.f32, GU_P_U * 16, 16);
+            const lds_xs = b.sharedArray(.i32, GU_P_U * 16, 16);
             const r2 = accBothP(b, args, atom, lds_xq, lds_xd, lds_xs, sc_row, sc_row_u, token_base, lane16, half, wave, e, blk, M, G, I);
             const gate = r2.gate;
             const up = r2.up;
