@@ -1917,8 +1917,23 @@ cap-matched, tolerance unchanged, cap32 preserved, known-bad down5 documented.
 
 **Result: full selftest GREEN — GREEDY32 bit-exact, affine 16/16, diverse
 Δ0.0156<0.5, TTFT 468ms=547 tok/s, clean exit.** gateUpP bucket ~122ms (was
-160). Gap to 600: 469.5→426ms (−43ms). Next levers (Astra #9): GU_UNROLL=4
-(LDS now 5KB → VGPR-limited; parameterize activation staging, barrier outside
-conditional), P2/P3 weight prefetch (hide global latency, P3-U4 preferred).
-"Rest" 311ms: down 66, GDN rec 54, z proj 27, HC 20, routing 28.
+160).
+
+**13.3c P3-U4 weight prefetch (Astra #9 preferred).** P1 (load-right-before-
+WMMA) serializes global latency with compute. P3 register-prefetches the
+entire U-group weight tile up front (compile-time array of SSA loads) so
+multiple independent global loads are in flight. U=4: staging uses first
+U*16=64 threads (openIf guard, barrier OUTSIDE), LDS 5→2.5KB, packed-weight
+VGPR ~32/lane. BIT-EXACT (ndiff=0/4194304). Probe gateUpP 3.85→3.60ms, ratio
+vs affine 1.12→0.933 (now FASTER than affine). **PREFILL_BENCH 256 453.3ms=
+564.7 tok/s, 510 902.3ms=565.2** (−16.2ms vs P1). P3-U8 tested WORSE (3.86ms,
+ratio 0.977 — VGPR pressure cuts occupancy, as Astra predicted); kept U4.
+Full selftest GREEN: GREEDY32 bit-exact, affine 16/16, diverse Δ0.0000, TTFT
+458ms, clean exit.
+
+**Gap to 600: 453.3→426.7ms (−27ms).** gateUpP bucket ~106ms. "Rest" ~311ms:
+down 66, GDN rec 54, z proj 27, HC 20, routing 28. Next levers: metadata
+sc+mn u32 broadcast (Astra #9 §9, layout-only), routing/argsort reduction,
+GDN z-proj occupancy. Correction reduction is arithmetic-risky (gate now
+robust but keep bit-exact).
 
