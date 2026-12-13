@@ -167,5 +167,19 @@ equal idle clocks beats the inkspren HIP reference (4.4 vs 4.9ms); affine
 leads ~1.2x via coalesced weight LDS staging. NEXT (11.12): weight LDS
 staging, down-expert Q5_K integer path, decode path, >=600 tok/s decision.
 
+**STATUS (11.12a down-expert DONE, BENCH §27, wick e6147a5):** Q5_K down
+packs to affine-int5 byte codes (no transpose, no nibble unpack);
+affine.batched5 + MoE.grouped dn_* leaves remove the 537MB/layer f16 down
+materialization. KEY FINDING: quant layout is non-uniform — gate/up
+IQ4_XS blk0-7 / Q4_K blk8-31 / Q5_K blk32-39; down Q5_K blk0-31+40 but
+Q6_K blk32-39. Grouped prefill selects 3 exe variants by (gu_q,dn_q);
+decode strips gu+dn (uniform f16 signature). Fixed align panic + ~13GB
+gu-pack host leak. BOTH modes green: GREEDY32 bit-exact, France 16/16,
+diverse logit 15.6953/15.5938 (ref 15.7109), TTFT i8wmma 923ms=277 /
+affine 894ms=286 tok/s, 72/72 unit. Down affine5 buys ~2-3% TTFT (MoE is
+only ~30% of prefill). NEXT (11.12b): weight LDS staging (affine now LEADS
+i8wmma on TTFT), decode-path quantized experts, dense affine gemm (11.4),
+>=600 tok/s decision (11.6).
+
 
 

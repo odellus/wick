@@ -1113,3 +1113,49 @@ ZML_AUTOTUNE_CACHE_DIR=$HOME/.cache/zml_autotune
 ./bazel-bin/external/wick+/examples/q4k_moe_fly`; full gates:
 `WICK_SELFTEST=1 WICK_I8WMMA=1 ./bazel-bin/external/wick+/examples/qwen4_server`.
 
+
+## 27. Down-expert affine-int5 Q5_K path (11.12)
+
+Q5_K is natively affine 5-bit: w = d*q - min with q in [0,31] (low nibble
+from qs, high bit from qh). Unlike Q4_K there is no nibble packing — the
+down projection packs to **byte codes** [E,H,I] i8 + f16 sc/mn [E,H,I/32],
+and GGUF per-expert down is already [H,I] row-major so **no transpose** is
+needed (gate/up required the [E,2I,H] interleave). `gguf.q5kAffine` +
+`affPackOne5` pack it; `affine.batched5` is the byte-code variant of
+`batched` (identical Triton f16-dequant GEMM BM16/BN64/BK128, just no
+nibble unpack). `MoE.grouped` uses it when `dn_q` is set, removing the
+537 MB/layer f16 down materialization from prefill.
+
+**Quant layout is NON-uniform** (corrects the earlier "down Q5_K all
+layers" note): gate/up is IQ4_XS on blk.0-7, Q4_K on blk.8-31, Q5_K on
+blk.32-39; down is Q5_K on blk.0-31+40 but **Q6_K on blk.32-39**. Affine
+packing only triggers for Q4_K gate/up and Q5_K down, so three (gu,dn)
+combos exist: (null,set) blk.0-7, (set,set) blk.8-31, (null,null)
+blk.32-39. Grouped prefill now selects among **three** exe variants
+(pcg/pcq, pcga/pcqa, pcgb/pcqb) by (gu_q != null, dn_q != null). Decode
+exes use the f16 expert path only, so `decodeSpec`/`decodeBufs` strip
+**both** gu_* and dn_* to keep the signature uniform across layers (the
+first attempt kept dn_* and panicked at blk.32 where dn is null).
+
+Also fixed an align panic: `uploadTree` frees slice bytes as `[]u8`, so
+`affPackOne`/`affPackOne5` must return u8-owned sc/mn (not `sliceAsBytes`
+of an f16 alloc); the per-expert gu packs are now freed after interleave
+(was a ~13 GB host leak across 40 layers).
+
+**Full-model selftest, ALL GREEN in BOTH affine modes:**
+
+| mode | GREEDY32 | France | diverse logit (ref 15.7109) | TTFT 256 |
+|------|----------|--------|------------------------------|----------|
+| WICK_I8WMMA=1 | bit-exact | 16/16 | 15.6953 (Δ0.016) | **923 ms = 277 tok/s** |
+| WICK_AFFINE=1 | bit-exact | 16/16 | 15.5938 (Δ0.117) | **894 ms = 286 tok/s** |
+
+Down affine5 buys ~2-3% TTFT (i8wmma 944->923, affine 925->894): down is
+~half the MoE weight traffic but MoE is only ~30% of prefill. Default mode
+byte-identical (gu/dn null, pcgb skipped). 72/72 unit tests (new
+q5kAffine-vs-dequantRange synthetic-block test). wick e6147a5.
+
+Next levers (11.12 remainder): coalesced weight LDS staging in
+i8wmma.gateUp (close the ~1.2x affine gap — affine now leads i8wmma on
+TTFT), decode-path quantized experts, dense affine gemm integration (11.4),
+>=600 tok/s prefill decision (11.6).
+
