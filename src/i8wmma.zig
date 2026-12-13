@@ -150,8 +150,22 @@ fn accBoth(b: *fly.Builder, args: anytype, atom: fly.Value, lds_xq: fly.Value, l
                 ig = b.mmaAtomCall(atom, a_g, b_frag, ig);
                 iu = b.mmaAtomCall(atom, a_u, b_frag, iu);
             }
-            gate = gate.add(scg_v.mul(ig.to(.f32)).sub(mng_v.mul(qs)).mul(dx));
-            up = up.add(scu_v.mul(iu.to(.f32)).sub(mnu_v.mul(qs)).mul(dx));
+            // WICK_GU_PROBE (diagnostic, breaks quality): d=dot-only,
+            // n=no-min, l=lane-local-meta (no shuffles), f=full (default).
+            const pm: u8 = if (std.c.getenv("WICK_GU_PROBE")) |p| p[0] else 'f';
+            if (pm == 'd') {
+                gate = gate.add(ig.to(.f32));
+                up = up.add(iu.to(.f32));
+            } else if (pm == 'n') {
+                gate = gate.add(scg_v.mul(ig.to(.f32)).mul(dx));
+                up = up.add(scu_v.mul(iu.to(.f32)).mul(dx));
+            } else if (pm == 'l') {
+                gate = gate.add(scg_own.splat(8).mul(ig.to(.f32)).sub(mng_own.splat(8).mul(qs)).mul(dx));
+                up = up.add(scu_own.splat(8).mul(iu.to(.f32)).sub(mnu_own.splat(8).mul(qs)).mul(dx));
+            } else {
+                gate = gate.add(scg_v.mul(ig.to(.f32)).sub(mng_v.mul(qs)).mul(dx));
+                up = up.add(scu_v.mul(iu.to(.f32)).sub(mnu_v.mul(qs)).mul(dx));
+            }
         }
         b.barrier();
         loop.yield(.{ gate, up });
