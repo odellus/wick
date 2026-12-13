@@ -1214,4 +1214,24 @@ weight memory, the 72GB->~22GB lever) and decode bandwidth, where it is
 bandwidth-bound and wins. 12.1 reusable staging infrastructure lands here;
 the symmetric GEMM + beat follows in 12.3.
 
+**Symmetric Q8_0 GEMM — the integer compute BEAT (12.1 reusable-dense deliverable).**
+`i8wmma.gemmSym` (single dense [M,K]x[N,K], Q8_0 symmetric i8 codes + f16
+per-group scale) reuses the coalesced LDS staging with the **symmetric epilogue
+`y = dx*sc*idot`** — no min, no qsum, 8 shuffles/group (vs 32) and ~24 f32 ops
+(vs ~112). Probe `examples/q8_gemm_probe` (M16/N2048/K2048, gfx1151):
+
+| path | ms/iter | rel_RMS vs Q8 | close_frac |
+|---|---|---|---|
+| **sym i8-WMMA (gemmSym)** | **0.20-0.22** | **2.08e-4** | **1.0** |
+| f16-dequant XLA gemm | 0.27-0.30 | — | — |
+
+**sym integer vs f16-dequant = 1.33-1.41x** (stable across runs). This is the
+native-integer-compute-through-MLIR beat the pivot demands: weights stay packed
+i8 (1 B/wt + 0.0625 B/wt scale = 1.0625 vs 2 B/wt f16), compute is i8xi8->i32
+WMMA, and the cheap symmetric correction beats the f16-dequant path. Covers the
+**dense Q8_0 weights (attn/ssm/shared/hc = 37% of prefill** per the Metal
+profile). 12.3 integrates gemmSym into the model dense layers + measures
+residency drop + logit-closeness gate.
+
+
 
