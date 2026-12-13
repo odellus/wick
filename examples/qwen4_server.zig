@@ -102,7 +102,7 @@ const PREFILL_C: usize = 256;
 /// headroom at C=256). Overflow assignments drop; exact when no expert > cap.
 const MOE_CAP: i64 = 32;
 /// Batched MTP catch-up width (state sync after prefill).
-const CATCH_N: usize = 32;
+const CATCH_N: usize = 256;
 
 pub const TokenSink = struct {
     ctx: *anyopaque,
