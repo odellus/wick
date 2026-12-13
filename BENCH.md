@@ -1225,7 +1225,10 @@ per-group scale) reuses the coalesced LDS staging with the **symmetric epilogue
 | **sym i8-WMMA (gemmSym)** | **0.20-0.22** | **2.08e-4** | **1.0** |
 | f16-dequant XLA gemm | 0.27-0.30 | — | — |
 
-**sym integer vs f16-dequant = 1.33-1.41x** (stable across runs). This is the
+**sym integer vs f16-dequant = 1.33-1.41x** (stable across runs). **M-masking**
+added (clamp masked activation rows + guarded epilogue stores, grid.y=ceil(M/16)):
+verified at M=20 (non-multiple of 16) close_frac 1.0 / rel_RMS 2.07e-4, so the
+kernel handles arbitrary prefill token counts (M=B*T) and the T=1 tail. This is the
 native-integer-compute-through-MLIR beat the pivot demands: weights stay packed
 i8 (1 B/wt + 0.0625 B/wt scale = 1.0625 vs 2 B/wt f16), compute is i8xi8->i32
 WMMA, and the cheap symmetric correction beats the f16-dequant path. Covers the
