@@ -1617,18 +1617,31 @@ pub fn main(init: std.process.Init) !void {
         log.info("diverse first token: {s} chunked={d} (logit {d:.4}) f16-T1={d} (logit {d:.4}) delta={d:.4}", .{ mode_tag, top_a, lv_a, top_b, lv_b, @abs(lv_a - lv_b) });
         log.info("diverse {s} chunked vs f16-T1 stream match: {d}/{d} (greedy chaos, informational)", .{ mode_tag, dmatch, listD.items.len });
         if (aff_mode) {
-            // Quality gate: top-logit closeness to f16 GROUPED on this prompt
-            // (measured reference, default mode). Grouped drops overflow
-            // assignments even in f16 (f16-grouped vs T1 logit delta ~0.87),
-            // so token identity is the wrong gate: the argmax can flip on a
-            // near-tie (561 vs 70859) with both continuations coherent. The
-            // affine top logit matches f16-grouped to ~0.05.
-            const ref_logit: f32 = 15.7109;
-            if (@abs(lv_a - ref_logit) >= 0.5) {
-                log.err("FAIL: diverse affine top logit {d:.4} vs f16-grouped ref {d:.4}", .{ lv_a, ref_logit });
+            // Quality gate: top-logit closeness to f16 GROUPED on this prompt,
+            // cap-matched. Grouped drops overflow assignments even in f16
+            // (f16-grouped vs T1 logit delta ~0.87), so token identity is the
+            // wrong gate: the argmax can flip on a near-tie (561 vs 70859)
+            // with both continuations coherent. The integer-path top logit
+            // matches cap-matched f16-grouped to ~0.03-0.09 (Q8 act + Q4 wt).
+            //
+            // References are independently measured in f16-grouped mode
+            // (WICK_I8WMMA/I8DENSE off, same FUSED+QSAB+FLASH), NOT derived
+            // from the integer path under test. MOE_CAP changes overflow
+            // routing and shifts logits for BOTH paths, so the reference is
+            // versioned by cap to keep the quantization budget independent of
+            // routing changes (Astra #10). cap32 15.7109 = original baseline;
+            // cap16 16.2344 = measured f16-grouped FUSED1-6+QSAB (this sprint).
+            const ref_logit: f32 = switch (MOE_CAP) {
+                32 => 15.7109,
+                16 => 16.2344,
+                else => @compileError("uncalibrated MOE_CAP for diverse f16-grouped reference"),
+            };
+            const delta = @abs(lv_a - ref_logit);
+            if (!std.math.isFinite(lv_a) or delta >= 0.5) {
+                log.err("FAIL: diverse affine top logit {d:.4} vs cap{d} f16-grouped ref {d:.4} (delta {d:.4})", .{ lv_a, MOE_CAP, ref_logit, delta });
                 return error.WrongToken;
             }
-            log.info("OK: diverse affine top logit within 0.5 of f16-grouped ref (near-tie argmax flip allowed)", .{});
+            log.info("OK: diverse affine top logit {d:.4} within 0.5 of cap{d} f16-grouped ref {d:.4} (delta {d:.4})", .{ lv_a, MOE_CAP, ref_logit, delta });
         }
         // TTFT: 256-token prompt, chunked vs T=1 (chunk exes warm by now).
         var ttft_prompt: [256]i32 = undefined;
