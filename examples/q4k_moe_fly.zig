@@ -17,14 +17,14 @@ const I: i64 = 512;
 const N: i64 = 1024;
 const K: i64 = 2048;
 
-fn forwardFly(x: Tensor, q: Tensor, sc: Tensor, mn: Tensor) Tensor {
+fn forwardFly(x: Tensor, q: Tensor, meta: Tensor) Tensor {
     const q8 = wick.i8wmma.quantize(E, M, K, WT.fromZml(x));
-    return wick.i8wmma.gateUp(E, M, I, K, false, q8.xq, q8.xd, q8.xs, WT.fromZml(q), WT.fromZml(sc), WT.fromZml(mn)).z;
+    return wick.i8wmma.gateUp(E, M, I, K, false, q8.xq, q8.xd, q8.xs, WT.fromZml(q), WT.fromZml(meta)).z;
 }
 
-fn forwardFlyFused(x: Tensor, q: Tensor, sc: Tensor, mn: Tensor) Tensor {
+fn forwardFlyFused(x: Tensor, q: Tensor, meta: Tensor) Tensor {
     const q8 = wick.i8wmma.quantize(E, M, K, WT.fromZml(x));
-    return wick.i8wmma.gateUp(E, M, I, K, true, q8.xq, q8.xd, q8.xs, WT.fromZml(q), WT.fromZml(sc), WT.fromZml(mn)).z;
+    return wick.i8wmma.gateUp(E, M, I, K, true, q8.xq, q8.xd, q8.xs, WT.fromZml(q), WT.fromZml(meta)).z;
 }
 
 fn forwardAff(x: Tensor, q: Tensor, sc: Tensor, mn: Tensor) Tensor {
@@ -69,6 +69,13 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
+    const per_e: usize = @intCast((I / 64) * (K / 32) * 256);
+    const sc_e: usize = @intCast(N * (K / 32));
+    const meta = try allocator.alloc(f16, @as(usize, @intCast(E)) * per_e);
+    defer allocator.free(meta);
+    for (0..@as(usize, @intCast(E))) |e| {
+        wick.i8wmma.packMetaExpert(meta[e * per_e ..][0..per_e], sc[e * sc_e ..][0..sc_e], mn[e * sc_e ..][0..sc_e], @intCast(I), @intCast(K));
+    }
     const x = try allocator.alloc(f16, E * M * K);
     defer allocator.free(x);
     for (x) |*v| v.* = @floatCast(rnd.float(f32) - 0.5);
@@ -104,7 +111,8 @@ pub fn main(init: std.process.Init) !void {
     const qs: Tensor = .init(.{ E, N, K / 2 }, .i8);
     const ss: Tensor = .init(.{ E, N, K / 32 }, .f16);
     const ms: Tensor = .init(.{ E, N, K / 32 }, .f16);
-    var exe = try platform.compileFn(allocator, io, forwardFly, .{ xs, qs, ss, ms }, .{});
+    const metas: Tensor = .init(.{ E, I / 64, K / 32, 4, 4, 2, 8 }, .f16);
+    var exe = try platform.compileFn(allocator, io, forwardFly, .{ xs, qs, metas }, .{});
     defer exe.deinit();
     var xb = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(xs.shape(), std.mem.sliceAsBytes(x)));
     defer xb.deinit();
@@ -114,10 +122,12 @@ pub fn main(init: std.process.Init) !void {
     defer sb.deinit();
     var mb = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(ms.shape(), std.mem.sliceAsBytes(mn)));
     defer mb.deinit();
+    var metab = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(metas.shape(), std.mem.sliceAsBytes(meta)));
+    defer metab.deinit();
     var runner = try exe.runner(allocator);
     defer runner.deinit(allocator);
     var yb: zml.Buffer = undefined;
-    runner.run(io, .{ xb, qb, sb, mb }, .{&yb}, .{ .wait = true });
+    runner.run(io, .{ xb, qb, metab }, .{&yb}, .{ .wait = true });
     const ys = try yb.toSliceAlloc(allocator, io);
     defer ys.free(allocator);
     var max_abs: f32 = 0; var close: usize = 0;
@@ -139,20 +149,20 @@ pub fn main(init: std.process.Init) !void {
     yb.deinit();
     const ITERS: usize = 100;
     const aff_bytes: f64 = @as(f64, @floatFromInt(E * N * K)) * 0.625;
-    for (0..10) |_| runner.run(io, .{ xb, qb, sb, mb }, .{&yb}, .{ .wait = true });
+    for (0..10) |_| runner.run(io, .{ xb, qb, metab }, .{&yb}, .{ .wait = true });
     const t0 = std.Io.Timestamp.now(io, .awake);
-    for (0..ITERS) |_| runner.run(io, .{ xb, qb, sb, mb }, .{&yb}, .{ .wait = true });
+    for (0..ITERS) |_| runner.run(io, .{ xb, qb, metab }, .{&yb}, .{ .wait = true });
     const fly_ms = @as(f64, @floatFromInt(t0.untilNow(io, .awake).toNanoseconds())) / 1e6 / @as(f64, @floatFromInt(ITERS));
     log.info("fly i8-WMMA gate_up: {d:.4} ms/iter  weight-read {d:.1} GB/s", .{ fly_ms, aff_bytes / (fly_ms / 1e3) / 1e9 });
     yb.deinit();
-    var fexe = try platform.compileFn(allocator, io, forwardFlyFused, .{ xs, qs, ss, ms }, .{});
+    var fexe = try platform.compileFn(allocator, io, forwardFlyFused, .{ xs, qs, metas }, .{});
     defer fexe.deinit();
     var frunner = try fexe.runner(allocator);
     defer frunner.deinit(allocator);
     var yf: zml.Buffer = undefined;
-    for (0..10) |_| frunner.run(io, .{ xb, qb, sb, mb }, .{&yf}, .{ .wait = true });
+    for (0..10) |_| frunner.run(io, .{ xb, qb, metab }, .{&yf}, .{ .wait = true });
     const tf = std.Io.Timestamp.now(io, .awake);
-    for (0..ITERS) |_| frunner.run(io, .{ xb, qb, sb, mb }, .{&yf}, .{ .wait = true });
+    for (0..ITERS) |_| frunner.run(io, .{ xb, qb, metab }, .{&yf}, .{ .wait = true });
     const fused_ms = @as(f64, @floatFromInt(tf.untilNow(io, .awake).toNanoseconds())) / 1e6 / @as(f64, @floatFromInt(ITERS));
     log.info("fly i8-WMMA fused silu*mul: {d:.4} ms/iter  weight-read {d:.1} GB/s", .{ fused_ms, aff_bytes / (fused_ms / 1e3) / 1e9 });
     yf.deinit();
