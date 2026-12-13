@@ -215,9 +215,9 @@ pub fn gdnRec(comptime DK: i64, comptime DV: i64, comptime eps: f64, NV: i64, S:
 ///   S      [NV,DK,DV] f32   qh/kh [T,NV,DK] f32 (l2-normed, head-repeated)
 ///   v/z    [T,NV,DV] f32    beta/decay [T,NV] f32   norm_w [DV] f16
 /// Returns Snew[NV,DK,DV], normed[T,NV,DV] (ready for out_proj).
-pub fn gdnRecPrefill(comptime DK: i64, comptime DV: i64, comptime eps: f64, NV: i64, T: i64, S: Tensor, qh: Tensor, kh: Tensor, v: Tensor, beta: Tensor, decay: Tensor, z: Tensor, norm_w: Tensor) struct { Snew: Tensor, normed: Tensor } {
+pub fn gdnRecPrefill(comptime DK: i64, comptime DV: i64, comptime eps: f64, NV: i64, NK: i64, T: i64, S: Tensor, qh: Tensor, kh: Tensor, v: Tensor, beta: Tensor, decay: Tensor, z: Tensor, norm_w: Tensor) struct { Snew: Tensor, normed: Tensor } {
     const S2 = struct {
-        const Cfg = struct { NV: i64, T: i64 };
+        const Cfg = struct { NV: i64, NK: i64, T: i64 };
         const Kernel = fly.Kernel(Cfg, .{
             .name = "gdn_rec_prefill",
             .inputs = &.{ "S", "qh", "kh", "v", "beta", "decay", "z", "nw" },
@@ -232,7 +232,8 @@ pub fn gdnRecPrefill(comptime DK: i64, comptime DV: i64, comptime eps: f64, NV: 
             const tid = b.threadId(.x).to(.i64);
             const h = b.blockId(.x).to(.i64);
             const sbase = h.mul(DK * DV);
-            const qbase = h.mul(DK);
+            // Compact q/k [T,NK,DK]: v-head h reads q/k-head h % NK (tiled GQA).
+            const qbase = h.rem(cfg.NK).mul(DK);
             const vbase = h.mul(DV);
             const lds_k = b.sharedArray(.f32, DK, 16);
             const lds_q = b.sharedArray(.f32, DK, 16);
@@ -247,7 +248,7 @@ pub fn gdnRecPrefill(comptime DK: i64, comptime DV: i64, comptime eps: f64, NV: 
             {
                 const t = tloop.iv;
                 var sreg = tloop.carried[0];
-                const tq = t.mul(cfg.NV * DK).add(qbase);
+                const tq = t.mul(cfg.NK * DK).add(qbase);
                 const tv = t.mul(cfg.NV * DV).add(vbase);
                 const tb = t.mul(cfg.NV).add(h);
                 lds_k.emitIter().addOffset(tid).ptrStore(args.kh.emitIter().addOffset(tq).addOffset(tid).ptrLoad());
@@ -304,7 +305,7 @@ pub fn gdnRecPrefill(comptime DK: i64, comptime DV: i64, comptime eps: f64, NV: 
     const r = S2.Kernel.call(
         .{ .S = S.z, .qh = qh.z, .kh = kh.z, .v = v.z, .beta = beta.z, .decay = decay.z, .z = z.z, .nw = norm_w.z },
         .{ .Sn = .init(.{ NV, DK, DV }, .f32), .normed = .init(.{ T, NV, DV }, .f32) },
-        .{ .cfg = .{ .NV = NV, .T = T }, .grid = .{ @intCast(NV), 1, 1 }, .threads = 128 },
+        .{ .cfg = .{ .NV = NV, .NK = NK, .T = T }, .grid = .{ @intCast(NV), 1, 1 }, .threads = 128 },
     );
     return .{ .Snew = Tensor.fromZml(r.Sn), .normed = Tensor.fromZml(r.normed) };
 }

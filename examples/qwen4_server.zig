@@ -732,8 +732,13 @@ pub const Engine = struct {
         self.pcra_run.run(self.io, .{pos_b}, .{ &dcos, &dsin }, .{ .wait = false });
         var dh: zml.Buffer = undefined;
         self.pce_run.run(self.io, .{ self.wbufs.embed, ids_b }, .{&dh}, .{ .wait = false });
+        const prof = q4.usePrefillProf();
+        var t_chunk: std.Io.Timestamp = undefined;
+        if (prof) t_chunk = .now(self.io, .awake);
         for (0..self.cfg.num_layers) |i| {
             const last_layer = i == self.cfg.num_layers - 1;
+            var t_layer: std.Io.Timestamp = undefined;
+            if (prof) t_layer = .now(self.io, .awake);
             if (self.has_ple and i == self.ple_layer) {
                 const emb_bytes = try gguf.pleEmbed(self.alloc, self.io, &self.files, self.loaded.ple_table.?, self.loaded.ple_meta.?, self.hist.items, pu, pu + valid.len, &self.ple_cache);
                 defer self.alloc.free(emb_bytes);
@@ -746,7 +751,7 @@ pub const Engine = struct {
                 var demb = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{ 1, C, self.cfg.hidden_size }, .f16), demb_buf));
                 var dple: zml.Buffer = undefined;
                 var ple_st_out: BPle = undefined;
-                self.pcp_run.run(self.io, .{ self.ple_wbufs, demb, dh, self.ple_conv_b, nv_b }, .{ &dple, &ple_st_out }, .{ .wait = false });
+                self.pcp_run.run(self.io, .{ self.ple_wbufs, demb, dh, self.ple_conv_b, nv_b }, .{ &dple, &ple_st_out }, .{ .wait = prof });
                 demb.deinit();
                 dh.deinit();
                 dh = dple;
@@ -759,18 +764,26 @@ pub const Engine = struct {
             if (self.cfg.isFullAttention(i)) {
                 var out_full: BFull = undefined;
                 var run = if (gu and dn) self.pcqa_run.? else if (dn) self.pcq_run else (self.pcqb_run orelse self.pcq_run);
-                run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].full, dcos, dsin, pos_b, nv_b }, .{ &dout, &out_full }, .{ .wait = last_layer });
+                run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].full, dcos, dsin, pos_b, nv_b }, .{ &dout, &out_full }, .{ .wait = last_layer or prof });
                 deinitFull(&self.st.layers[i].full);
                 self.st.layers[i].full = out_full;
             } else {
                 var out_lin: BLinear = undefined;
                 var run = if (gu and dn) self.pcga_run.? else if (dn) self.pcg_run else (self.pcgb_run orelse self.pcg_run);
-                run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].linear, nv_b }, .{ &dout, &out_lin }, .{ .wait = last_layer });
+                run.run(self.io, .{ self.wbufs.layers[i], dh, self.st.layers[i].linear, nv_b }, .{ &dout, &out_lin }, .{ .wait = last_layer or prof });
                 deinitLinear(&self.st.layers[i].linear);
                 self.st.layers[i].linear = out_lin;
             }
             dh.deinit();
             dh = dout;
+            if (prof) {
+                const ms = @as(f64, @floatFromInt(t_layer.untilNow(self.io, .awake).toNanoseconds())) / 1e6;
+                log.info("PF_PROF layer {d} ({s}): {d:.2} ms", .{ i, if (self.cfg.isFullAttention(i)) "QSA" else "GDN", ms });
+            }
+        }
+        if (prof) {
+            const ms = @as(f64, @floatFromInt(t_chunk.untilNow(self.io, .awake).toNanoseconds())) / 1e6;
+            log.info("PF_PROF chunk layers total: {d:.2} ms", .{ms});
         }
         // Save chunk residual rows (f32, hcH each) for decoupled batched MTP
         // catch-up, which runs once after the whole prompt is committed.

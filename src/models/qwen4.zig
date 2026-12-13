@@ -93,6 +93,15 @@ pub fn useFused5() bool {
     return std.c.getenv("WICK_FUSED5") != null;
 }
 
+pub fn usePrefillProf() bool {
+    return std.c.getenv("WICK_PREFILL_PROF") != null;
+}
+
+/// Ablation: skip the persistent recurrence (timing only, breaks quality).
+pub fn useNoRec() bool {
+    return std.c.getenv("WICK_NOREC") != null;
+}
+
 const MAX_RANK = tape.MAX_RANK;
 
 pub const Config = struct {
@@ -648,7 +657,6 @@ pub const GatedDeltaNet = struct {
         const value_dim = nv * dv;
         const conv_dim = 2 * key_dim + value_dim;
         const K = cfg.linear_conv_kernel_dim;
-        const reps = @divExact(nv, nk);
         const Ni: i64 = @intCast(N);
 
         const qkv2 = dense(x, self.in_proj_qkv); // [B,N,conv_dim]
@@ -664,8 +672,8 @@ pub const GatedDeltaNet = struct {
         const q = qkv.slice1d(2, 0, key_dim).reshape(.{ B, N, nk, dk });
         const k = qkv.slice1d(2, key_dim, key_dim).reshape(.{ B, N, nk, dk });
         const v = qkv.slice1d(2, 2 * key_dim, value_dim).reshape(.{ B, N, nv, dv });
-        const qh = q.repeatTile(2, reps).l2norm(3, 1e-6).reshape(.{ Ni, nv, dk });
-        const kh = k.repeatTile(2, reps).l2norm(3, 1e-6).reshape(.{ Ni, nv, dk });
+        const qh = q.l2norm(3, 1e-6).reshape(.{ Ni, nk, dk });
+        const kh = k.l2norm(3, 1e-6).reshape(.{ Ni, nk, dk });
         const vt = v.reshape(.{ Ni, nv, dv });
         // Padded-tail: tokens >= nv get identity transition (decay=1, beta=0)
         // so S is bit-exact preserved; pad rows stay finite (no NaN routing).
@@ -675,7 +683,11 @@ pub const GatedDeltaNet = struct {
         const alg = if (self.A_log.dtype() != x.dtype()) self.A_log.convert(x.dtype()) else self.A_log;
         const decay = dense(x, self.in_proj_a).add(dtb).softplus().mul(alg.exp()).neg().exp().reshape(.{ Ni, nv }).mul(vf).add(Tensor.scalar(1, .f32).sub(vf));
         const z = dense(x, self.in_proj_z).reshape(.{ Ni, nv, dv });
-        const rr = fused.gdnRecPrefill(dk, dv, cfg.rms_norm_eps, nv, Ni, st.S, qh, kh, vt, beta, decay, z, self.norm_w);
+        const RecOut = @TypeOf(fused.gdnRecPrefill(dk, dv, cfg.rms_norm_eps, nv, nk, Ni, st.S, qh, kh, vt, beta, decay, z, self.norm_w));
+        const rr = if (useNoRec())
+            @as(RecOut, .{ .Snew = st.S.reshape(.{ nv, dk, dv }), .normed = Tensor.scalar(0, .f32).broadcastTo(.init(.{ Ni, nv, dv }, .f32)) })
+        else
+            fused.gdnRecPrefill(dk, dv, cfg.rms_norm_eps, nv, nk, Ni, st.S, qh, kh, vt, beta, decay, z, self.norm_w);
         const out = dense(rr.normed.reshape(.{ B, N, value_dim }), self.out_proj);
         const new_conv = win.dynSlice1d(1, n_valid, K - 1);
         return .{ .out = out, .st = .{ .S = rr.Snew.reshape(.{ B, nv, dk, dv }), .conv = new_conv } };
