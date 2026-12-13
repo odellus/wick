@@ -1937,3 +1937,27 @@ sc+mn u32 broadcast (Astra #9 §9, layout-only), routing/argsort reduction,
 GDN z-proj occupancy. Correction reduction is arithmetic-risky (gate now
 robust but keep bit-exact).
 
+**13.5 inkspren head-to-head refresh (post P3-U4, same session, back-to-back).**
+Rebuilt inkspren's actual routed_q4.hip both ways (ffp=off = their shipping
+bit-parity config; ffp=fast = FMA contraction) and ran interleaved with the
+Wick probe at the same clock state (M16/expert, T=512, 256 tiles, E256/I512/
+K2048, real blk.8 weights):
+
+| kernel | ms | note |
+|---|---|---|
+| inkspren HIP ffp=off (shipping) | 4.80 / 4.92 | stable across cold+warm |
+| inkspren HIP ffp=fast | 2.44 / 2.45 | stable cold AND warm (§25's 2.33 was not a clock artifact) |
+| Wick gateUpP P3-U4 | 3.50 / 3.54 | unfused (2I outputs); inkspren's number INCLUDES fused silu*mul |
+| Wick affine-f16 Triton | 2.83 / 3.18 | clock-sensitive control (2.8-3.9 range) |
+
+**Verdict: Wick gateUpP beats inkspren's shipping config 1.39x; inkspren with
+FMA contraction still leads Wick 1.43x.** The ffp gap is VALU contraction in
+the per-group affine-min correction, NOT clocks (both configs stable across
+cold/warm). gateUpP is clock-INsensitive (3.5-3.6 always) while affine-f16
+swings 2.8-3.9 — the 13.3c "0.933 ratio" was affine measured at a slow clock;
+treat gateUpP≈3.5ms as the stable number. Next lever this exposes: get FMA
+contraction into fly's correction arithmetic (mul+add → fma) — potentially
+the biggest remaining gateUpP win, and it is arithmetic-IDENTICAL if the
+correction already evaluates as fma in the ref (needs bit-exact check; fma
+changes rounding, so gate recalibration may be needed).
+
