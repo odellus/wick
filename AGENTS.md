@@ -54,7 +54,7 @@ When this session compacts, the handoff summary MUST point to this file
   ./bazel-bin/external/wick+/examples/<name>`.
 - Canonical gates: WICK_SELFTEST=1 WICK_I8WMMA=1 WICK_I8DENSE=1 WICK_FLASH=1
   (+WICK_FUSED=1 gdnProj, +WICK_FUSED2=1 gdnRec, +WICK_FUSED3=1 hcNorm/hcMix,
-  +WICK_FUSED4=1 hcDown). Selftest ~10min. Warmed decode bench:
+  +WICK_FUSED4=1 hcDown, +WICK_FUSED5=1 gdnRecPrefill prefill). Selftest ~10min. Warmed decode bench:
   /tmp/wick_decode_bench.sh (server WICK_PORT=8000).
 - fly DSL: src/i8wmma.zig is the template; src/fused.zig the hand-fused kernels.
   fly atomics are monotonic-only (no fence/acq_rel) — cross-CTA producer/consumer
@@ -64,6 +64,8 @@ When this session compacts, the handoff summary MUST point to this file
   `.addOffset(x)` — `.add(x)` panics "unsupported scalar type !fly.ptr<...>".
   Scrub with `grep -nE '\.add\(@as\(i64' src/*.zig` — every hit must be INSIDE
   an addOffset arg (i64 index math), never `ptr.addOffset(B).add(s)`.**
-- PREFILL priority (user): inkspren @ remote ~/src/inkspren — q8_wmma.hip tiles
-  64ch x 64tok/CTA (NT=4) vs Wick gemmSym 64x16 (16x weight re-read at C=256).
-  Ported as i8wmma.gemmSymW (WICK_GEMM_W=1). See TODO/PLAN 12.9, BENCH §36.
+- PREFILL priority (user): inkspren @ remote ~/src/inkspren studied; gemmSymW
+  port NEUTRAL (weight re-read not the bottleneck). Real levers landed 12.9:
+  gdnRecPrefill (FUSED5, S in registers across C tokens) + padded tail (n_valid
+  through GDN/QSA/MoE/PLE; tail>13 = one C=256 chunk). 383-394 tok/s (was 308,
+  tail cliff 30.6). Next: 12.10 per-layer prof + QSA/chunkwise-GDN. BENCH §38.

@@ -1616,3 +1616,49 @@ TTFT, PREFILL_C 256→512, rocprofv3 prefill timeline to rank levers.
 
 
 
+
+## 38. Sprint 12.9 landed — persistent GDN prefill recurrence + padded tail (ee5a370)
+
+**Two prefill levers verified green** (WICK_FUSED5=1 + all fused gates;
+GREEDY32 bit-exact, affine 16/16 on the 300-token prompt which exercises the
+padded tail, diverse top-logit 15.8203 vs 15.7109 f16-grouped ref, Δ0.109<0.5):
+
+**1. gdnRecPrefill (WICK_FUSED5) — the GDN state-traffic lever.**
+stepN's 256-step unrolled recurrence flowed the 2MiB S[1,32,128,128] f32 tensor
+through GLOBAL memory every token (~30GiB/chunk state traffic, Astra's #1
+hypothesis). `fused.gdnRecPrefill` is ONE launch for all C tokens: grid NV=32
+heads x 128 threads (one DV column/thread), S[DK,DV] carried in REGISTERS
+(fly splat(DK) loop-carried through openFor), k/q staged in LDS, per-token math
+identical to gdnRec (decay -> kv_mem -> delta -> rank-1 update -> ot -> gated
+RMSNorm LDS tree). S read once, written once. `GatedDeltaNet.prefillN` batches
+proj+conv+l2norm+beta/decay and returns only the FINAL state.
+**TTFT 256: 837 -> 672-678ms; PREFILL_BENCH 256: 308.8 -> 383.4 tok/s (+24%).**
+
+**2. Padded tail (P0) — the tail-cliff fix.**
+Before: any prompt not a multiple of 256 ran its tail as T=1 prefillOne steps
+(~62ms/tok): 510 tok = 256-chunk + 254 steps = **16.5s (30.6 tok/s, 10x
+collapse)**. Now: tail>13 runs as ONE padded C=256 chunk with runtime n_valid
+(crossover ~830/62≈13; below that T=1 stays cheaper). State-neutral padding:
+- GDN: identity transition for pad tokens (decay=1, beta=0 applied AFTER
+  parameterization — softplus(0)≠0, sigmoid(0)=0.5); S bit-exact preserved.
+- GDN/PLE conv state: dynSlice1d at n_valid (new tensor.dynSlice1d, zml Slice.dyn).
+- QSA: indexer kgr/psum updates select-masked (pad must not corrupt compressed
+  key groups); pad KV rows are dirty but causally masked for valid queries and
+  overwritten by decode at pos_val (design B).
+- MoE grouped: pad assignments sort LAST within each expert (key=2*eidx+is_pad,
+  stable argsort) so they never consume capacity slots, and vf zeroes their
+  dispatch/combine. nv==N => key=2*eidx => identical order (bit-exact).
+- PLE: pleEmbed called with the valid range only, emb zero-padded to C rows.
+- Server: hist/resid/pos_val advance by n_valid; RowDyn selects last VALID row
+  for the head; MTP catch-up consumes valid resid rows unchanged.
+**PREFILL_BENCH 510: 16533.6ms (30.8 tok/s) -> **1295.5ms = 393.7 tok/s (12.8x)**; 256 = 677.5ms = 377.9 tok/s.**
+
+**Neutral: gemmSymW (WICK_GEMM_W).** inkspren 64ch x 64tok tile port: v1 35KB
+LDS 977ms (slower), v2 GU=4 17.5KB LDS 866ms (neutral vs 837). Dense weight
+re-read is NOT the prefill bottleneck. Kept env-gated as documented-neutral.
+
+**Next levers (383 -> 600 needs another ~36% wall reduction):** per-layer host
+timing (WICK_PREFILL_PROF) to rank GDN-rec vs QSA-stepN vs dense vs HC; QSA
+stepN is still a 256-step unrolled writeRow+indexer loop (10 layers); chunkwise
+(blockwise delta-rule) GDN with WMMA if the persistent recurrence still
+dominates; HC 8192-wide f32 residual fusion gaps (Astra #3).
