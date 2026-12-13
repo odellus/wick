@@ -177,7 +177,8 @@ pub fn main(init: std.process.Init) !void {
     const tp = std.Io.Timestamp.now(io, .awake);
     for (0..PIT) |_| prunner.run(io, .{ xb, qpb, sb, mb }, .{&yp}, .{ .wait = true });
     const p_ms = @as(f64, @floatFromInt(tp.untilNow(io, .awake).toNanoseconds())) / 1e6 / @as(f64, @floatFromInt(PIT));
-    log.info("gateUpP direct-global: {d:.4} ms/iter  weight-read {d:.1} GB/s", .{ p_ms, aff_bytes / (p_ms / 1e3) / 1e9 });
+    const p_bytes: f64 = @as(f64, @floatFromInt(E * N * K)) * 0.625;
+    log.info("gateUpP direct-global: {d:.4} ms/iter  weight-read {d:.1} GB/s", .{ p_ms, p_bytes / (p_ms / 1e3) / 1e9 });
     yp.deinit();
     const ITERS: usize = 100;
     const aff_bytes: f64 = @as(f64, @floatFromInt(E * N * K)) * 0.625;
