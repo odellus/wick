@@ -578,6 +578,9 @@ pub const Engine = struct {
     pub fn prefill(self: *Engine, tokens: []const i32) !void {
         const T = tokens.len;
         if (T + 2 > MAXLEN) return error.PromptTooLong;
+        const prof = q4.usePrefillProf();
+        var t_chunks: std.Io.Timestamp = undefined;
+        if (prof) t_chunks = .now(self.io, .awake);
         var start: usize = 0;
         while (start + PREFILL_C <= T) : (start += PREFILL_C) {
             const seg = tokens[start .. start + PREFILL_C];
@@ -596,7 +599,17 @@ pub const Engine = struct {
                 try self.prefillOne(tok, gi == T - 1);
             }
         }
+        if (prof) {
+            const ms = @as(f64, @floatFromInt(t_chunks.untilNow(self.io, .awake).toNanoseconds())) / 1e6;
+            log.info("PF_WHOLE chunks: {d:.2} ms", .{ms});
+        }
+        var t_catch: std.Io.Timestamp = undefined;
+        if (prof) t_catch = .now(self.io, .awake);
         try self.catchupMtp(tokens);
+        if (prof) {
+            const ms = @as(f64, @floatFromInt(t_catch.untilNow(self.io, .awake).toNanoseconds())) / 1e6;
+            log.info("PF_WHOLE catchupMtp: {d:.2} ms", .{ms});
+        }
         self.cand = argmaxSlice(self.last_logits);
     }
 
