@@ -983,6 +983,7 @@ pub const MoE = struct {
     /// E/k (~32x for 256/top-8) — the dominant decode bottleneck. Same math as
     /// forward (non-selected experts contribute exactly 0 to the routed sum).
     pub fn step(self: MoE, x: Tensor, comptime cfg: Config) Tensor {
+        if (std.c.getenv("WICK_NOMOE") != null) return x; // profiling only: isolate MoE cost
         const H = cfg.hidden_size;
         const E = cfg.num_experts;
         const I = cfg.moe_intermediate_size;
@@ -1020,6 +1021,7 @@ pub const MoE = struct {
     /// experts gather T*k distinct expert matrices and bmm over them, then
     /// reduce per token. Weights read once for the pair.
     pub fn step2(self: MoE, x: Tensor, comptime cfg: Config) Tensor {
+        if (std.c.getenv("WICK_NOMOE") != null) return x; // profiling only: isolate MoE cost
         const H = cfg.hidden_size;
         const E = cfg.num_experts;
         const I = cfg.moe_intermediate_size;
