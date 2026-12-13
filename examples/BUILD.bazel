@@ -120,6 +120,17 @@ zig_binary(
         "@zml//zml",
     ],
 )
+zig_binary(
+    name = "q8_gemm_probe",
+    main = "q8_gemm_probe.zig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:wick",
+        "@zml//bazel",
+        "@zml//zml",
+    ],
+)
+
 
 zig_binary(
     name = "q4k_moe_probe",
