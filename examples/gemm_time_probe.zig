@@ -121,4 +121,7 @@ pub fn main(init: std.process.Init) !void {
     try benchShape(alloc, io, platform, 256, 4096, 2048); // z
     try benchShape(alloc, io, platform, 256, 2048, 4096); // out_proj
     try benchShape(alloc, io, platform, 256, 32, 2048);   // b/a
+    try benchShape(alloc, io, platform, 256, 256, 8192);  // hc mix_down
+    try benchShape(alloc, io, platform, 256, 8192, 256);  // hc mix_up
+    try benchShape(alloc, io, platform, 256, 4, 8192);    // hc inject_w
 }
