@@ -1402,3 +1402,42 @@ the alloc, and XLA-dump profiling of the giant exe vs per-layer kernel counts;
 if still slower, the real decode bottleneck is GPU compute (MoE expert
 gather/dequant + M=2 gemms) -> 12.2/12.6 integer MoE + dispatch reuse.
 
+
+
+## 33. Sprint 12.5 decode profiling — integer MoE decode tested, phase breakdown (WICK_PROF)
+
+**Integer MoE decode (WICK_MOEINT).** Decode MoE.step/step2 read the packed
+affine experts in-kernel via idx-indexed kernels (no f16 gather, no dequant
+dispatch): first tiled `batchedIdx/batched5Idx` (64af7f4), then the BENCH §18
+row-per-CTA GEMV shape `gemvIdx/gemv5Idx` (56e2305, no MFMA, BN16/BK512).
+Selftest gates GREEN both times (GREEDY32 bit-exact, France 16/16, diverse
+Δ<0.5, TTFT 861-864ms). **Warmed 256-token A/B (essay prompt, 3 reqs, same
+binary gates): f16-expert baseline 17.80 tok/s; MOEINT tiled 15.54 (0.87x);
+MOEINT gemv 16.55 (0.93x).** Correct but NOT a win: XLA's gather+bmm over the
+16 expert matrices is already efficient; the Triton dequant-GEMV path is
+slower end-to-end despite 3x less weight bytes.
+
+**Phase timers (WICK_PROF=1, specGenerate, 32-iter cumulative averages, ms
+per iteration; ~1.8 tokens accepted/iter):**
+
+| config | draft | verify | (ple I/O) | commit | total |
+|---|---|---|---|---|---|
+| baseline (f16 MoE) | 6.0 | 86.2 | 4.2 | 1.6 | 93.8 |
+| MOEINT gemv | 7.1 | 92.6 | 4.4 | 2.7 | 102.4 |
+| WICK_NOMOE (profiling hook, MoE skipped) | 5.7 | 66.1 | 3.7 | 0.5 | 72.3 |
+
+**MoE cost = 86.2 - 66.1 = 20.1 ms/verify (23%).** The f16 gather+bmm moves
+its ~11.5 GB/verify far faster than the naive 256 GB/s model predicts; the
+integer path's ceiling is therefore ~20 ms, and the Triton gemv lands at
+~26.5 ms. **The dominant decode cost is the 66 ms non-MoE verify: ~1400 GPU
+kernels/verify (~35/layer) at ~47 µs/kernel — dispatch-bound, not
+bandwidth-bound.** The lever is kernel-COUNT reduction (epilogue fusion into
+fly matmul stores; in-kernel cross-KS reduction to delete the split-K
+sumAxis dispatches), not capture (§32) and not integer experts (this
+section). pleEmbed host file I/O is 4.2 ms/iter (4%) — secondary.
+
+**Profiling tooling notes.** rocprofv3 launch-mode panics pre-load
+("start index N > end N-1", no stack); `--attach` needs the WICK_PTRACE=1
+PR_SET_PTRACER_ANY hook under yama ptrace_scope=1, and even then collects
+nothing on already-initialized HSA. Host phase timers (WICK_PROF) +
+WICK_NOMOE ablation are the working profiling path on this stack.
