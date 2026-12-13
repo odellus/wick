@@ -1740,3 +1740,41 @@ Decode stepN untouched; dispatched in QsaPrefill/QsaPrefillG via useQsaBatch().
 
 Now GDN ~12ms/layer x30 = 360ms (72%) dominates; QSA ~11ms x10 = 110ms (22%).
 Next: GDN non-rec ~8ms conv/norms/MoE/HC (12.10c), GEMM occupancy (12.10d).
+
+## 41. Sprint 12.10c — orchestration accounting + padded MTP catch-up (9c98ce6..c81e524)
+
+**Astra #7 pivot:** stop guessing layer kernels; account the WHOLE prefill.
+rocprofv3 segfaults at Zig startup (instrumentation incompat) — used PF_WHOLE
+host timers instead. Added the 3 HC GEMM shapes to gemm_time_probe.
+
+**PF_WHOLE accounting (256 tok):** chunks ~510ms + **catchupMtp ~136ms** =
+646ms. The MTP catch-up (sync MTP KV state after prefill, inside the timed
+prefill()) was the 147ms "orchestration gap" Astra ranked #1: CATCH_N=32 ran
+7 full batches + **31 T=1 MTP steps (~93ms)**.
+
+**HC GEMM probe (M256):** mix_down N256K8192 = 315us (5.4 TOPS, small-N grid);
+mix_up N8192K256 = 270us; inject_w N4K8192 = 109us (f16-dequant). ~0.7ms GEMM
+per HC invocation x2/layer x40 = **56ms/chunk**. HC runs 80x/chunk (shared
+GDN+QSA) — strongest shared kernel lever (fusion pending). Head is already
+last-valid-row-only (RowDyn->HeadF M1), not M256.
+
+**Padded MTP catch-up (2135d56):** all batches CATCH_N wide; last zero-padded
+to nv=rem (state-neutral: QSA indexer/MoE mask pad, dirty pad KV causally
+masked + overwritten by decode — design B). trunkN/MtpCatchN take nv; mc_exe
+gains nvC_spec. Eliminates the T=1 remainder loop. catchupMtp 136->89ms.
+
+**CATCH_N sweep (c81e524):** 32->89ms, 64->56ms, 128->37ms, **256->24ms**
+(256 tok, one grouped-MoE trunk batch, weights read once; sublinear per-batch
+cost). 510 tok: 176->117->73->47ms. CATCH_N=256 best (MOE_CAP=32 at 256 tok
+matches prefill; pad KV positions > MAXLEN clamp to no-op writeRow).
+
+**Gates green** (QSAB + all fused): GREEDY32 bit-exact, affine 16/16, diverse
+15.8828 (Δ0.172<0.5), TTFT 256 679->520ms.
+**PREFILL_BENCH 256: 383->479 tok/s (+25%); 510: 394->479 tok/s (+22%).**
+
+**Remaining toward 600 (534->426ms, -20%):** chunks ~510ms serialized now
+dominate (GDN ~12ms x30 + QSA ~11ms x10). Levers: HC prefill fusion (hcNorm/
+hcMix, 80x/chunk, ~56ms GEMM + elementwise), GDN rec occupancy (32 CTAs on 40
+CUs, 128 VGPR/thread S — Astra flags spills), GDN conv+q/k-norm fusion,
+quantize-once QKV/Z (~4ms). Astra #7 conservative target ~500, 600 achievable
+but needs the unexplained layer work reduced ~59%.
