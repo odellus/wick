@@ -336,7 +336,7 @@ pub const Engine = struct {
         const sinN: zml.Tensor = .init(.{ CATCH_N, rot }, .f32);
         var mce_exe = try wick.jit(q4.Model.EmbedRowsF(cfg).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.embed), idsN }, .{});
         errdefer mce_exe.deinit();
-        var mc_exe = try wick.jit(q4.MtpCatchN(cfg, CATCH_N, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.mtp.?), cembN, chypN, wick.lower(mtp_st_spec), cosN, sinN, posC_spec }, .{});
+        var mc_exe = try wick.jit(q4.MtpCatchN(cfg, CATCH_N, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.mtp.?), cembN, chypN, wick.lower(mtp_st_spec), cosN, sinN, posC_spec, nvC_spec }, .{});
         errdefer mc_exe.deinit();
         var mcra_exe = try wick.jit(q4.Model.RopeSpanF(cfg, CATCH_N).f).compile(alloc, io, platform, .{posC_spec}, .{});
         errdefer mcra_exe.deinit();
@@ -636,40 +636,42 @@ pub const Engine = struct {
         if (T < 2) return;
         const N = CATCH_N;
         const row_bytes: usize = @intCast(self.hcH * 4);
+        const total = T - 1;
         var base: usize = 0;
-        while (base + N <= T - 1) : (base += N) {
-            var ids_b = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{N}, .i32), std.mem.sliceAsBytes(tokens[base + 1 .. base + N + 1])));
+        // All batches are CATCH_N wide; the last is zero-padded to nv=rem
+        // (state-neutral: QSA indexer/MoE mask pad, dirty pad KV rows are
+        // causally masked and overwritten by decode). Eliminates the T=1
+        // remainder loop (31 steps ~ 93ms at 256 tok).
+        while (base < total) : (base += N) {
+            const rem = @min(N, total - base);
+            var ids: [N]i32 = @splat(0);
+            @memcpy(ids[0..rem], tokens[base + 1 .. base + rem + 1]);
+            var ids_b = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{N}, .i32), std.mem.sliceAsBytes(ids[0..N])));
             var emb: zml.Buffer = undefined;
             self.mce_run.run(self.io, .{ self.wbufs.embed, ids_b }, .{&emb}, .{ .wait = false });
             ids_b.deinit();
             var pos_b = try zml.Buffer.scalar(self.io, self.platform, @as(i32, @intCast(base)) + 1, .i32);
+            var nv_b = try zml.Buffer.scalar(self.io, self.platform, @as(i32, @intCast(rem)), .i32);
             var cos_b: zml.Buffer = undefined;
             var sin_b: zml.Buffer = undefined;
             self.mcra_run.run(self.io, .{pos_b}, .{ &cos_b, &sin_b }, .{ .wait = false });
-            var hp = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{ 1, N, self.hcH }, .f32), self.resid.items[base * row_bytes .. (base + N) * row_bytes]));
+            var hp: zml.Buffer = undefined;
+            var hp_pad: ?[]u8 = null;
+            if (rem == N) {
+                hp = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{ 1, N, self.hcH }, .f32), self.resid.items[base * row_bytes .. (base + N) * row_bytes]));
+            } else {
+                const buf = try self.alloc.alloc(u8, N * row_bytes);
+                @memcpy(buf[0 .. rem * row_bytes], self.resid.items[base * row_bytes .. (base + rem) * row_bytes]);
+                @memset(buf[rem * row_bytes ..], 0);
+                hp = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{ 1, N, self.hcH }, .f32), buf));
+                hp_pad = buf;
+            }
             var h_next: zml.Buffer = undefined;
             var mst_out: BFull = undefined;
-            self.mc_run.run(self.io, .{ self.mtp_wbufs, emb, hp, self.mst, cos_b, sin_b, pos_b }, .{ &h_next, &mst_out }, .{ .wait = true });
+            self.mc_run.run(self.io, .{ self.mtp_wbufs, emb, hp, self.mst, cos_b, sin_b, pos_b, nv_b }, .{ &h_next, &mst_out }, .{ .wait = true });
             h_next.deinit(); emb.deinit(); hp.deinit();
-            cos_b.deinit(); sin_b.deinit(); pos_b.deinit();
-            deinitFull(&self.mst);
-            self.mst = mst_out;
-        }
-        while (base < T - 1) : (base += 1) {
-            var mib = try idsBuf(self.io, self.platform, tokens[base + 1]);
-            var memb: zml.Buffer = undefined;
-            self.errun.run(self.io, .{ self.wbufs.embed, mib }, .{&memb}, .{ .wait = false });
-            mib.deinit();
-            var mpos_b = try zml.Buffer.scalar(self.io, self.platform, @as(i32, @intCast(base)) + 1, .i32);
-            var mcos_b: zml.Buffer = undefined;
-            var msin_b: zml.Buffer = undefined;
-            self.rarun.run(self.io, .{mpos_b}, .{ &mcos_b, &msin_b }, .{ .wait = false });
-            var hp = try zml.Buffer.fromSlice(self.io, self.platform, zml.Slice.init(.init(.{ 1, 1, self.hcH }, .f32), self.resid.items[base * row_bytes .. (base + 1) * row_bytes]));
-            var mh_next: zml.Buffer = undefined;
-            var mst_out: BFull = undefined;
-            self.crun.run(self.io, .{ self.mtp_wbufs, memb, hp, self.mst, mcos_b, msin_b, mpos_b }, .{ &mh_next, &mst_out }, .{ .wait = true });
-            mh_next.deinit(); memb.deinit(); hp.deinit();
-            mcos_b.deinit(); msin_b.deinit(); mpos_b.deinit();
+            if (hp_pad) |b| self.alloc.free(b);
+            cos_b.deinit(); sin_b.deinit(); pos_b.deinit(); nv_b.deinit();
             deinitFull(&self.mst);
             self.mst = mst_out;
         }

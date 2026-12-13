@@ -1563,7 +1563,7 @@ pub const Mtp = struct {
     /// sequential trunk calls in one graph. emb [1,N,H] = next-token
     /// embeddings, h_prev [1,N,hc*H] = main-model residual rows; MoE grouped
     /// (weights read once). Returns all N residuals + the FINAL KV state.
-    pub fn trunkN(self: Mtp, comptime N: usize, emb: Tensor, h_prev: Tensor, st: FullState, cosN: Tensor, sinN: Tensor, pos: Tensor, comptime cap: i64, comptime cfg: Config) struct { h_next: Tensor, st: FullState } {
+    pub fn trunkN(self: Mtp, comptime N: usize, emb: Tensor, h_prev: Tensor, st: FullState, cosN: Tensor, sinN: Tensor, pos: Tensor, nv: Tensor, comptime cap: i64, comptime cfg: Config) struct { h_next: Tensor, st: FullState } {
         const H = cfg.hidden_size;
         const hc = cfg.hc_count;
         const e = rmsNorm(emb, self.enorm, cfg.rms_norm_eps); // [1,N,H]
@@ -1572,10 +1572,10 @@ pub const Mtp = struct {
         const cat = Tensor.concat(&.{ et, hn }, 3); // [1,N,hc,2H]
         const res = dense(cat, self.eh_proj).reshape(.{ 1, N, hc * H });
         const a = self.layer.attn_hc.forward(res, cfg);
-        const r = self.layer.mixer.full.stepN(N, a.mixed, cosN, sinN, st, pos, Tensor.scalar(@as(i32, @intCast(N)), .i32), cfg);
+        const r = self.layer.mixer.full.stepN(N, a.mixed, cosN, sinN, st, pos, nv, cfg);
         const h = inject(a.hyper, r.out, a.inject, cfg);
         const m = self.layer.mlp_hc.forward(h, cfg);
-        const mo = self.layer.moe.grouped(m.mixed, cap, Tensor.scalar(@as(i32, @intCast(N)), .i32), cfg);
+        const mo = self.layer.moe.grouped(m.mixed, cap, nv, cfg);
         const h_next = inject(m.hyper, mo, m.inject, cfg);
         return .{ .h_next = h_next, .st = r.sts[N - 1] };
     }
@@ -1602,8 +1602,8 @@ pub fn MtpCatchF(comptime cfg: Config) type {
 /// Batched MTP catch-up over N committed tokens (state sync, no lm_head).
 pub fn MtpCatchN(comptime cfg: Config, comptime N: usize, comptime cap: i64) type {
     return struct {
-        pub fn f(mtp: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cosN: Tensor, sinN: Tensor, pos: Tensor) struct { h_next: Tensor, st: FullState } {
-            const t = mtp.trunkN(N, emb, h_prev, st, cosN, sinN, pos, cap, cfg);
+        pub fn f(mtp: Mtp, emb: Tensor, h_prev: Tensor, st: FullState, cosN: Tensor, sinN: Tensor, pos: Tensor, nv: Tensor) struct { h_next: Tensor, st: FullState } {
+            const t = mtp.trunkN(N, emb, h_prev, st, cosN, sinN, pos, nv, cap, cfg);
             return .{ .h_next = t.h_next, .st = t.st };
         }
     };
