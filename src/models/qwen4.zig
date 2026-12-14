@@ -203,10 +203,17 @@ pub const QW = struct {
     /// i8 codes [out,in] (GGUF order, NOT transposed) and sym.sc is f16
     /// [out,in/32]; dense() runs i8-WMMA gemmSym instead of dequant. s=null.
     sym: ?Sym = null,
+    /// Sprint 13.6: native affine Q4_K pack (WICK_Q4KDENSE). When set, q is
+    /// fragment-native packed qp [out/64,in/32,4,1,16,16] u8 (GGUF codes,
+    /// lossless) and aff.sc/aff.mn are f16 [out,in/32]; dense() runs i8-WMMA
+    /// gemmAffP. No f16 weight exists. s=null, sym=null.
+    aff: ?Aff = null,
 
     pub const Sym = struct { sc: Tensor };
+    pub const Aff = struct { sc: Tensor, mn: Tensor };
 
     pub fn dequant(self: QW) Tensor {
+        if (self.aff != null) @panic("QW.dequant on native packed Q4_K; dispatch through dense()");
         const s = self.s orelse return self.q;
         if (self.q.dtype() != .i8) return self.q;
         // per-channel scale (s.dim(red)==1) broadcasts; group-wise scales
@@ -220,6 +227,7 @@ pub const QW = struct {
 /// (dequantized first).
 pub fn dense(x: Tensor, w: anytype) Tensor {
     if (@TypeOf(w) == QW) {
+        if (w.aff) |aff| return denseAff(x, w.q, aff.sc, aff.mn);
         if (w.sym) |sym| return denseSym(x, w.q, sym.sc);
         return dense(x, w.dequant());
     } else {
@@ -281,6 +289,30 @@ fn denseSym(x: Tensor, q: Tensor, sc: Tensor) Tensor {
         break :blk if (M >= 64 and useGemmW()) i8wmma.gemmSymW(M, N, in, q8.xq, q8.xd, q, sc)
             else i8wmma.gemmSym(M, N, in, q8.xq, q8.xd, q, sc);
     };
+    var d = dimsCopy(x);
+    d[x.rank() - 1] = N;
+    const yr = if (y.dtype() != xdt) y.convert(xdt) else y;
+    return yr.reshape(d[0..x.rank()]);
+}
+
+/// Sprint 13.6: native affine Q4_K dense path. qp[N/64,K/32,4,1,16,16] u8 +
+/// sc/mn[N,K/32] f16 stay packed on device; activations Q8-quantized per
+/// group-of-32 (same quantizer as the proven MoE/gemmSym path), i8xi8->i32
+/// WMMA + affine correction. All M>=1 incl decode M=1 (row-clamped staging,
+/// masked stores) — no f16-weight GEMV fallback. N comes from sc.dim(0):
+/// qp.dim(0) is N/64.
+fn denseAff(x: Tensor, qp: Tensor, sc: Tensor, mn: Tensor) Tensor {
+    const in = x.dim(x.rank() - 1);
+    const M: i64 = @intCast(@divExact(x.count(), @as(usize, @intCast(in))));
+    const N = sc.dim(0);
+    const xdt = x.dtype();
+    std.debug.assert(M > 0 and in > 0 and N > 0);
+    std.debug.assert(@rem(in, 256) == 0 and @rem(N, 64) == 0);
+    std.debug.assert(sc.dim(1) == @divExact(in, 32) and mn.dim(0) == N and mn.dim(1) == @divExact(in, 32));
+    std.debug.assert(qp.dim(0) == @divExact(N, 64) and qp.dim(1) == @divExact(in, 32));
+    const xr = x.reshape(.{ M, in });
+    const q8 = i8wmma.quantize(1, M, in, xr);
+    const y = i8wmma.gemmAffP(M, N, in, q8.xq, q8.xd, q8.xs, qp, sc, mn);
     var d = dimsCopy(x);
     d[x.rank() - 1] = N;
     const yr = if (y.dtype() != xdt) y.convert(xdt) else y;

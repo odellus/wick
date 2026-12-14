@@ -575,6 +575,9 @@ const Loader = struct {
     affine: bool = false,
     sym: bool = false,
     sym_count: usize = 0,
+    aff_dense: bool = false,
+    aff_count: usize = 0,
+    aff_only: ?[]const u8 = null, // WICK_Q4KDENSE_ONLY: comma-sep name substrings
 
     fn find(self: *Loader, name: []const u8) Info {
         for (self.files) |f| {
@@ -774,9 +777,68 @@ const Loader = struct {
             self.sym_count += 1;
             return .{ .q = p.q, .s = null, .sym = .{ .sc = p.sc } };
         }
-        // Dense projections stay f16: per-channel i8 requant of q4_K flips
-        // greedy argmax (BENCH §10, 10.8b gate failure). QW{s=null} = identity.
+        // Sprint 13.6 (WICK_Q4KDENSE): native affine Q4_K dense — GGUF codes
+        // stay packed (LOSSLESS, w=sc*q-mn per group-32), fragment-native pack,
+        // i8-WMMA gemmAffP. NOT the naive per-channel i8 requant that flipped
+        // greedy argmax (BENCH §10). No dequant, no transpose, no f16 weight.
+        if (self.aff_dense and @rem(rows, 64) == 0 and in >= 256 and @rem(in, 256) == 0 and self.find(name).dtype == .q4_K and self.affAllowed(name)) {
+            const w = try self.q4kDensePackedPart(name, in, out_total, off, rows);
+            self.aff_count += 1;
+            return w;
+        }
+        // Remaining dense projections stay f16. QW{s=null} = identity.
         return .{ .q = try self.emit(.init(.{ in, rows }, .f16), try self.t2partBytes(name, in, out_total, off, rows)), .s = null };
+    }
+
+    /// Rollout allowlist: when WICK_Q4KDENSE_ONLY is set, only names containing
+    /// one of the comma-separated substrings take the native affine path.
+    fn affAllowed(self: *Loader, name: []const u8) bool {
+        const only = self.aff_only orelse return true;
+        var it = std.mem.splitScalar(u8, only, ',');
+        while (it.next()) |part| {
+            if (part.len > 0 and std.mem.indexOf(u8, name, part) != null) return true;
+        }
+        return false;
+    }
+
+    /// Sprint 13.6: NATIVE affine Q4_K dense loading (lossless). Raw Q4_K
+    /// superblocks -> q4kAffine (same conversion as the proven MoE path) ->
+    /// packWeightsDense fragment-native qp. Emits qp/sc/mn in QW tree order
+    /// (q, aff.sc, aff.mn); NO f16 weight materialization, NO transpose.
+    fn q4kDensePackedPart(self: *Loader, name: []const u8, in: i64, out_total: i64, off: i64, rows: i64) !q4.QW {
+        const info = self.find(name);
+        std.debug.assert(info.dtype == .q4_K);
+        std.debug.assert(info.dims.len == 2 and info.dims[0] == in and info.dims[1] == out_total);
+        std.debug.assert(@rem(in, 256) == 0 and @rem(rows, 64) == 0 and off >= 0 and rows <= out_total - off);
+        const K: usize = @intCast(in);
+        const N: usize = @intCast(rows);
+        const row_bytes = (K / 256) * 144;
+        if (info.byteSize() != @as(usize, @intCast(out_total)) * row_bytes) return error.InvalidQ4KDenseShape;
+        std.debug.assert(info.byteSize() <= self.rawbuf.len);
+        self.findFile(info).readRaw(self.io, info, self.rawbuf[0..info.byteSize()]) catch |e|
+            std.debug.panic("read {s}: {}", .{ name, e });
+        const raw = self.rawbuf[0..info.byteSize()];
+        const part = raw[@as(usize, @intCast(off)) * row_bytes ..][0 .. N * row_bytes];
+        const n = N * K;
+        const q = try self.alloc.alloc(u8, n / 2);
+        defer self.alloc.free(q);
+        const sc = try self.alloc.alloc(f16, n / 32);
+        defer self.alloc.free(sc);
+        const mn = try self.alloc.alloc(f16, n / 32);
+        defer self.alloc.free(mn);
+        q4kAffine(part, q, sc, mn);
+        const qp = try self.alloc.alloc(u8, n / 2);
+        errdefer self.alloc.free(qp);
+        i8wmma.packWeightsDense(qp, q, N, K);
+        const sc_bytes = try self.alloc.dupe(u8, std.mem.sliceAsBytes(sc));
+        errdefer self.alloc.free(sc_bytes);
+        const mn_bytes = try self.alloc.dupe(u8, std.mem.sliceAsBytes(mn));
+        errdefer self.alloc.free(mn_bytes);
+        const G = @divExact(in, 32);
+        const qpt = try self.emit(.init(.{ @divExact(rows, 64), G, 4, 1, 16, 16 }, .u8), qp);
+        const sct = try self.emit(.init(.{ rows, G }, .f16), sc_bytes);
+        const mnt = try self.emit(.init(.{ rows, G }, .f16), mn_bytes);
+        return .{ .q = qpt, .s = null, .aff = .{ .sc = sct, .mn = mnt } };
     }
 
     /// Quantizing full transpose (lm_head only: per-channel i8 is bit-exact
@@ -1081,6 +1143,8 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
         .i8 = use_i8,
         .affine = std.c.getenv("WICK_AFFINE") != null or std.c.getenv("WICK_I8WMMA") != null,
         .sym = std.c.getenv("WICK_I8DENSE") != null,
+        .aff_dense = std.c.getenv("WICK_Q4KDENSE") != null,
+        .aff_only = if (std.c.getenv("WICK_Q4KDENSE_ONLY")) |z| std.mem.span(z) else null,
         .scratch = try alloc.alloc(f32, @intCast(V * H)),
         .rawbuf = try alloc.alloc(u8, @intCast(@divTrunc(V * H, 32) * 34 + 4096)),
     };
@@ -1177,7 +1241,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
         .inject_w = null,
     };
     m.lm_head = try ld.t2q("output.weight", H, V);
-    log.info("loadQwen4: {d:.2} GB emitted, sym dense weights: {d} (WICK_I8DENSE)", .{ @as(f64, @floatFromInt(ld.total_bytes)) / 1e9, ld.sym_count });
+    log.info("loadQwen4: {d:.2} GB emitted, sym dense weights: {d} (WICK_I8DENSE), aff Q4_K dense: {d} (WICK_Q4KDENSE)", .{ @as(f64, @floatFromInt(ld.total_bytes)) / 1e9, ld.sym_count, ld.aff_count });
 
     // PLE (per-layer n-gram embeddings): present only in some checkpoints.
     // Emitted AFTER the Model leaves so uploadTree(Model) then uploadTree(Ple)
@@ -1308,6 +1372,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
 // ---- buffer upload (spec tree + flat host slices -> Buffer tree) ----
 
 pub fn BufTree(comptime T: type) type {
+    @setEvalBranchQuota(100000);
     return zml.meta.MapType(Tensor, zml.Buffer).map(T);
 }
 
