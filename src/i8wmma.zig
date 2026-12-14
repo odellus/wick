@@ -576,7 +576,7 @@ pub fn gemmAffP(M: i64, N: i64, K: i64, xq: Tensor, xd: Tensor, xs: Tensor, qp: 
     const y = S.Kernel.call(
         .{ .xq = xq.z, .xd = xd.z, .xs = xs.z, .qp = qp.z, .sc = sc.z, .mn = mn.z },
         .{ .y = .init(.{ M, N }, .f16) },
-        .{ .cfg = .{ .M = M, .N = N, .K = K }, .grid = .{ @divExact(N, 64), @divTrunc(M + 15, 16), 1 }, .threads = 128 },
+        .{ .cfg = .{ .M = M, .N = N, .K = K }, .grid = .{ @intCast(@divExact(N, 64)), @intCast(@divTrunc(M + 15, 16)), 1 }, .threads = 128 },
     ).y;
     return Tensor.fromZml(y);
 }
