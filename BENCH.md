@@ -2023,3 +2023,29 @@ gemv5Idx decode + batched5 prefill bridge -> gateUp5P fly kernel), Q6_K down
 blk.32-39 (4.29GB, group-16 symmetric signed-byte). Then fused indexed decode
 GEMV (gateUpIdx/downIdxReduce) for the 40 tok/s gap; indexer t2cat TQ1_0
 (340MB); 200k context gather-based sparse attention.
+
+## 46. Sprint 13.6b — Q5_K gate/up byte-native residency (batched5 bridge)
+
+Astra reply_12 §3 option (b): Q5_K codes 0..31 are exactly representable in
+signed i8 — no two-plane decomposition. Loader expertsGU gains a Q5_K branch
+(affPackOne5 reuse, same gate|up interleave as Q4_K): gu5_q [E,2I,H] u8 +
+gu5_sc/gu5_mn [E,2I,H/32] f16. MoE.gu5Packed availability dispatch: decode
+gemv5Idx(2I,H,k/Tk), grouped prefill affine.batched5(cap,2I,H,E) bridge
+(in-kernel affine dequant — NOT integer WMMA; gateUp5P fly kernel is the
+final form, §3.4). Server: decodeSpec/decodeBufs strip gu5_* per-field;
+decRun routes gu5 layers to the B slot (now the blk.32-39 (gu5,f16-dn)
+variant, moe_b keyed on layers[32].gu5_q availability); prefill pcgb/pcqb
+condition unchanged.
+
+**Result (canonical selftest, default packed, NO WICK_MOEINT):**
+- loadQwen4: **46.39 GB emitted** (was 50.62), packed-only gu/gu5/dn =
+  **24/9/33**, expert f16 **12.88 GB** (was 22.55). Net −4.23GB = 9 Q5_K gu
+  f16 leaves (9.66GB) minus gu5 byte packs+metadata (5.44GB).
+- GREEDY32 **bit-exact**, France/affine **16/16**, diverse 16.2969 vs ref
+  16.2344 = **Δ0.0625<0.5**, TTFT **445ms** (was 452), exit 0. Unit test PASSED.
+- Trap: gu5 sc/mn byte size is n/8 (E*2I*H/32 f16 elems × 2B), not n/4 —
+  emit() byteSize assert caught it at load.
+
+Remaining f16 expert residue 12.88GB: RAW I8 gu blk.0-7 (8.59GB, §4 unit-scale
+symmetric i8), Q6_K down blk.32-39 (4.29GB, §5 group-16 symmetric signed-byte).
+Then gateUp5P/down5P fly kernels + fused indexed decode GEMV (§8) for 40 tok/s.
