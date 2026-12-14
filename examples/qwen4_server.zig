@@ -1327,27 +1327,27 @@ var req_counter: std.atomic.Value(u64) = .init(0);
 
 fn handleChat(eng: *Engine, tk: *wick.tokenizer.Gpt2, alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server.Request, body: []const u8) !void {
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch {
-        try req.respond("{\"error\":\"invalid json\"}", .{ .status = .bad_request, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+        try req.respond("{\"error\":\"invalid json\"}", .{ .status = .bad_request, .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
         return;
     };
     defer parsed.deinit();
     const root = parsed.value;
-    if (root != .object) { try req.respond("{\"error\":\"bad request\"}", .{ .status = .bad_request }); return; }
+    if (root != .object) { try req.respond("{\"error\":\"bad request\"}", .{ .status = .bad_request, .keep_alive = false }); return; }
     const messages = if (root.object.get("messages")) |m| (if (m == .array) m.array else null) else null;
-    if (messages == null) { try req.respond("{\"error\":\"messages required\"}", .{ .status = .bad_request }); return; }
+    if (messages == null) { try req.respond("{\"error\":\"messages required\"}", .{ .status = .bad_request, .keep_alive = false }); return; }
     const stream = if (root.object.get("stream")) |s| (if (s == .bool) s.bool else false) else false;
     const max_tokens: usize = if (root.object.get("max_tokens")) |mt| (if (mt == .integer and mt.integer > 0) @intCast(mt.integer) else 256) else 256;
 
     const prompt_ids = renderChat(alloc, tk, messages.?) catch {
-        try req.respond("{\"error\":\"template render failed\"}", .{ .status = .bad_request });
+        try req.respond("{\"error\":\"template render failed\"}", .{ .status = .bad_request, .keep_alive = false });
         return;
     };
     defer alloc.free(prompt_ids);
 
-    eng.reset() catch { try req.respond("{\"error\":\"reset failed\"}", .{ .status = .internal_server_error }); return; };
+    eng.reset() catch { try req.respond("{\"error\":\"reset failed\"}", .{ .status = .internal_server_error, .keep_alive = false }); return; };
     eng.prefill(prompt_ids) catch |e| {
         const msg = if (e == error.PromptTooLong) "{\"error\":\"prompt too long for context window\"}" else "{\"error\":\"prefill failed\"}";
-        try req.respond(msg, .{ .status = .bad_request });
+        try req.respond(msg, .{ .status = .bad_request, .keep_alive = false });
         return;
     };
 
@@ -1361,6 +1361,7 @@ fn handleChat(eng: *Engine, tk: *wick.tokenizer.Gpt2, alloc: std.mem.Allocator, 
         var bw = try req.respondStreaming(&sbuf, .{
             .respond_options = .{
                 .status = .ok,
+                .keep_alive = false,
                 .extra_headers = &.{
                     .{ .name = "content-type", .value = "text/event-stream" },
                     .{ .name = "cache-control", .value = "no-cache" },
@@ -1395,53 +1396,55 @@ fn handleChat(eng: *Engine, tk: *wick.tokenizer.Gpt2, alloc: std.mem.Allocator, 
             .{ id, created, MODEL_NAME, esc, prompt_ids.len, list.items.len, prompt_ids.len + list.items.len },
         );
         defer alloc.free(resp);
-        try req.respond(resp, .{ .status = .ok, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+        try req.respond(resp, .{ .status = .ok, .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
     }
 }
 
 fn handleConnection(eng: *Engine, tk: *wick.tokenizer.Gpt2, io: std.Io, alloc: std.mem.Allocator, stream: std.Io.net.Stream, api_key: ?[]const u8) !void {
+    // Drop idle pre-connects / stalled clients so they cannot wedge accept.
+    var pfds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if ((std.posix.poll(&pfds, 30_000) catch 0) == 0) return;
     var rbuf: [16384]u8 = undefined;
     var wbuf: [16384]u8 = undefined;
     var sr = stream.reader(io, &rbuf);
     var sw = stream.writer(io, &wbuf);
     var server = std.http.Server.init(&sr.interface, &sw.interface);
-    while (true) {
-        var req = server.receiveHead() catch return;
-        if (api_key) |key| {
-            var authed = false;
-            var it = req.iterateHeaders();
-            while (it.next()) |h| {
-                if (!std.ascii.eqlIgnoreCase(h.name, "authorization")) continue;
-                const v = std.mem.trim(u8, h.value, " ");
-                if (std.mem.startsWith(u8, v, "Bearer ") and std.mem.eql(u8, v["Bearer ".len..], key)) authed = true;
-            }
-            if (!authed) {
-                try req.respond("{\"error\":\"invalid or missing api key\"}", .{ .status = .unauthorized, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
-                if (!req.head.keep_alive) return;
-                continue;
-            }
+    // One request per connection (responses send connection: close). The
+    // engine is single-threaded and PJRT/IO are thread-affine, so an idle
+    // keep-alive socket must never block accept of other clients.
+    var req = server.receiveHead() catch return;
+    if (api_key) |key| {
+        var authed = false;
+        var it = req.iterateHeaders();
+        while (it.next()) |h| {
+            if (!std.ascii.eqlIgnoreCase(h.name, "authorization")) continue;
+            const v = std.mem.trim(u8, h.value, " ");
+            if (std.mem.startsWith(u8, v, "Bearer ") and std.mem.eql(u8, v["Bearer ".len..], key)) authed = true;
         }
-        const target = req.head.target;
-        if (std.mem.eql(u8, target, "/v1/models")) {
-            const mj = "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"owned_by\":\"wick\"}]}";
-            try req.respond(mj, .{ .status = .ok, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
-        } else if (std.mem.eql(u8, target, "/v1/chat/completions") and req.head.method == .POST) {
-            const clen = req.head.content_length orelse {
-                try req.respond("{\"error\":\"content-length required\"}", .{ .status = .bad_request });
-                continue;
-            };
-            var bodybuf: [4096]u8 = undefined;
-            const reader = req.readerExpectNone(&bodybuf);
-            const body = reader.readAllocAll(alloc, @intCast(clen)) catch {
-                try req.respond("{\"error\":\"body read failed\"}", .{ .status = .bad_request });
-                continue;
-            };
-            defer alloc.free(body);
-            try handleChat(eng, tk, alloc, io, &req, body);
-        } else {
-            try req.respond("{\"error\":\"not found\"}", .{ .status = .not_found, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+        if (!authed) {
+            try req.respond("{\"error\":\"invalid or missing api key\"}", .{ .status = .unauthorized, .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+            return;
         }
-        if (!req.head.keep_alive) return;
+    }
+    const target = req.head.target;
+    if (std.mem.eql(u8, target, "/v1/models")) {
+        const mj = "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"owned_by\":\"wick\"}]}";
+        try req.respond(mj, .{ .status = .ok, .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+    } else if (std.mem.eql(u8, target, "/v1/chat/completions") and req.head.method == .POST) {
+        var bodybuf: [4096]u8 = undefined;
+        const reader = req.readerExpectContinue(&bodybuf) catch {
+            try req.respond("{\"error\":\"expect header failed\"}", .{ .status = .bad_request, .keep_alive = false });
+            return;
+        };
+        // readAllocShort handles content-length AND chunked bodies (1 MiB cap).
+        const body = reader.readAllocShort(alloc, 1 << 20) catch {
+            try req.respond("{\"error\":\"body read failed\"}", .{ .status = .bad_request, .keep_alive = false });
+            return;
+        };
+        defer alloc.free(body);
+        try handleChat(eng, tk, alloc, io, &req, body);
+    } else {
+        try req.respond("{\"error\":\"not found\"}", .{ .status = .not_found, .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
     }
 }
 
