@@ -289,6 +289,36 @@ pub fn packWeightsExpert(out: []u8, src: []const u8, I: usize, K: usize) void {
     }
 }
 
+/// 13.6: single-sided fragment-native pack for a dense [N,K] Q4_K matrix.
+/// src[N,K/2] adjacent-k nibbles (q4kAffine output) -> out[N/64,K/32,4,1,16,16].
+/// Byte-identical to the gate side of packWeightsExpert (no up side).
+pub fn packWeightsDense(out: []u8, src: []const u8, N: usize, K: usize) void {
+    std.debug.assert(N % 64 == 0 and K % 32 == 0);
+    std.debug.assert(src.len == N * (K / 2) and out.len == src.len);
+    const G = K / 32;
+    const B = N / 64;
+    const KH = K / 2;
+    for (0..B) |blk| {
+        for (0..G) |g| {
+            for (0..4) |w| {
+                for (0..16) |lane| {
+                    const c = blk * 64 + w * 16 + lane;
+                    const in = src[c * KH + g * 16 ..][0..16];
+                    const dst_off = ((blk * G + g) * 4 + w) * 256 + lane * 16;
+                    for (0..2) |ks| {
+                        for (0..8) |j| {
+                            const k = ks * 16 + j;
+                            const lo = (in[k / 2] >> @as(u3, @intCast((k % 2) * 4))) & 15;
+                            const hi = (in[(k + 8) / 2] >> @as(u3, @intCast(((k + 8) % 2) * 4))) & 15;
+                            out[dst_off + ks * 8 + j] = lo | (hi << 4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 13.3b: A-fragment from a 16B K-separated packed group (both K-steps).
 fn weightFragPacked(packed16: fly.Value, comptime ks: i64) fly.Value {
     const bytes8 = if (ks == 0) packed16.shuffleVector(packed16, &frag_lo8) else packed16.shuffleVector(packed16, &frag_hi8);
@@ -433,6 +463,120 @@ pub fn gateUpP(comptime E: i64, comptime M: i64, comptime I: i64, comptime K: i6
         .{ .xq = xq.z, .xd = xd.z, .xs = xs.z, .qp = qp.z, .sc = sc.z, .mn = mn.z },
         .{ .y = .init(out_dims, .f16) },
         .{ .cfg = .{}, .grid = .{ @divExact(I, 64), @divExact(M, 16), @intCast(E) }, .threads = 128 },
+    ).y;
+    return Tensor.fromZml(y);
+}
+
+
+/// 13.6: native dense affine Q4_K GEMM (single projection, no gate/up, no silu).
+/// qp[N/64,K/32,4,1,16,16] u8, sc/mn[N,K/32] f16; xq[M,K] i8, xd[M,K/32] f32,
+/// xs[M,K/32] i32 (from quantize). y[M,N] f16 = sum_g xd*(sc*idot - mn*qsum).
+/// Single-sided specialization of accBothP (P3-U4 prefetch, VecG metadata).
+/// Supports any M>=1 incl decode M=1 (token rows clamped, output masked).
+pub fn gemmAffP(M: i64, N: i64, K: i64, xq: Tensor, xd: Tensor, xs: Tensor, qp: Tensor, sc: Tensor, mn: Tensor) Tensor {
+    std.debug.assert(M >= 1 and N > 0 and K > 0);
+    std.debug.assert(@rem(N, 64) == 0 and @rem(K, 256) == 0);
+    const U = GU_P_U;
+    const S = struct {
+        const Cfg = struct { M: i64, N: i64, K: i64 };
+        const Kernel = fly.Kernel(Cfg, .{
+            .name = "q4k_dense_aff_i8wmma_p",
+            .inputs = &.{ "xq", "xd", "xs", "qp", "sc", "mn" },
+            .outputs = &.{"y"},
+            .run = run,
+        });
+        fn run(b: *fly.Builder, cfg: Cfg) fly.FinishError!void {
+            const nM = cfg.M;
+            const nN = cfg.N;
+            const nK = cfg.K;
+            const nG = @divExact(nK, 32);
+            const args = Kernel.args(b);
+            const fzero = b.constant(.f32, 0.0);
+            const izero = b.constant(.i32, 0);
+            const tid = b.threadId(.x).to(.i64);
+            const wave = tid.divUnsigned(32);
+            const lane = tid.remUnsigned(32);
+            const lane16 = lane.remUnsigned(16);
+            const half = lane.divUnsigned(16);
+            const blk = b.blockId(.x).to(.i64);
+            const token_base = b.blockId(.y).to(.i64).mul(16);
+            const chan_base = blk.mul(64).add(wave.mul(16));
+            const chan = chan_base.add(lane16);
+            const st_gl = tid.divUnsigned(16);
+            const st_tok = tid.remUnsigned(16);
+            const qp_block = blk.mul(nG);
+            const qp_local = wave.mul(256).add(lane16.mul(16));
+            const sc_row = chan.mul(nG);
+            const atom = b.mmaAtom(fly.MmaFlavor.gfx11_wmma_i8.atomType(b.ctx));
+            const lds_xq = b.sharedArray(.i8, U * 2 * 16 * 16, 16);
+            const lds_xd = b.sharedArray(.f32, U * 16, 16);
+            const lds_xs = b.sharedArray(.i32, U * 16, 16);
+            var loop = b.openFor(b.constant(.i64, 0), b.constant(.i64, nG), b.constant(.i64, U), .{fzero.splat(8)});
+            {
+                const g0 = loop.iv;
+                var acc = loop.carried[0];
+                var stg = b.openIf(st_gl.cmp(.lt, U));
+                {
+                    const row_raw = token_base.add(st_tok);
+                    const row = row_raw.cmp(.lt, nM).select(row_raw, b.constant(.i64, nM - 1));
+                    const g = g0.add(st_gl);
+                    const src = args.xq.emitIter().addOffset(row.mul(nK).add(g.mul(32)));
+                    const dst = lds_xq.emitIter().addOffset(st_gl.mul(512).add(st_tok.mul(16)));
+                    dst.view(fly.L(16, 1)).store(src.view(fly.L(16, 1)).load());
+                    dst.addOffset(256).view(fly.L(16, 1)).store(src.addOffset(16).view(fly.L(16, 1)).load());
+                    const so = row.mul(nG).add(g);
+                    const meta_dst = st_gl.mul(16).add(st_tok);
+                    lds_xd.emitIter().addOffset(meta_dst).ptrStore(args.xd.emitIter().addOffset(so).ptrLoad());
+                    lds_xs.emitIter().addOffset(meta_dst).ptrStore(args.xs.emitIter().addOffset(so).ptrLoad());
+                    stg.close();
+                }
+                b.barrier();
+                var pw: [U]fly.Value = undefined;
+                inline for (0..U) |u| {
+                    const off = qp_block.add(g0.add(u)).mul(1024).add(qp_local);
+                    pw[u] = args.qp.emitIter().addOffset(off).view(fly.L(16, 1)).load();
+                }
+                const sc4 = args.sc.emitIter().addOffset(sc_row.add(g0)).view(fly.L(U, 1)).load();
+                const mn4 = args.mn.emitIter().addOffset(sc_row.add(g0)).view(fly.L(U, 1)).load();
+                inline for (0..U) |u| {
+                    const dx = lds_xd.emitIter().addOffset(u * 16).addOffset(lane16).ptrLoad();
+                    const qs = lds_xs.emitIter().addOffset(u * 16).addOffset(lane16).ptrLoad().to(.f32);
+                    const sc_own = sc4.extract(u).to(.f32);
+                    const mn_own = mn4.extract(u).to(.f32);
+                    var sc_v = fzero.splat(8);
+                    var mn_v = fzero.splat(8);
+                    inline for (0..8) |i| {
+                        const src_lane = half.add(2 * i).to(.i32);
+                        sc_v = sc_v.insert(i, sc_own.shuffle(.idx, src_lane, 32));
+                        mn_v = mn_v.insert(i, mn_own.shuffle(.idx, src_lane, 32));
+                    }
+                    var idot = izero.splat(8);
+                    inline for (0..2) |ks| {
+                        const a_frag = weightFragPacked(pw[u], ks);
+                        const b_frag = lds_xq.emitIter().addOffset((u * 2 + ks) * 256).addOffset(lane16.mul(16)).view(fly.L(16, 1)).load();
+                        idot = b.mmaAtomCall(atom, a_frag, b_frag, idot);
+                    }
+                    acc = acc.add(sc_v.mul(idot.to(.f32)).sub(mn_v.mul(qs)).mul(dx));
+                }
+                b.barrier();
+                loop.yield(.{acc});
+            }
+            const acc = loop.results[0];
+            const tok = token_base.add(lane16);
+            var guard = b.openIf(tok.cmp(.lt, nM));
+            {
+                inline for (0..8) |v| {
+                    const ch = chan_base.add(v * 2).add(half);
+                    args.y.emitIter().addOffset(tok.mul(nN).add(ch)).ptrStore(acc.extract(v).to(.f16));
+                }
+                guard.close();
+            }
+        }
+    };
+    const y = S.Kernel.call(
+        .{ .xq = xq.z, .xd = xd.z, .xs = xs.z, .qp = qp.z, .sc = sc.z, .mn = mn.z },
+        .{ .y = .init(.{ M, N }, .f16) },
+        .{ .cfg = .{ .M = M, .N = N, .K = K }, .grid = .{ @divExact(N, 64), @divTrunc(M + 15, 16), 1 }, .threads = 128 },
     ).y;
     return Tensor.fromZml(y);
 }

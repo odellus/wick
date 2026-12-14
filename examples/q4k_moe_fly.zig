@@ -32,6 +32,11 @@ fn forwardFlyP(x: Tensor, qp: Tensor, sc: Tensor, mn: Tensor) Tensor {
     return wick.i8wmma.gateUpP(E, M, I, K, false, q8.xq, q8.xd, q8.xs, WT.fromZml(qp), WT.fromZml(sc), WT.fromZml(mn)).z;
 }
 
+fn forwardAffP(x: Tensor, qp: Tensor, sc: Tensor, mn: Tensor) Tensor {
+    const q8 = wick.i8wmma.quantize(1, M, K, WT.fromZml(x));
+    return wick.i8wmma.gemmAffP(M, I, K, q8.xq, q8.xd, q8.xs, WT.fromZml(qp), WT.fromZml(sc), WT.fromZml(mn)).z;
+}
+
 fn forwardAff(x: Tensor, q: Tensor, sc: Tensor, mn: Tensor) Tensor {
     return wick.affine.batched(M, N, K, E, WT.fromZml(x), WT.fromZml(q), WT.fromZml(sc), WT.fromZml(mn)).z;
 }
@@ -186,6 +191,42 @@ pub fn main(init: std.process.Init) !void {
     }
     log.info("gateUp vs gateUpP direct (all E): ndiff={d}/{d} max_abs={d:.6} first_idx={d}", .{ ndiff, E * M * N, dmax, first });
     yb2.deinit();
+    // 13.6 gemmAffP (dense single-projection) vs gateUpP gate side, expert 0.
+    // Bit-exact target: ndiff=0. Uses expert0 gate weights (rows 0..I).
+    const qp_dense = try allocator.alloc(u8, @as(usize, @intCast((I / 64) * (K / 32) * 1024)));
+    defer allocator.free(qp_dense);
+    wick.i8wmma.packWeightsDense(qp_dense, q[0..@as(usize, @intCast(I * (K / 2)))], @intCast(I), @intCast(K));
+    const x0s: Tensor = .init(.{ M, K }, .f16);
+    const qpd_s: Tensor = .init(.{ I / 64, K / 32, 4, 1, 16, 16 }, .i8);
+    const sc0s: Tensor = .init(.{ I, K / 32 }, .f16);
+    var affexe = try platform.compileFn(allocator, io, forwardAffP, .{ x0s, qpd_s, sc0s, sc0s }, .{});
+    defer affexe.deinit();
+    var affrunner = try affexe.runner(allocator);
+    defer affrunner.deinit(allocator);
+    var x0b = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(x0s.shape(), std.mem.sliceAsBytes(x[0..@as(usize, @intCast(M * K))])));
+    defer x0b.deinit();
+    var qpdb = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(qpd_s.shape(), qp_dense));
+    defer qpdb.deinit();
+    var sc0b = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(sc0s.shape(), std.mem.sliceAsBytes(sc[0..@as(usize, @intCast(I * (K / 32)))])));
+    defer sc0b.deinit();
+    var mn0b = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(sc0s.shape(), std.mem.sliceAsBytes(mn[0..@as(usize, @intCast(I * (K / 32)))])));
+    defer mn0b.deinit();
+    var yaff: zml.Buffer = undefined;
+    affrunner.run(io, .{ x0b, qpdb, sc0b, mn0b }, .{&yaff}, .{ .wait = true });
+    const yaffs = try yaff.toSliceAlloc(allocator, io);
+    defer yaffs.free(allocator);
+    const aitems = yaffs.constItems(f16);
+    var amax: f32 = 0; var andiff: usize = 0;
+    for (0..@as(usize, @intCast(M))) |m| {
+        for (0..@as(usize, @intCast(I))) |n| {
+            const dv = @abs(@as(f32, @floatCast(aitems[m * I + n])) - @as(f32, @floatCast(pitems[m * N + n])));
+            if (dv > 0) andiff += 1;
+            amax = @max(amax, dv);
+        }
+    }
+    log.info("gemmAffP vs gateUpP gate side (expert0): ndiff={d}/{d} max_abs={d:.6}", .{ andiff, M * I, amax });
+    yaff.deinit();
+    if (andiff != 0) return error.AffDenseMismatch;
     const PIT: usize = 100;
     for (0..10) |_| prunner.run(io, .{ xb, qpb, sb, mb }, .{&yp}, .{ .wait = true });
     const tp = std.Io.Timestamp.now(io, .awake);
