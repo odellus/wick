@@ -2058,3 +2058,41 @@ Remaining f16 expert residue 12.88GB: IQ4_XS gu blk.0-7 (8.59GB — grid-mapped
 signed bytes + group-32 scale, symmetric; NOT §4 RAW I8, see §45 correction),
 Q6_K down blk.32-39 (4.29GB, §5 group-16 symmetric signed-byte). Then
 gateUp5P/down5P fly kernels + fused indexed decode GEMV (§8) for 40 tok/s.
+
+## 47. Sprint 13.6c — IQ4_XS gate/up symmetric byte-native residency
+
+blk.0-7 gate/up IQ4_XS (dt=23, 136B/256 superblock): w = d*(ls-32)*iq4nl[nibble],
+symmetric per-32 scale, NO min; the 16-entry nonlinear grid values fit signed
+i8 (-127..113). Pack = grid-mapped signed byte codes + f16 scale (iq4xsSym in
+gguf.zig; ls from 4-bit sl + 2-bit sh fields, low nibble first — mirrors
+dequantRange .iq4_xs exactly). Astra reply_12 §4 (unit-scale RAW I8) does NOT
+apply; this is the §3-option-b pattern minus the min operand.
+
+- affine.zig: **batchedSym** (batched5 minus m_ptr/mn: BM32/BN64/BK128, q i8
+  sign-extended .to(.f16), w=q*sc, b.dot f32 acc) + **gemvSymIdx** (gemv5Idx
+  minus min: BN16/BK512, sumOpts f32 acc). In-kernel affine dequant bridge —
+  integer WMMA specializations (gateUp4xP) are the final form.
+- gguf.zig: Loader.SymPack {q,sc} + affPackOne4x; expertsGU iq4both branch
+  (same gate|up interleave as Q4_K/Q5_K, qb=I*H, sb=I*H/16, sc bytes n/8);
+  gu4x_packed_only counter; gu4x_q [E,2I,H] i8 + gu4x_sc [E,2I,H/32] f16
+  emitted at layer AND MTP sites (blk.40 is Q5_K so MTP branch stays null).
+- qwen4.zig MoE: gu4x_q/gu4x_sc + gu4xPacked(); step/step2 gemvSymIdx(2I,H);
+  grouped batchedSym(cap,2I,H,E) bridge.
+- Server: decodeSpec/decodeBufs strip gu4x_* per-field. blk.0-7 becomes the
+  BASE decode template (gu4x,dn) — decRun `if (dn) return base` and prefill
+  `else if (dn) pcg/pcq` already route it; NO new exe variant needed.
+
+**Result (canonical selftest, default packed, NO WICK_MOEINT):**
+- loadQwen4: **42.36 GB emitted** (was 46.39), packed-only gu/gu5/gu4x/dn =
+  **24/9/8/33**, expert f16 **4.29 GB** (was 12.88 — Q6_K down blk.32-39 only).
+  Net −4.03GB = 8.59GB f16 removed − 4.56GB byte packs (8 layers × 2.125n B:
+  1B/code for 2I rows + n/8 scale bytes).
+- GREEDY32 **bit-exact**, France/affine **16/16**, diverse 16.3281 vs ref
+  16.2344 = **Δ0.0937<0.5**, TTFT **442ms** (was 445), exit 0. Unit test PASSED.
+- Warmed decode (256-tok essay ×3, port 1234): **20.16/23.15/20.80 tok/s**
+  vs 13.6b 17.09/18.14/18.04 — ~+20%: blk.0-7 gu weight traffic halves
+  (2B f16 -> ~1.06B/code+scale) on the decode GEMV path.
+
+Remaining f16 expert residue 4.29GB: Q6_K down blk.32-39 (§5 group-16
+symmetric signed-byte). Then gateUp5P/down5P/gateUp4xP fly kernels + fused
+indexed decode GEMV (§8) for 40 tok/s; indexer t2cat TQ1_0; 200k context.
