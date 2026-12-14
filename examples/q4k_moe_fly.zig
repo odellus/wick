@@ -199,7 +199,8 @@ pub fn main(init: std.process.Init) !void {
     const x0s: Tensor = .init(.{ M, K }, .f16);
     const qpd_s: Tensor = .init(.{ I / 64, K / 32, 4, 1, 16, 16 }, .i8);
     const sc0s: Tensor = .init(.{ I, K / 32 }, .f16);
-    var affexe = try platform.compileFn(allocator, io, forwardAffP, .{ x0s, qpd_s, sc0s, sc0s }, .{});
+    const mn0s: Tensor = .init(.{ I, K / 32 }, .f16);
+    var affexe = try platform.compileFn(allocator, io, forwardAffP, .{ x0s, qpd_s, sc0s, mn0s }, .{});
     defer affexe.deinit();
     var affrunner = try affexe.runner(allocator);
     defer affrunner.deinit(allocator);
@@ -209,7 +210,7 @@ pub fn main(init: std.process.Init) !void {
     defer qpdb.deinit();
     var sc0b = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(sc0s.shape(), std.mem.sliceAsBytes(sc[0..@as(usize, @intCast(I * (K / 32)))])));
     defer sc0b.deinit();
-    var mn0b = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(sc0s.shape(), std.mem.sliceAsBytes(mn[0..@as(usize, @intCast(I * (K / 32)))])));
+    var mn0b = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(mn0s.shape(), std.mem.sliceAsBytes(mn[0..@as(usize, @intCast(I * (K / 32)))])));
     defer mn0b.deinit();
     var yaff: zml.Buffer = undefined;
     affrunner.run(io, .{ x0b, qpdb, sc0b, mn0b }, .{&yaff}, .{ .wait = true });
@@ -227,6 +228,57 @@ pub fn main(init: std.process.Init) !void {
     log.info("gemmAffP vs gateUpP gate side (expert0): ndiff={d}/{d} max_abs={d:.6}", .{ andiff, M * I, amax });
     yaff.deinit();
     if (andiff != 0) return error.AffDenseMismatch;
+    // 13.6 M-tail matrix: decode M=1/2, ragged 17, full chunk 256 vs host Q8 ref.
+    inline for (.{ 1, 2, 17, 256 }) |MM| {
+        const F = struct {
+            fn fwd(xa: Tensor, qpa: Tensor, sca: Tensor, mna: Tensor) Tensor {
+                const q8 = wick.i8wmma.quantize(1, MM, K, WT.fromZml(xa));
+                return wick.i8wmma.gemmAffP(MM, I, K, q8.xq, q8.xd, q8.xs, WT.fromZml(qpa), WT.fromZml(sca), WT.fromZml(mna)).z;
+            }
+        };
+        const xms: Tensor = .init(.{ MM, K }, .f16);
+        var mexe = try platform.compileFn(allocator, io, F.fwd, .{ xms, qpd_s, sc0s, mn0s }, .{});
+        defer mexe.deinit();
+        var mrunner = try mexe.runner(allocator);
+        defer mrunner.deinit(allocator);
+        var xmb = try zml.Buffer.fromSlice(io, platform, zml.Slice.init(xms.shape(), std.mem.sliceAsBytes(x[0..@as(usize, @intCast(MM * K))])));
+        defer xmb.deinit();
+        var ym: zml.Buffer = undefined;
+        mrunner.run(io, .{ xmb, qpdb, sc0b, mn0b }, .{&ym}, .{ .wait = true });
+        const yms = try ym.toSliceAlloc(allocator, io);
+        defer yms.free(allocator);
+        const mitems = yms.constItems(f16);
+        const xdqm = try allocator.alloc(f32, @as(usize, @intCast(MM * K)));
+        defer allocator.free(xdqm);
+        for (0..@as(usize, @intCast(MM))) |row| {
+            for (0..@as(usize, @intCast(K / 32))) |kb| {
+                const base = row * @as(usize, @intCast(K)) + kb * 32;
+                var ma: f32 = 0;
+                for (0..32) |j| ma = @max(ma, @abs(@as(f32, @floatCast(x[base + j]))));
+                const d: f32 = if (ma > 0) ma / 127.0 else 0;
+                for (0..32) |j| {
+                    const qf = if (d > 0) @round(@as(f32, @floatCast(x[base + j])) / d) else 0;
+                    const qi: i8 = @intFromFloat(std.math.clamp(qf, -127, 127));
+                    xdqm[base + j] = @as(f32, @floatFromInt(qi)) * d;
+                }
+            }
+        }
+        var mmax: f32 = 0; var mclose: usize = 0;
+        for (0..@as(usize, @intCast(MM))) |m| {
+            for (0..@as(usize, @intCast(I))) |n| {
+                var aq: f32 = 0;
+                for (0..@as(usize, @intCast(K))) |k| aq += xdqm[m * @as(usize, @intCast(K)) + k] * Wd[n * @as(usize, @intCast(K)) + k];
+                const yv: f32 = @floatCast(mitems[m * @as(usize, @intCast(I)) + n]);
+                const d = @abs(yv - aq);
+                mmax = @max(mmax, d);
+                if (d <= 0.02 or d <= 0.02 * @abs(aq)) mclose += 1;
+            }
+        }
+        const mfrac = @as(f64, @floatFromInt(mclose)) / @as(f64, @floatFromInt(MM * I));
+        log.info("gemmAffP M={d}: close_frac={d:.4} max_abs={d:.5}", .{ MM, mfrac, mmax });
+        ym.deinit();
+        if (mfrac < 0.999) return error.AffTailMismatch;
+    }
     const PIT: usize = 100;
     for (0..10) |_| prunner.run(io, .{ xb, qpb, sb, mb }, .{&yp}, .{ .wait = true });
     const tp = std.Io.Timestamp.now(io, .awake);
