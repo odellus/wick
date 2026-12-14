@@ -1,5 +1,20 @@
 # AGENTS.md — Wick durable instructions
 
+## HARD RULE 0 — NATIVE Q4 WEIGHTS. NEVER DEQUANTIZE TO FP16. (user directive, repeated daily since 2026-12-11)
+- Weights load and stay resident as PACKED QUANTIZED CODES (Q4_K int4 / Q5_K int5 /
+  Q6_K / Q8_0, exactly as the GGUF stores them). NEVER materialize f16/f32 weight
+  tensors — not at load time, not as a cache, not "temporarily", not in a shipped
+  reference path.
+- Compute consumes the packed codes with INTEGER / native-quantized arithmetic
+  (i8 WMMA; template src/i8wmma.zig). Loading packed codes and dequantizing to f16
+  in-kernel for f16 multiply-accumulate IS dequantizing to fp16 and is FORBIDDEN.
+  The affine f16-MAC kernels (src/affine.zig) are NOT compliance.
+- "Integer version next unit / later" is NOT compliance. Every gemm/gemv/MoE kernel
+  ships integer/native-quantized or the unit is NOT DONE. If the integer kernel is
+  hard, WRITE IT (Astra rule below) — never fall back to f16 dequant.
+- Benchmark wins never excuse violating this rule. This overrides any prior plan
+  text that tolerates f16-dequant paths.
+
 ## Mission
 Wick: JAX-style differentiable programming in Zig on ZML; end-to-end Qwen4-35B-A3B
 inference on ROCm gfx1151 (remote coast-after-3, thomas-wood@192.168.1.175, repo

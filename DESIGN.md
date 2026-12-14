@@ -1,5 +1,11 @@
 # Wick — Differentiable Programming for Zig on ZML
 
+> **HARD RULE 0 (user directive): NATIVE Q4 WEIGHTS — NEVER DEQUANTIZE TO FP16.**
+> Packed quantized residency + integer/native-quantized compute only (i8 WMMA).
+> In-kernel dequant-to-f16 + f16 MAC is forbidden; "integer later" is not compliance.
+> See AGENTS.md HARD RULE 0. Any section below describing f16-dequant weight paths
+> is historical, not the target design.
+
 Status: **All phases (1–7) complete and verified** — full AD op coverage,
 composable transformations (`grad`/`valueAndGrad`/`vjp`/`jvp`/`jit` caching/
 `vmap`), NN layers (`Linear`, `MLP`) + bias-corrected Adam/AdamW with donated

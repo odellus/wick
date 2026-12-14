@@ -2,6 +2,7 @@
 
 ## **DO NOT ASK USER FOR FEEDBACK — THIS IS THE USER FEEDBACK.**
 ## **DO NOT ASK USER FOR NEXT STEPS — THESE ARE THE NEXT STEPS.**
+## **HARD RULE 0: NATIVE Q4 WEIGHTS — NEVER DEQUANTIZE TO FP16 (see AGENTS.md). Packed quantized residency + integer/native-quantized compute ONLY. In-kernel dequant-to-f16 + f16 MAC is forbidden. No "integer later". f16-dequant paths are NOT DONE.**
 
 Sprint 1 (core Wick: tape/grad/vjp/jvp/vmap/jit/nn/optim/quant, 57 tests) is COMPLETE — see git history (fa4abda..0d7e9a3). This file is the new sprint.
 

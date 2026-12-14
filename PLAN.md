@@ -2,6 +2,7 @@
 
 ## **DO NOT ASK USER FOR FEEDBACK — THIS IS THE USER FEEDBACK.**
 ## **DO NOT ASK USER FOR NEXT STEPS — THESE ARE THE NEXT STEPS.**
+## **HARD RULE 0: NATIVE Q4 WEIGHTS — NEVER DEQUANTIZE TO FP16 (see AGENTS.md). Packed quantized residency + integer/native-quantized compute ONLY. In-kernel dequant-to-f16 + f16 MAC is forbidden. No "integer later". f16-dequant paths are NOT DONE.**
 
 Build/test gate (local): `cd zml && ./bazel.sh build @wick//:wick @wick//examples:linreg @wick//examples:mlp && ./bazel.sh test @wick//:test --test_output=errors`
 Remote: coast-after-3 = thomas-wood@192.168.1.175 (AMD gfx1151, 124GB, ROCm 7.1.1, no sudo ever; PATH needs $HOME/.local/bin:$HOME/.cargo/bin).
