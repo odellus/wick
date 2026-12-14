@@ -1233,8 +1233,11 @@ fn gatherExpert(w: QW, idx: Tensor, E: i64, M: i64, C: i64) QW {
 
 pub const MoE = struct {
     router_w: Tensor, // [H, E]
-    gate_up: QW, // q [E, H, 2I], s [E, 1, 2I]
-    down: QW, // q [E, I, H], s [E, 1, H]
+    /// Reference f16 expert weights. NULL when the packed representation is
+    /// the model weight (13.6 expert storage policy): Q4_K gate_up / Q5_K
+    /// down layers carry gu_*/dn_* only. forward() is reference-only.
+    gate_up: ?QW = null, // q [E, H, 2I], s [E, 1, 2I]
+    down: ?QW = null, // q [E, I, H], s [E, 1, H]
     shared_gate: QW, // [H, I_shared]
     shared_up: QW,
     shared_down: QW, // [I_shared, H]
@@ -1255,7 +1258,20 @@ pub const MoE = struct {
     dn_sc: ?Tensor = null,
     dn_mn: ?Tensor = null,
 
+    /// Decode gate/up uses packed affine when available and either the f16
+    /// reference is absent (packed storage) or WICK_MOEINT prefers it.
+    fn guPacked(self: MoE) bool {
+        return self.gu_q != null and (self.gate_up == null or useMoeInt());
+    }
+    fn dnPacked(self: MoE) bool {
+        return self.dn_q != null and (self.down == null or useMoeInt());
+    }
+
+    /// Reference-only dense all-experts forward (parity/training). Packed-only
+    /// models must use step/step2/grouped.
     pub fn forward(self: MoE, x: Tensor, cfg: Config) Tensor {
+        const guw = self.gate_up orelse @panic("MoE.forward requires reference gate_up weights");
+        const dnw = self.down orelse @panic("MoE.forward requires reference down weights");
         const B = x.dim(0);
         const T = x.dim(1);
         const H = cfg.hidden_size;
@@ -1275,9 +1291,9 @@ pub const MoE = struct {
 
         // Dense expert compute: all experts on all tokens, then route.
         const xe = flat.reshape(.{ 1, N, H }).broadcastTo(.init(.{ E, N, H }, x.dtype()));
-        const gu = bmmNd(xe, self.gate_up.dequant()); // [E,N,2I]
+        const gu = bmmNd(xe, guw.dequant()); // [E,N,2I]
         const act = gu.slice1d(2, 0, I).silu().mul(gu.slice1d(2, I, I));
-        const eo = bmmNd(act, self.down.dequant()); // [E,N,H]
+        const eo = bmmNd(act, dnw.dequant()); // [E,N,H]
         const routed = eo.mul(route.transpose(.{ 1, 0 }).reshape(.{ E, N, 1 })).sumAxis(0).reshape(.{ N, H });
 
         const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
@@ -1304,21 +1320,15 @@ pub const MoE = struct {
         if (cfg.norm_topk_prob) w = w.div(w.sumAxis(1).broadcastTo(w.shape()));
         const idx = tk.indices.reshape(.{k}); // [k] i32
         const xe = flat.reshape(.{ 1, 1, H }).broadcastTo(.init(.{ k, 1, H }, x.dtype()));
-        const g = if (useMoeInt()) blk: {
-            if (self.gu_q) |gq| {
-                const x2 = flat.convert(.f16).broadcastTo(.init(.{ k, H }, .f16));
-                break :blk affine.gemvIdx(2 * I, H, k, x2, idx, gq, self.gu_sc.?, self.gu_mn.?).reshape(.{ k, 1, 2 * I }).convert(x.dtype());
-            }
-            break :blk bmmNd(xe, gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant());
-        } else bmmNd(xe, gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant()); // [k,1,2I]
+        const g = if (self.guPacked()) blk: {
+            const x2 = flat.convert(.f16).broadcastTo(.init(.{ k, H }, .f16));
+            break :blk affine.gemvIdx(2 * I, H, k, x2, idx, self.gu_q.?, self.gu_sc.?, self.gu_mn.?).reshape(.{ k, 1, 2 * I }).convert(x.dtype());
+        } else bmmNd(xe, gatherExpert(self.gate_up orelse @panic("MoE.step: no gate_up weights"), idx, E, H, 2 * I).dequant()); // [k,1,2I]
         const act = g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
-        const eo = if (useMoeInt()) blk: {
-            if (self.dn_q) |dq| {
-                const a2 = act.reshape(.{ k, I }).convert(.f16);
-                break :blk affine.gemv5Idx(H, I, k, a2, idx, dq, self.dn_sc.?, self.dn_mn.?).reshape(.{ k, 1, H }).convert(x.dtype());
-            }
-            break :blk bmmNd(act, gatherExpert(self.down, idx, E, I, H).dequant());
-        } else bmmNd(act, gatherExpert(self.down, idx, E, I, H).dequant()); // [k,1,H]
+        const eo = if (self.dnPacked()) blk: {
+            const a2 = act.reshape(.{ k, I }).convert(.f16);
+            break :blk affine.gemv5Idx(H, I, k, a2, idx, self.dn_q.?, self.dn_sc.?, self.dn_mn.?).reshape(.{ k, 1, H }).convert(x.dtype());
+        } else bmmNd(act, gatherExpert(self.down orelse @panic("MoE.step: no down weights"), idx, E, I, H).dequant()); // [k,1,H]
         const routed = eo.mul(w.reshape(.{ k, 1, 1 })).sumAxis(0).reshape(.{ 1, H });
         const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
         const sho = dense(sh, self.shared_down);
@@ -1344,21 +1354,15 @@ pub const MoE = struct {
         if (cfg.norm_topk_prob) w = w.div(w.sumAxis(1).broadcastTo(w.shape()));
         const idx = tk.indices.reshape(.{Tk}); // [T*k] i32
         const xe = flat.reshape(.{ T, 1, 1, H }).broadcastTo(.init(.{ T, k, 1, H }, x.dtype())).reshape(.{ Tk, 1, H });
-        const g = if (useMoeInt()) blk: {
-            if (self.gu_q) |gq| {
-                const x2 = flat.convert(.f16).reshape(.{ T, 1, H }).broadcastTo(.init(.{ T, k, H }, .f16)).reshape(.{ Tk, H });
-                break :blk affine.gemvIdx(2 * I, H, Tk, x2, idx, gq, self.gu_sc.?, self.gu_mn.?).reshape(.{ Tk, 1, 2 * I }).convert(x.dtype());
-            }
-            break :blk bmmNd(xe, gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant());
-        } else bmmNd(xe, gatherExpert(self.gate_up, idx, E, H, 2 * I).dequant()); // [Tk,1,2I]
+        const g = if (self.guPacked()) blk: {
+            const x2 = flat.convert(.f16).reshape(.{ T, 1, H }).broadcastTo(.init(.{ T, k, H }, .f16)).reshape(.{ Tk, H });
+            break :blk affine.gemvIdx(2 * I, H, Tk, x2, idx, self.gu_q.?, self.gu_sc.?, self.gu_mn.?).reshape(.{ Tk, 1, 2 * I }).convert(x.dtype());
+        } else bmmNd(xe, gatherExpert(self.gate_up orelse @panic("MoE.step2: no gate_up weights"), idx, E, H, 2 * I).dequant()); // [Tk,1,2I]
         const act = g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
-        const eo = if (useMoeInt()) blk: {
-            if (self.dn_q) |dq| {
-                const a2 = act.reshape(.{ Tk, I }).convert(.f16);
-                break :blk affine.gemv5Idx(H, I, Tk, a2, idx, dq, self.dn_sc.?, self.dn_mn.?).reshape(.{ Tk, 1, H }).convert(x.dtype());
-            }
-            break :blk bmmNd(act, gatherExpert(self.down, idx, E, I, H).dequant());
-        } else bmmNd(act, gatherExpert(self.down, idx, E, I, H).dequant()); // [Tk,1,H]
+        const eo = if (self.dnPacked()) blk: {
+            const a2 = act.reshape(.{ Tk, I }).convert(.f16);
+            break :blk affine.gemv5Idx(H, I, Tk, a2, idx, self.dn_q.?, self.dn_sc.?, self.dn_mn.?).reshape(.{ Tk, 1, H }).convert(x.dtype());
+        } else bmmNd(act, gatherExpert(self.down orelse @panic("MoE.step2: no down weights"), idx, E, I, H).dequant()); // [Tk,1,H]
         const routed = eo.mul(w.reshape(.{ Tk, 1, 1 })).reshape(.{ T, k, H }).sumAxis(1).reshape(.{ T, H });
         const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
         const sho = dense(sh, self.shared_down);
@@ -1416,24 +1420,27 @@ pub const MoE = struct {
         // Expert compute: each weight matrix read once. Affine-int4 packed
         // gate_up (when present) dequants in the Triton kernel; else f16 QW.
         const i8w = useI8Wmma();
-        const gu_fused = i8w and self.gu_qp != null;
-        const gu = if (std.c.getenv("WICK_NOMOE_GU") != null) Tensor.scalar(0, x.dtype()).broadcastTo(.init(.{ E, cap, if (gu_fused) I else 2 * I }, x.dtype())) else if (self.gu_q) |gq| blk: {
+        // Packed when available and either the f16 reference is absent
+        // (packed storage) or WICK_I8WMMA prefers the integer kernel.
+        const gu_packed = self.gu_q != null and (self.gate_up == null or i8w);
+        const gu_fused = gu_packed and self.gu_qp != null;
+        const gu = if (std.c.getenv("WICK_NOMOE_GU") != null) Tensor.scalar(0, x.dtype()).broadcastTo(.init(.{ E, cap, if (gu_fused) I else 2 * I }, x.dtype())) else if (gu_packed) blk: {
             const xa = if (xpad2.dtype() != .f16) xpad2.convert(.f16) else xpad2;
-            const ya = if (i8w) blk2: {
+            const ya = if (gu_fused) blk2: {
                 const q8 = i8wmma.quantize(E, cap, H, xa);
                 break :blk2 i8wmma.gateUpP(E, cap, I, H, true, q8.xq, q8.xd, q8.xs, self.gu_qp.?, self.gu_sc.?, self.gu_mn.?);
-            } else affine.batched(cap, 2 * I, H, E, xa, gq, self.gu_sc.?, self.gu_mn.?);
+            } else affine.batched(cap, 2 * I, H, E, xa, self.gu_q.?, self.gu_sc.?, self.gu_mn.?);
             // bmmNd returns the activation dtype; match it so downstream
             // route-weight math (f32 in the server) sees the same dtype.
             break :blk if (ya.dtype() != x.dtype()) ya.convert(x.dtype()) else ya;
-        } else bmmNd(xpad2, self.gate_up.dequant()); // [E,cap,2I]
+        } else bmmNd(xpad2, (self.gate_up orelse @panic("MoE.grouped: no gate_up weights")).dequant()); // [E,cap,2I]
         // i8wmma fuse=true already applies silu(gate)*up -> [E,cap,I].
         const act = if (gu_fused) gu else gu.slice1d(2, 0, I).silu().mul(gu.slice1d(2, I, I));
         const eo = if (std.c.getenv("WICK_NOMOE_DN") != null) Tensor.scalar(0, x.dtype()).broadcastTo(.init(.{ E, cap, H }, x.dtype())) else if (self.dn_q) |dq| blk: {
             const aa = if (act.dtype() != .f16) act.convert(.f16) else act;
             const yd = affine.batched5(cap, H, I, E, aa, dq, self.dn_sc.?, self.dn_mn.?);
             break :blk if (yd.dtype() != x.dtype()) yd.convert(x.dtype()) else yd;
-        } else bmmNd(act, self.down.dequant()); // [E,cap,H]
+        } else bmmNd(act, (self.down orelse @panic("MoE.grouped: no down weights")).dequant()); // [E,cap,H]
         // Combine: gather each assignment's result, weight, scatter-add per token.
         const yrows = eo.reshape(.{ E * cap, H }).gatherRows(flat_idx);
         const contrib = yrows.mul(sw.reshape(.{ A, 1 })).mul(vf);

@@ -1961,3 +1961,65 @@ the biggest remaining gateUpP win, and it is arithmetic-IDENTICAL if the
 correction already evaluates as fma in the ref (needs bit-exact check; fma
 changes rounding, so gate recalibration may be needed).
 
+
+## 45. Sprint 13.6 — f16 expert backbone elimination: packed IS the weight
+
+**Corrected dtype map (GGUF header audit, /tmp/gguf_exps.py).** The prior
+handoff's "Q4_K dense = 92GB f16 backbone" was WRONG. UD-Q4_K_M has NO Q4_K
+dense projections: all dense (attn q/k/v/o, qkv_gate, ssm_out, hc_up, shared
+experts, inject) are Q8_0, already native packed i8 (552 sym weights,
+WICK_I8DENSE, lossless). The real f16 backbone = redundant f16 MoE copies
+(~66GB of 92GB emitted): expertsGU/expertsDown ALWAYS emitted f16 even when
+the packed affine representation existed. Per-block expert dtypes:
+
+| blk | gate/up | down |
+|-----|---------|------|
+| 0-7 | RAW I8 (no scales) | Q5_K |
+| 8-31 | Q4_K | Q5_K |
+| 32-39 | Q5_K | Q6_K |
+| 40 (MTP) | Q5_K | Q5_K |
+
+**Change (Astra reply_12 commits 1-4 as ONE unit).** The packed tensor IS the
+model weight, not a cache:
+1. `MoE.gate_up/down: ?QW` — null when packed storage carries the layer.
+   forward() is reference-only (orelse @panic); step/step2/grouped dispatch by
+   AVAILABILITY: `guPacked = gu_q!=null and (gate_up==null or useMoeInt())`
+   (dn analogous; grouped gu uses i8w preference). Env never selects an
+   unavailable representation.
+2. Loader `ExpertStorage {reference,dual,packed}` via WICK_EXPERT_STORAGE
+   (default packed). expertsGU/expertsDown branch BEFORE f16 dequant/alloc:
+   packed emission decoupled from WICK_I8WMMA; f16 emitted only for
+   reference/dual. Byte accounting: gu_packed_only/dn_packed_only/exp_f16_bytes.
+3. Server decode exe variants keyed on availability: moe_a/moe_b predicates
+   replace `if (useMoeInt())`; decodeSpec/decodeBufs strip gu_*/dn_* per-field
+   iff NOT packed-dispatched; decRun selects A=(set,set)/base=(null,set)/
+   B=(null,null) by the same predicates. Prefill variant conditions unchanged
+   (they already key on gu_q/dn_q presence).
+4. qwen4_35b parity tool defaults WICK_EXPERT_STORAGE=dual (forward needs f16).
+
+**Result (canonical selftest, NO WICK_MOEINT, default packed):**
+- loadQwen4: **50.62 GB emitted**, experts packed-only gu/dn = **24/33**,
+  expert f16 = 22.55 GB. Same-binary WICK_EXPERT_STORAGE=dual check: 94.10 GB,
+  0/0, expert f16 66.04 GB — delta **43.48 GB** = exactly the 24 Q4_K gu
+  (25.77GB) + 33 Q5_K dn (17.72GB) f16 leaves removed. (Prior 92.04GB reference
+  predates unrelated emissions; same-binary dual is the authoritative base.)
+- GREEDY32 **bit-exact** (spec decode correct), France/affine **16/16**,
+  diverse top-logit 16.3438 vs cap16 f16-grouped ref 16.2344 = **Δ0.1094<0.5**,
+  TTFT 452ms (37.1x vs T=1), SELFTEST_EXIT=0.
+- Decode now uses gemvIdx/gemv5Idx by default (the 12.5-proven packed path).
+  Warmed 256-tok bench on the live :1234 server: **17.09 / 18.14 / 18.04 tok/s**
+  vs 17.75-17.80 f16 baseline (§35) = NEUTRAL within clock variance; the 12.5
+  kernel-level 0.87-0.93x debt does not surface end-to-end (decode is
+  dispatch-bound, ~1400 kernels/token). Prefill numerics unchanged. 40 tok/s
+  still needs the fused indexed decode GEMV / kernel-count reduction.
+
+**Traps hit:** `packed` is a Zig keyword -> enum tag `@"packed"`; the loader
+summary log must fire AFTER the MTP block (blk.40 loads last; early log showed
+24/32 instead of 24/33).
+
+**Remaining f16 expert residue (22.55GB):** RAW I8 gu blk.0-7 (8.59GB, needs
+unit-scale symmetric i8 kernels), Q5_K gu blk.32-39+40 (9.66GB, affPackOne5 +
+gemv5Idx decode + batched5 prefill bridge -> gateUp5P fly kernel), Q6_K down
+blk.32-39 (4.29GB, group-16 symmetric signed-byte). Then fused indexed decode
+GEMV (gateUpIdx/downIdxReduce) for the 40 tok/s gap; indexer t2cat TQ1_0
+(340MB); 200k context gather-based sparse attention.

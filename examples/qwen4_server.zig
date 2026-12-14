@@ -268,9 +268,12 @@ pub const Engine = struct {
         errdefer g2exe.deinit();
         var q2exe = try wick.jit(q4.Model.QsaStep2(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[3])), hyper2_q, wick.lower(st_spec.layers[3].full), cos2a, sin2a, cos2b, sin2b, pos2_spec }, .{});
         errdefer q2exe.deinit();
-        // Integer decode MoE (12.5): with WICK_MOEINT the decode signature keeps
-        // gu_*/dn_*, which is non-uniform across layers — compile the (set,set)
-        // and (null,null) variants alongside the base (null,set).
+        // Packed decode MoE: the decode signature keeps gu_*/dn_* per layer by
+        // availability (13.6 packed storage, or WICK_MOEINT on dual storage) —
+        // compile the (set,set) A and (null,null) B variants alongside the
+        // base (null,set) when the corresponding layer combo exists.
+        const moe_a = loaded.spec.layers[8].moe.gu_q != null and (loaded.spec.layers[8].moe.gate_up == null or q4.useMoeInt());
+        const moe_b = loaded.spec.layers[0].moe.dn_q != null and (loaded.spec.layers[0].moe.down == null or q4.useMoeInt());
         var gsA_exe: ?zml.Exe = null;
         var qsA_exe: ?zml.Exe = null;
         var gsB_exe: ?zml.Exe = null;
@@ -279,19 +282,21 @@ pub const Engine = struct {
         var q2A_exe: ?zml.Exe = null;
         var g2B_exe: ?zml.Exe = null;
         var q2B_exe: ?zml.Exe = null;
-        if (q4.useMoeInt()) {
+        if (moe_a) {
             gsA_exe = try wick.jit(q4.Model.GdnStep(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[8])), hyper1_g, wick.lower(st_spec.layers[0].linear) }, .{});
             errdefer if (gsA_exe) |*e| e.deinit();
             qsA_exe = try wick.jit(q4.Model.QsaStep(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[11])), hyper1_q, wick.lower(st_spec.layers[3].full), cos1, sin1, pos_q }, .{});
             errdefer if (qsA_exe) |*e| e.deinit();
-            gsB_exe = try wick.jit(q4.Model.GdnStep(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[32])), hyper1_g, wick.lower(st_spec.layers[0].linear) }, .{});
-            errdefer if (gsB_exe) |*e| e.deinit();
-            qsB_exe = try wick.jit(q4.Model.QsaStep(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[35])), hyper1_q, wick.lower(st_spec.layers[3].full), cos1, sin1, pos_q }, .{});
-            errdefer if (qsB_exe) |*e| e.deinit();
             g2A_exe = try wick.jit(q4.Model.GdnStep2(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[8])), hyper2_g, wick.lower(st_spec.layers[0].linear) }, .{});
             errdefer if (g2A_exe) |*e| e.deinit();
             q2A_exe = try wick.jit(q4.Model.QsaStep2(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[11])), hyper2_q, wick.lower(st_spec.layers[3].full), cos2a, sin2a, cos2b, sin2b, pos2_spec }, .{});
             errdefer if (q2A_exe) |*e| e.deinit();
+        }
+        if (moe_b) {
+            gsB_exe = try wick.jit(q4.Model.GdnStep(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[32])), hyper1_g, wick.lower(st_spec.layers[0].linear) }, .{});
+            errdefer if (gsB_exe) |*e| e.deinit();
+            qsB_exe = try wick.jit(q4.Model.QsaStep(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[35])), hyper1_q, wick.lower(st_spec.layers[3].full), cos1, sin1, pos_q }, .{});
+            errdefer if (qsB_exe) |*e| e.deinit();
             g2B_exe = try wick.jit(q4.Model.GdnStep2(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[32])), hyper2_g, wick.lower(st_spec.layers[0].linear) }, .{});
             errdefer if (g2B_exe) |*e| e.deinit();
             q2B_exe = try wick.jit(q4.Model.QsaStep2(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[35])), hyper2_q, wick.lower(st_spec.layers[3].full), cos2a, sin2a, cos2b, sin2b, pos2_spec }, .{});
@@ -677,20 +682,19 @@ pub const Engine = struct {
         }
     }
 
-    /// Decode runner for layer i (12.5): with WICK_MOEINT the per-layer (gu,dn)
+    /// Decode runner for layer i: the per-layer packed-availability (gu,dn)
     /// combo selects the matching exe variant — A=(set,set), base=(null,set),
-    /// B=(null,null); without it, the uniform stripped base exe.
+    /// B=(null,null). Predicates must match decodeSpec/decodeBufs exactly.
     fn decRun(self: *Engine, i: usize, comptime full: bool, comptime two: bool) *zml.Exe.Runner {
-        const gu = self.wbufs.layers[i].moe.gu_q != null;
-        const dn = self.wbufs.layers[i].moe.dn_q != null;
+        const m = self.wbufs.layers[i].moe;
+        const gu = m.gu_q != null and (m.gate_up == null or q4.useMoeInt());
+        const dn = m.dn_q != null and (m.down == null or q4.useMoeInt());
         if (full) {
-            if (!q4.useMoeInt()) return if (two) &self.q2run else &self.qsrun;
             if (gu and dn) return if (two) &self.q2A_run.? else &self.qsA_run.?;
             if (dn) return if (two) &self.q2run else &self.qsrun;
             if (two) return if (self.q2B_run) |*r| r else &self.q2run;
             return if (self.qsB_run) |*r| r else &self.qsrun;
         } else {
-            if (!q4.useMoeInt()) return if (two) &self.g2run else &self.gsrun;
             if (gu and dn) return if (two) &self.g2A_run.? else &self.gsA_run.?;
             if (dn) return if (two) &self.g2run else &self.gsrun;
             if (two) return if (self.g2B_run) |*r| r else &self.g2run;
@@ -698,33 +702,40 @@ pub const Engine = struct {
         }
     }
 
-    /// Decode exes use the f16 expert path only: null gu_* AND dn_* so the
-    /// signature is uniform across layers (down is Q5_K on blk.0-31/40 but
-    /// Q6_K on blk.32-39, so dn_* is non-uniform and must be stripped).
+    /// Decode exe signature: keep gu_*/dn_* iff step() will use the packed
+    /// path (available AND (no f16 reference OR WICK_MOEINT)); else strip so
+    /// the signature carries only what the f16 path reads. Must match the
+    /// MoE.guPacked/dnPacked dispatch and decodeBufs exactly.
     fn decodeSpec(l: q4.Layer) q4.Layer {
-        if (q4.useMoeInt()) return l;
         var t = l;
-        t.moe.gu_q = null;
-        t.moe.gu_sc = null;
-        t.moe.gu_mn = null;
-        t.moe.gu_qp = null;
-        t.moe.dn_q = null;
-        t.moe.dn_sc = null;
-        t.moe.dn_mn = null;
+        if (!(t.moe.gu_q != null and (t.moe.gate_up == null or q4.useMoeInt()))) {
+            t.moe.gu_q = null;
+            t.moe.gu_sc = null;
+            t.moe.gu_mn = null;
+            t.moe.gu_qp = null;
+        }
+        if (!(t.moe.dn_q != null and (t.moe.down == null or q4.useMoeInt()))) {
+            t.moe.dn_q = null;
+            t.moe.dn_sc = null;
+            t.moe.dn_mn = null;
+        }
         return t;
     }
 
     /// Weight tree for decode exes: strip gu_*/dn_* to match decodeSpec.
     fn decodeBufs(self: *Engine, i: usize) gguf.BufTree(q4.Layer) {
-        if (q4.useMoeInt()) return self.wbufs.layers[i];
         var t = self.wbufs.layers[i];
-        t.moe.gu_q = null;
-        t.moe.gu_sc = null;
-        t.moe.gu_mn = null;
-        t.moe.gu_qp = null;
-        t.moe.dn_q = null;
-        t.moe.dn_sc = null;
-        t.moe.dn_mn = null;
+        if (!(t.moe.gu_q != null and (t.moe.gate_up == null or q4.useMoeInt()))) {
+            t.moe.gu_q = null;
+            t.moe.gu_sc = null;
+            t.moe.gu_mn = null;
+            t.moe.gu_qp = null;
+        }
+        if (!(t.moe.dn_q != null and (t.moe.down == null or q4.useMoeInt()))) {
+            t.moe.dn_q = null;
+            t.moe.dn_sc = null;
+            t.moe.dn_mn = null;
+        }
         return t;
     }
 

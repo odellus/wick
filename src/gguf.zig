@@ -562,6 +562,10 @@ fn parallelChunks(comptime Ctx: type, ctx: Ctx, total: usize, align_to: usize, c
     for (threads[0..spawned]) |th| th.join();
 }
 
+/// 13.6 expert storage policy: the native packed tensor IS the model weight;
+/// f16 expert copies are reference/debug only (Astra reply_12).
+const ExpertStorage = enum { reference, dual, @"packed" };
+
 const Loader = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -578,6 +582,10 @@ const Loader = struct {
     aff_dense: bool = false,
     aff_count: usize = 0,
     aff_only: ?[]const u8 = null, // WICK_Q4KDENSE_ONLY: comma-sep name substrings
+    exp_storage: ExpertStorage = .@"packed",
+    gu_packed_only: usize = 0,
+    dn_packed_only: usize = 0,
+    exp_f16_bytes: usize = 0,
 
     fn find(self: *Loader, name: []const u8) Info {
         for (self.files) |f| {
@@ -1001,11 +1009,46 @@ const Loader = struct {
     }
 
     /// Fused gate|up experts: GGUF (H, I, E) each -> Wick [E, H, 2I].
-    /// When affine is set and both tensors are Q4_K, also packs affine-int4
-    /// [E,2I,H] into aff (caller emits after the MoE literal).
-    fn expertsGU(self: *Loader, ng: []const u8, nu: []const u8, E: i64, H: i64, I: i64, aff: *?AffPack) !q4.QW {
+    /// 13.6: the packed affine-int4 [E,2I,H] representation IS the weight when
+    /// both tensors are Q4_K; the f16 copy is emitted only per exp_storage
+    /// (reference/dual). Returns null when no f16 reference was emitted.
+    fn expertsGU(self: *Loader, ng: []const u8, nu: []const u8, E: i64, H: i64, I: i64, aff: *?AffPack) !?q4.QW {
         aff.* = null;
         const n: usize = @intCast(E * H * I);
+        const ig = self.find(ng);
+        const iu = self.find(nu);
+        const q4both = ig.dtype == .q4_K and iu.dtype == .q4_K;
+        const emit_packed = q4both and self.exp_storage != .reference;
+        const emit_ref = !emit_packed or self.exp_storage == .dual;
+        if (emit_packed) {
+            const ag = try self.affPackOne(ig, n);
+            const au = try self.affPackOne(iu, n);
+            const qp = try self.alloc.alloc(u8, n); // E*2I*H/2
+            const sp = try self.alloc.alloc(u8, n / 8); // E*2I*H/32*2
+            const mp = try self.alloc.alloc(u8, n / 8);
+            const qb: usize = @intCast(@divTrunc(I * H, 2));
+            const sb: usize = @intCast(@divTrunc(I * H, 16));
+            for (0..@intCast(E)) |e| {
+                @memcpy(qp[e * 2 * qb ..][0..qb], ag.q[e * qb ..][0..qb]);
+                @memcpy(qp[e * 2 * qb + qb ..][0..qb], au.q[e * qb ..][0..qb]);
+                @memcpy(sp[e * 2 * sb ..][0..sb], ag.sc[e * sb ..][0..sb]);
+                @memcpy(sp[e * 2 * sb + sb ..][0..sb], au.sc[e * sb ..][0..sb]);
+                @memcpy(mp[e * 2 * sb ..][0..sb], ag.mn[e * sb ..][0..sb]);
+                @memcpy(mp[e * 2 * sb + sb ..][0..sb], au.mn[e * sb ..][0..sb]);
+            }
+            self.alloc.free(ag.q);
+            self.alloc.free(ag.sc);
+            self.alloc.free(ag.mn);
+            self.alloc.free(au.q);
+            self.alloc.free(au.sc);
+            self.alloc.free(au.mn);
+            aff.* = .{ .q = qp, .sc = sp, .mn = mp };
+        }
+        if (!emit_ref) {
+            self.gu_packed_only += 1;
+            return null;
+        }
+        self.exp_f16_bytes += n * 4;
         const dg = self.deq(ng);
         const bg = try self.castF16(dg[0..n]);
         defer self.alloc.free(bg);
@@ -1039,41 +1082,26 @@ const Loader = struct {
             }
         };
         parallelChunks(Ctx, .{ .bg = bg, .bu = bu, .bytes = bytes, .h = @intCast(H), .i = @intCast(I) }, @intCast(E), 1, W.f);
-        const qw: q4.QW = .{ .q = try self.emit(.init(.{ E, H, 2 * I }, .f16), bytes), .s = null };
-        if (self.affine) {
-            const ig = self.find(ng);
-            const iu = self.find(nu);
-            if (ig.dtype == .q4_K and iu.dtype == .q4_K) {
-                const ag = try self.affPackOne(ig, n);
-                const au = try self.affPackOne(iu, n);
-                const qp = try self.alloc.alloc(u8, n); // E*2I*H/2
-                const sp = try self.alloc.alloc(u8, n / 8); // E*2I*H/32*2
-                const mp = try self.alloc.alloc(u8, n / 8);
-                const qb: usize = @intCast(@divTrunc(I * H, 2));
-                const sb: usize = @intCast(@divTrunc(I * H, 16));
-                for (0..@intCast(E)) |e| {
-                    @memcpy(qp[e * 2 * qb ..][0..qb], ag.q[e * qb ..][0..qb]);
-                    @memcpy(qp[e * 2 * qb + qb ..][0..qb], au.q[e * qb ..][0..qb]);
-                    @memcpy(sp[e * 2 * sb ..][0..sb], ag.sc[e * sb ..][0..sb]);
-                    @memcpy(sp[e * 2 * sb + sb ..][0..sb], au.sc[e * sb ..][0..sb]);
-                    @memcpy(mp[e * 2 * sb ..][0..sb], ag.mn[e * sb ..][0..sb]);
-                    @memcpy(mp[e * 2 * sb + sb ..][0..sb], au.mn[e * sb ..][0..sb]);
-                }
-                self.alloc.free(ag.q);
-                self.alloc.free(ag.sc);
-                self.alloc.free(ag.mn);
-                self.alloc.free(au.q);
-                self.alloc.free(au.sc);
-                self.alloc.free(au.mn);
-                aff.* = .{ .q = qp, .sc = sp, .mn = mp };
-            }
-        }
-        return qw;
+        return .{ .q = try self.emit(.init(.{ E, H, 2 * I }, .f16), bytes), .s = null };
     }
 
     /// Down experts: GGUF (I, H, E) -> Wick [E, I, H].
-    fn expertsDown(self: *Loader, name: []const u8, E: i64, I: i64, H: i64, aff: *?AffPack) !q4.QW {
+    /// 13.6: packed affine-int5 IS the weight for Q5_K; f16 copy per exp_storage.
+    fn expertsDown(self: *Loader, name: []const u8, E: i64, I: i64, H: i64, aff: *?AffPack) !?q4.QW {
         aff.* = null;
+        const id = self.find(name);
+        const emit_packed = id.dtype == .q5_K and self.exp_storage != .reference;
+        const emit_ref = !emit_packed or self.exp_storage == .dual;
+        if (emit_packed) {
+            const n: usize = @intCast(E * I * H);
+            const a = try self.affPackOne5(id, n);
+            aff.* = .{ .q = a.q, .sc = a.sc, .mn = a.mn };
+        }
+        if (!emit_ref) {
+            self.dn_packed_only += 1;
+            return null;
+        }
+        self.exp_f16_bytes += @intCast(E * I * H * 2);
         const data = self.deq(name);
         const bytes = try self.alloc.alloc(u8, data.len * 2);
         const Ctx = struct { data: []const f32, bytes: []u8, h: usize, i: usize };
@@ -1101,14 +1129,6 @@ const Loader = struct {
             }
         };
         parallelChunks(Ctx, .{ .data = data, .bytes = bytes, .h = @intCast(H), .i = @intCast(I) }, @intCast(E), 1, W.f);
-        if (self.affine) {
-            const id = self.find(name);
-            if (id.dtype == .q5_K) {
-                const n: usize = @intCast(E * I * H);
-                const a = try self.affPackOne5(id, n);
-                aff.* = .{ .q = a.q, .sc = a.sc, .mn = a.mn };
-            }
-        }
         return .{ .q = try self.emit(.init(.{ E, I, H }, .f16), bytes), .s = null };
     }
 };
@@ -1145,6 +1165,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
         .sym = std.c.getenv("WICK_I8DENSE") != null,
         .aff_dense = std.c.getenv("WICK_Q4KDENSE") != null,
         .aff_only = if (std.c.getenv("WICK_Q4KDENSE_ONLY")) |z| std.mem.span(z) else null,
+        .exp_storage = if (std.c.getenv("WICK_EXPERT_STORAGE")) |z| std.meta.stringToEnum(ExpertStorage, std.mem.span(z)) orelse @panic("WICK_EXPERT_STORAGE must be reference|dual|packed") else .@"packed",
         .scratch = try alloc.alloc(f32, @intCast(V * H)),
         .rawbuf = try alloc.alloc(u8, @intCast(@divTrunc(V * H, 32) * 34 + 4096)),
     };
@@ -1241,7 +1262,6 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
         .inject_w = null,
     };
     m.lm_head = try ld.t2q("output.weight", H, V);
-    log.info("loadQwen4: {d:.2} GB emitted, sym dense weights: {d} (WICK_I8DENSE), aff Q4_K dense: {d} (WICK_Q4KDENSE)", .{ @as(f64, @floatFromInt(ld.total_bytes)) / 1e9, ld.sym_count, ld.aff_count });
 
     // PLE (per-layer n-gram embeddings): present only in some checkpoints.
     // Emitted AFTER the Model leaves so uploadTree(Model) then uploadTree(Ple)
@@ -1357,6 +1377,7 @@ pub fn loadQwen4(alloc: std.mem.Allocator, io: std.Io, files: []const File, cfg:
             log.info("MTP head loaded (blk.{d}.nextn)", .{cfg.num_layers});
         }
     }
+    log.info("loadQwen4: {d:.2} GB emitted, sym dense: {d}, aff Q4_K dense: {d}, experts packed-only gu/dn: {d}/{d} ({s}), expert f16: {d:.2} GB", .{ @as(f64, @floatFromInt(ld.total_bytes)) / 1e9, ld.sym_count, ld.aff_count, ld.gu_packed_only, ld.dn_packed_only, @tagName(ld.exp_storage), @as(f64, @floatFromInt(ld.exp_f16_bytes)) / 1e9 });
     return .{
         .spec = m,
         .ple = ple_spec,

@@ -170,6 +170,9 @@ pub fn main(init: std.process.Init) !void {
     log.info("platform target = {s}", .{@tagName(platform.target)});
 
     const cfg: q4.Config = .{};
+    // Parity tool uses MoE.forward (reference-only): default to dual storage
+    // so f16 expert weights exist alongside packed (13.6). Override via env.
+    if (init.environ_map.get("WICK_EXPERT_STORAGE") == null) _ = std.c.setenv("WICK_EXPERT_STORAGE", "dual", 1);
     var file = try gguf.File.open(alloc, io, SHARD);
     defer file.close(io);
     var file2 = try gguf.File.open(alloc, io, SHARD2);
