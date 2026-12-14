@@ -2096,3 +2096,41 @@ apply; this is the §3-option-b pattern minus the min operand.
 Remaining f16 expert residue 4.29GB: Q6_K down blk.32-39 (§5 group-16
 symmetric signed-byte). Then gateUp5P/down5P/gateUp4xP fly kernels + fused
 indexed decode GEMV (§8) for 40 tok/s; indexer t2cat TQ1_0; 200k context.
+
+## 48. Sprint 13.6d — Q6_K down source-exact residency: f16 expert backbone ELIMINATED
+
+blk.32-39 down Q6_K (210B/256 superblock): q = (low4 | high2<<4) − 32 signed
+codes in [−32,31], per-16 i8 subgroup scales, per-256 f16 superblock d.
+Astra reply_12 §5: keep d and sc8 SOURCE-EXACT (no load-time folding) — the
+future integer-WMMA down6P fly kernel needs the i8 scales to keep
+accumulation integer. q6kSym mirrors dequantRange .q6_K bit layout exactly
+(ql/qh plane interleave, scales copied verbatim in logical group order).
+
+- affine.zig: **batchedSym6** (BM32/BN64/**BK256** so each K tile spans one
+  superblock scale per row; sc = sc8.to(f16)*d formed in-kernel — f16 mul of
+  two exact f16 values is correctly-rounded, numerically identical to
+  folding at load) + **gemvSym6Idx** (BN16/BK512, BKD=2).
+- **LDS trap**: BK=256 doubles tile bytes vs batched5; num_stages=3 requested
+  67840B shared memory > gfx1151 65536 limit -> PJRT ResourceExhausted at
+  prefill compile. num_stages=2 fits. (First 13.6d selftest died here.)
+- gguf.zig: Loader.SymPack6 {q,sc8,d} + affPackOne6; expertsDown q6 branch;
+  dn6_q [E,H,I] i8 + dn6_sc8 [E,H,I/16] i8 + dn6_d [E,H,I/256] f16
+  (1.0703 B/wt vs 1.125 folded).
+- MoE dn6Packed dispatch (step/step2 gemvSym6Idx(H,I), grouped batchedSym6);
+  server decodeSpec/decodeBufs strip dn6_*; B slot = blk.32-39 (gu5,dn6),
+  decRun/prefill routing unchanged.
+
+**Result (canonical selftest, default packed, NO WICK_MOEINT):**
+- loadQwen4: **40.37 GB emitted** (was 42.36), packed-only gu/gu5/gu4x/dn/dn6
+  = **24/9/8/33/8**, **expert f16 0.00 GB** — ZERO f16 expert leaves remain
+  (94.10GB dual -> 40.37GB packed across 13.6/a/b/c/d; −53.73GB).
+- GREEDY32 **bit-exact**, France/affine **16/16**, diverse 16.0781 vs ref
+  16.2344 = **Δ0.1563<0.5**, TTFT **436ms** (was 442), exit 0. Unit test PASSED.
+- Warmed decode (256-tok essay ×3, port 1234): **23.03/19.27/23.40 tok/s**
+  (13.6c: 20.16/23.15/20.80) — neutral-to-slightly-better; blk.32-39 dn
+  traffic 2B -> 1.07B. France one-word answer correct via live API.
+
+All 33 expert down + 41 expert gate/up tensors now byte-native. Remaining
+levers are SPEED, not residency: gateUp5P/down5P/gateUp4xP/down6P fly kernels
+(integer WMMA specializations), fused indexed decode GEMV (§8) for 40 tok/s,
+indexer t2cat TQ1_0 (340MB), 200k context gather-based sparse attention.
