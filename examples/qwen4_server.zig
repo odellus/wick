@@ -268,10 +268,10 @@ pub const Engine = struct {
         errdefer g2exe.deinit();
         var q2exe = try wick.jit(q4.Model.QsaStep2(cfg).f).compile(alloc, io, platform, .{ wick.lower(decodeSpec(loaded.spec.layers[3])), hyper2_q, wick.lower(st_spec.layers[3].full), cos2a, sin2a, cos2b, sin2b, pos2_spec }, .{});
         errdefer q2exe.deinit();
-        // Packed decode MoE: the decode signature keeps gu_*/gu5_*/dn_* per
-        // layer by availability (13.6 packed storage, or WICK_MOEINT on dual
-        // storage) — A=(gu4,dn) blk.8-31, B=(gu5,f16-dn) blk.32-39, base=
-        // (f16-gu,dn) blk.0-7; compile each when its layer combo exists.
+        // Packed decode MoE: the decode signature keeps gu_*/gu5_*/gu4x_*/dn_*
+        // per layer by availability (13.6 packed storage, or WICK_MOEINT on
+        // dual storage) — A=(gu4,dn) blk.8-31, B=(gu5,f16-dn) blk.32-39,
+        // base=(gu4x,dn) blk.0-7; compile each when its layer combo exists.
         const moe_a = loaded.spec.layers[8].moe.gu_q != null and (loaded.spec.layers[8].moe.gate_up == null or q4.useMoeInt());
         // B slot = the blk.32-39 variant: Q5_K gu byte-packed, Q6_K down f16
         // (13.6b). Under reference/dual-no-MOEINT all layers strip to the
@@ -685,8 +685,8 @@ pub const Engine = struct {
     }
 
     /// Decode runner for layer i: the per-layer packed-availability (gu,dn)
-    /// combo selects the matching exe variant — A=(set,set), base=(null,set),
-    /// B=(null,null). Predicates must match decodeSpec/decodeBufs exactly.
+    /// combo selects the matching exe variant — A=(gu4,dn), base=(gu4x,dn)
+    /// blk.0-7, B=(gu5,null). Predicates must match decodeSpec/decodeBufs.
     fn decRun(self: *Engine, i: usize, comptime full: bool, comptime two: bool) *zml.Exe.Runner {
         const m = self.wbufs.layers[i].moe;
         const gu = m.gu_q != null and (m.gate_up == null or q4.useMoeInt());
@@ -722,6 +722,10 @@ pub const Engine = struct {
             t.moe.gu5_sc = null;
             t.moe.gu5_mn = null;
         }
+        if (!(t.moe.gu4x_q != null and (t.moe.gate_up == null or q4.useMoeInt()))) {
+            t.moe.gu4x_q = null;
+            t.moe.gu4x_sc = null;
+        }
         if (!(t.moe.dn_q != null and (t.moe.down == null or q4.useMoeInt()))) {
             t.moe.dn_q = null;
             t.moe.dn_sc = null;
@@ -743,6 +747,10 @@ pub const Engine = struct {
             t.moe.gu5_q = null;
             t.moe.gu5_sc = null;
             t.moe.gu5_mn = null;
+        }
+        if (!(t.moe.gu4x_q != null and (t.moe.gate_up == null or q4.useMoeInt()))) {
+            t.moe.gu4x_q = null;
+            t.moe.gu4x_sc = null;
         }
         if (!(t.moe.dn_q != null and (t.moe.down == null or q4.useMoeInt()))) {
             t.moe.dn_q = null;

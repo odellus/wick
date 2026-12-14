@@ -1257,6 +1257,11 @@ pub const MoE = struct {
     gu5_q: ?Tensor = null,
     gu5_sc: ?Tensor = null,
     gu5_mn: ?Tensor = null,
+    // 13.6c: IQ4_XS gate/up symmetric signed-byte codes [E,2I,H] i8 (iq4nl
+    // grid, -127..113) + f16 sc [E,2I,H/32]; w = q*sc, no min. Decode
+    // gemvSymIdx(2I,H); prefill batchedSym bridge. Null => f16 QW path.
+    gu4x_q: ?Tensor = null,
+    gu4x_sc: ?Tensor = null,
     // Affine-int5 packed down (11.12): Q5_K is natively affine 5-bit
     // (w = d*q - min, q in [0,31]); byte codes [E,H,I] + f16 sc/mn [E,H,I/32].
     // Null => f16 QW path (default, byte-identical).
@@ -1271,6 +1276,9 @@ pub const MoE = struct {
     }
     fn gu5Packed(self: MoE) bool {
         return self.gu5_q != null and (self.gate_up == null or useMoeInt());
+    }
+    fn gu4xPacked(self: MoE) bool {
+        return self.gu4x_q != null and (self.gate_up == null or useMoeInt());
     }
     fn dnPacked(self: MoE) bool {
         return self.dn_q != null and (self.down == null or useMoeInt());
@@ -1335,6 +1343,9 @@ pub const MoE = struct {
         } else if (self.gu5Packed()) blk: {
             const x2 = flat.convert(.f16).broadcastTo(.init(.{ k, H }, .f16));
             break :blk affine.gemv5Idx(2 * I, H, k, x2, idx, self.gu5_q.?, self.gu5_sc.?, self.gu5_mn.?).reshape(.{ k, 1, 2 * I }).convert(x.dtype());
+        } else if (self.gu4xPacked()) blk: {
+            const x2 = flat.convert(.f16).broadcastTo(.init(.{ k, H }, .f16));
+            break :blk affine.gemvSymIdx(2 * I, H, k, x2, idx, self.gu4x_q.?, self.gu4x_sc.?).reshape(.{ k, 1, 2 * I }).convert(x.dtype());
         } else bmmNd(xe, gatherExpert(self.gate_up orelse @panic("MoE.step: no gate_up weights"), idx, E, H, 2 * I).dequant()); // [k,1,2I]
         const act = g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
         const eo = if (self.dnPacked()) blk: {
@@ -1372,6 +1383,9 @@ pub const MoE = struct {
         } else if (self.gu5Packed()) blk: {
             const x2 = flat.convert(.f16).reshape(.{ T, 1, H }).broadcastTo(.init(.{ T, k, H }, .f16)).reshape(.{ Tk, H });
             break :blk affine.gemv5Idx(2 * I, H, Tk, x2, idx, self.gu5_q.?, self.gu5_sc.?, self.gu5_mn.?).reshape(.{ Tk, 1, 2 * I }).convert(x.dtype());
+        } else if (self.gu4xPacked()) blk: {
+            const x2 = flat.convert(.f16).reshape(.{ T, 1, H }).broadcastTo(.init(.{ T, k, H }, .f16)).reshape(.{ Tk, H });
+            break :blk affine.gemvSymIdx(2 * I, H, Tk, x2, idx, self.gu4x_q.?, self.gu4x_sc.?).reshape(.{ Tk, 1, 2 * I }).convert(x.dtype());
         } else bmmNd(xe, gatherExpert(self.gate_up orelse @panic("MoE.step2: no gate_up weights"), idx, E, H, 2 * I).dequant()); // [Tk,1,2I]
         const act = g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
         const eo = if (self.dnPacked()) blk: {
@@ -1440,6 +1454,7 @@ pub const MoE = struct {
         const gu_packed = self.gu_q != null and (self.gate_up == null or i8w);
         const gu_fused = gu_packed and self.gu_qp != null;
         const gu5_packed = self.gu5_q != null and (self.gate_up == null or i8w);
+        const gu4x_packed = self.gu4x_q != null and (self.gate_up == null or i8w);
         const gu = if (std.c.getenv("WICK_NOMOE_GU") != null) Tensor.scalar(0, x.dtype()).broadcastTo(.init(.{ E, cap, if (gu_fused) I else 2 * I }, x.dtype())) else if (gu_packed) blk: {
             const xa = if (xpad2.dtype() != .f16) xpad2.convert(.f16) else xpad2;
             const ya = if (gu_fused) blk2: {
@@ -1454,6 +1469,11 @@ pub const MoE = struct {
             // math as the f16 path; gateUp5P fly kernel is the final form.
             const xa = if (xpad2.dtype() != .f16) xpad2.convert(.f16) else xpad2;
             const ya = affine.batched5(cap, 2 * I, H, E, xa, self.gu5_q.?, self.gu5_sc.?, self.gu5_mn.?);
+            break :blk if (ya.dtype() != x.dtype()) ya.convert(x.dtype()) else ya;
+        } else if (gu4x_packed) blk: {
+            // IQ4_XS symmetric byte-code bridge (13.6c): w = q*sc in-kernel.
+            const xa = if (xpad2.dtype() != .f16) xpad2.convert(.f16) else xpad2;
+            const ya = affine.batchedSym(cap, 2 * I, H, E, xa, self.gu4x_q.?, self.gu4x_sc.?);
             break :blk if (ya.dtype() != x.dtype()) ya.convert(x.dtype()) else ya;
         } else bmmNd(xpad2, (self.gate_up orelse @panic("MoE.grouped: no gate_up weights")).dequant()); // [E,cap,2I]
         // i8wmma fuse=true already applies silu(gate)*up -> [E,cap,I].
