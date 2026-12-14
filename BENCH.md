@@ -1974,10 +1974,18 @@ the packed affine representation existed. Per-block expert dtypes:
 
 | blk | gate/up | down |
 |-----|---------|------|
-| 0-7 | RAW I8 (no scales) | Q5_K |
+| 0-7 | IQ4_XS (dt=23, 136B/256) | Q5_K |
 | 8-31 | Q4_K | Q5_K |
 | 32-39 | Q5_K | Q6_K |
 | 40 (MTP) | Q5_K | Q5_K |
+
+**CORRECTION (13.6c audit):** blk.0-7 gate/up are IQ4_XS, NOT "RAW I8" as the
+13.6 handoff claimed — verified by payload size (142606336 B = n/256*136,
+0.53125 B/elem; raw i8 would be 1 B/elem). Wick's Type enum maps dt 23 to
+iq4_xs and dequants w = d*(ls-32)*iq4nl[q] (symmetric, nonlinear 16-entry
+grid, values -127..113 fit i8). Astra reply_12 §4 (unit-scale RAW I8) does
+NOT apply to this checkpoint; the correct pack is grid-mapped signed byte
+codes + group-32 f16 scale (symmetric, no min).
 
 **Change (Astra reply_12 commits 1-4 as ONE unit).** The packed tensor IS the
 model weight, not a cache:
@@ -2017,12 +2025,12 @@ model weight, not a cache:
 summary log must fire AFTER the MTP block (blk.40 loads last; early log showed
 24/32 instead of 24/33).
 
-**Remaining f16 expert residue (22.55GB):** RAW I8 gu blk.0-7 (8.59GB, needs
-unit-scale symmetric i8 kernels), Q5_K gu blk.32-39+40 (9.66GB, affPackOne5 +
-gemv5Idx decode + batched5 prefill bridge -> gateUp5P fly kernel), Q6_K down
-blk.32-39 (4.29GB, group-16 symmetric signed-byte). Then fused indexed decode
-GEMV (gateUpIdx/downIdxReduce) for the 40 tok/s gap; indexer t2cat TQ1_0
-(340MB); 200k context gather-based sparse attention.
+**Remaining f16 expert residue (22.55GB at this point):** IQ4_XS gu blk.0-7
+(8.59GB, grid-code symmetric pack — see correction above), Q5_K gu blk.32-39+40
+(9.66GB, landed in §46), Q6_K down blk.32-39 (4.29GB, group-16 symmetric
+signed-byte). Then fused indexed decode GEMV (gateUpIdx/downIdxReduce) for the
+40 tok/s gap; indexer t2cat TQ1_0 (340MB); 200k context gather-based sparse
+attention.
 
 ## 46. Sprint 13.6b — Q5_K gate/up byte-native residency (batched5 bridge)
 
@@ -2046,6 +2054,7 @@ condition unchanged.
 - Trap: gu5 sc/mn byte size is n/8 (E*2I*H/32 f16 elems × 2B), not n/4 —
   emit() byteSize assert caught it at load.
 
-Remaining f16 expert residue 12.88GB: RAW I8 gu blk.0-7 (8.59GB, §4 unit-scale
-symmetric i8), Q6_K down blk.32-39 (4.29GB, §5 group-16 symmetric signed-byte).
-Then gateUp5P/down5P fly kernels + fused indexed decode GEMV (§8) for 40 tok/s.
+Remaining f16 expert residue 12.88GB: IQ4_XS gu blk.0-7 (8.59GB — grid-mapped
+signed bytes + group-32 scale, symmetric; NOT §4 RAW I8, see §45 correction),
+Q6_K down blk.32-39 (4.29GB, §5 group-16 symmetric signed-byte). Then
+gateUp5P/down5P fly kernels + fused indexed decode GEMV (§8) for 40 tok/s.
