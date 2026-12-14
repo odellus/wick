@@ -502,3 +502,170 @@ pub fn gemvSymIdx(comptime N: i64, comptime K: i64, E: i64, x: Tensor, idx: Tens
     ).y;
     return Tensor.fromZml(y);
 }
+
+/// 13.6d: Q6_K symmetric expert GEMM, group-16 scales kept SOURCE-EXACT
+/// (Astra reply_12 §5): q i8 [E,N,K] signed codes (-32..31), sc8 i8
+/// [E,N,K/16] signed subgroup scales, d f16 [E,N,K/256] superblock scale.
+/// w = q * (d*sc8) with the product formed in-kernel (f16 mul of two exact
+/// f16 values = correctly-rounded, same as folding at load). BK=256 so each
+/// K tile spans exactly one superblock scale per row. f32 acc.
+pub fn batchedSym6(comptime M: i64, comptime N: i64, comptime K: i64, comptime E: i64, x: Tensor, q: Tensor, sc8: Tensor, d: Tensor) Tensor {
+    const S = struct {
+        const Cfg = struct { BM: i32 = 32, BN: i32 = 64, BK: i32 = 256, M: i32 = M, N: i32 = N, K: i32 = K, E: i32 = E };
+        const Kernel = tri.Kernel(Cfg, .{
+            .name = "affinesym6_moe",
+            .inputs = &.{ "x_ptr", "q_ptr", "s_ptr", "d_ptr" },
+            .outputs = &.{"y"},
+            .run = run,
+        });
+        fn run(b: *tri.Builder, cfg: Cfg) tri.FinishError!void {
+            const a = try b.declareArgs(.{
+                .x_ptr = .{ .ptr = .f16 }, .q_ptr = .{ .ptr = .i8 },
+                .s_ptr = .{ .ptr = .i8 }, .d_ptr = .{ .ptr = .f16 },
+                .y_ptr = .{ .ptr = .f16 },
+            });
+            const BM = cfg.BM; const BN = cfg.BN; const BK = cfg.BK;
+            const MM = cfg.M; const NN = cfg.N; const KK = cfg.K;
+            const BKS = @divExact(BK, 16); const BKD = @divExact(BK, 256);
+            const pid_m = b.programId(.x); const pid_n = b.programId(.y); const pid_e = b.programId(.z);
+            const xbase = a.x_ptr.addPtr(pid_e.mul(MM * KK));
+            const qbase = a.q_ptr.addPtr(pid_e.mul(NN * KK));
+            const sbase = a.s_ptr.addPtr(pid_e.mul(@divExact(NN * KK, 16)));
+            const dbase = a.d_ptr.addPtr(pid_e.mul(@divExact(NN * KK, 256)));
+            const ybase = a.y_ptr.addPtr(pid_e.mul(MM * NN));
+            const offs_m = pid_m.mul(BM).add(b.arange(0, BM, .i32));
+            const mask_m = offs_m.lt(cfg.M);
+            const xmask = b.broadcastTo(b.expandDims(mask_m, 1), &.{ BM, BK });
+            const ymask = b.broadcastTo(b.expandDims(mask_m, 1), &.{ BM, BN });
+            const offs_n = pid_n.mul(BN).add(b.arange(0, BN, .i32));
+            const offs_k = b.arange(0, BK, .i32);
+            const offs_ks = b.arange(0, BKS, .i32);
+            const offs_kd = b.arange(0, BKD, .i32);
+            const am = b.broadcastTo(b.expandDims(offs_m, 1).mul(KK), &.{ BM, BK });
+            const ak = b.broadcastTo(b.expandDims(offs_k, 0), &.{ BM, BK });
+            const a_ptrs0 = xbase.addPtr(am.add(ak));
+            const bn = b.broadcastTo(b.expandDims(offs_n, 1).mul(KK), &.{ BN, BK });
+            const bk = b.broadcastTo(b.expandDims(offs_k, 0), &.{ BN, BK });
+            const b_ptrs0 = qbase.addPtr(bn.add(bk));
+            const sn = b.broadcastTo(b.expandDims(offs_n, 1).mul(@divExact(KK, 16)), &.{ BN, BKS });
+            const sk = b.broadcastTo(b.expandDims(offs_ks, 0), &.{ BN, BKS });
+            const s_ptrs0 = sbase.addPtr(sn.add(sk));
+            const dn = b.broadcastTo(b.expandDims(offs_n, 1).mul(@divExact(KK, 256)), &.{ BN, BKD });
+            const dk = b.broadcastTo(b.expandDims(offs_kd, 0), &.{ BN, BKD });
+            const d_ptrs0 = dbase.addPtr(dn.add(dk));
+            const acc0 = b.zeros(&.{ BM, BN }, .f32);
+            var loop = b.openFor(0, @divExact(KK, BK), 1, .{ a_ptrs0, b_ptrs0, s_ptrs0, d_ptrs0, acc0 });
+            {
+                const ap = loop.carried[0]; const bp = loop.carried[1];
+                const sp = loop.carried[2]; const dp = loop.carried[3]; const ac = loop.carried[4];
+                const av = b.loadOpts(ap, .{ .mask = xmask, .other = b.zeros(&.{ BM, BK }, .f16) });
+                const qv = b.load(bp).to(.f16);
+                const sc8v = b.load(sp).to(.f16);
+                const dv = b.load(dp);
+                const scg = b.reshape(sc8v, &.{ BN, BKD, 16 });
+                const de = b.broadcastTo(b.expandDims(dv, 2), &.{ BN, BKD, 16 });
+                const sce = b.reshape(scg.mul(de), &.{ BN, BKS });
+                const qg = b.reshape(qv, &.{ BN, BKS, 16 });
+                const sce2 = b.broadcastTo(b.expandDims(sce, 2), &.{ BN, BKS, 16 });
+                const w = b.reshape(qg.mul(sce2), &.{ BN, BK });
+                const nac = b.dot(av, b.trans(w, &.{ 1, 0 }), ac);
+                loop.yield(.{
+                    ap.addPtr(b.splat(BK, &.{ BM, BK })),
+                    bp.addPtr(b.splat(BK, &.{ BN, BK })),
+                    sp.addPtr(b.splat(BKS, &.{ BN, BKS })),
+                    dp.addPtr(b.splat(BKD, &.{ BN, BKD })),
+                    nac,
+                });
+            }
+            const accf = loop.results[4];
+            const ym = b.broadcastTo(b.expandDims(offs_m, 1).mul(NN), &.{ BM, BN });
+            const yn = b.broadcastTo(b.expandDims(offs_n, 0), &.{ BM, BN });
+            b.storeOpts(ybase.addPtr(ym.add(yn)), accf.to(.f16), .{ .mask = ymask });
+        }
+    };
+    // BK=256 tiles double LDS vs batched5: 2 pipeline stages stay under the
+    // gfx1151 64KB shared-memory limit (3 stages requested 67840B -> OOM).
+    const y = S.Kernel.call(
+        .{ .x_ptr = x.z, .q_ptr = q.z, .s_ptr = sc8.z, .d_ptr = d.z },
+        .{ .y = .init(.{ E, M, N }, .f16) },
+        .{ .cfg = .{}, .grid = .{ @divTrunc(M + 31, 32), @divExact(N, 64), E }, .num_warps = 4, .num_stages = 2 },
+    ).y;
+    return Tensor.fromZml(y);
+}
+
+/// 13.6d: decode MoE GEMV for Q6_K (group-16 sc8 i8 + per-256 d f16).
+/// y[E,N] f16 = (q[idx[e]] * d*sc8)[N,K] @ x[e,K].
+pub fn gemvSym6Idx(comptime N: i64, comptime K: i64, E: i64, x: Tensor, idx: Tensor, q: Tensor, sc8: Tensor, d: Tensor) Tensor {
+    const S = struct {
+        const Cfg = struct { BN: i32 = 16, BK: i32 = 512, N: i32 = N, K: i32 = K };
+        const Kernel = tri.Kernel(Cfg, .{
+            .name = "affinesym6_moe_gemv",
+            .inputs = &.{ "x_ptr", "idx_ptr", "q_ptr", "s_ptr", "d_ptr" },
+            .outputs = &.{"y"},
+            .run = run,
+        });
+        fn run(b: *tri.Builder, cfg: Cfg) tri.FinishError!void {
+            const a = try b.declareArgs(.{
+                .x_ptr = .{ .ptr = .f16 }, .idx_ptr = .{ .ptr = .i32 }, .q_ptr = .{ .ptr = .i8 },
+                .s_ptr = .{ .ptr = .i8 }, .d_ptr = .{ .ptr = .f16 },
+                .y_ptr = .{ .ptr = .f16 },
+            });
+            const BN = cfg.BN; const BK = cfg.BK; const NN = cfg.N; const KK = cfg.K;
+            const BKS = @divExact(BK, 16); const BKD = @divExact(BK, 256);
+            const pid_n = b.programId(.x); const pid_e = b.programId(.y);
+            const eidx = b.load(a.idx_ptr.addPtr(pid_e));
+            const xbase = a.x_ptr.addPtr(pid_e.mul(KK));
+            const qbase = a.q_ptr.addPtr(eidx.mul(NN * KK));
+            const sbase = a.s_ptr.addPtr(eidx.mul(@divExact(NN * KK, 16)));
+            const dbase = a.d_ptr.addPtr(eidx.mul(@divExact(NN * KK, 256)));
+            const ybase = a.y_ptr.addPtr(pid_e.mul(NN));
+            const offs_n = pid_n.mul(BN).add(b.arange(0, BN, .i32));
+            const offs_k = b.arange(0, BK, .i32);
+            const offs_ks = b.arange(0, BKS, .i32);
+            const offs_kd = b.arange(0, BKD, .i32);
+            const x_ptrs0 = xbase.addPtr(offs_k);
+            const bn = b.broadcastTo(b.expandDims(offs_n, 1).mul(KK), &.{ BN, BK });
+            const bk = b.broadcastTo(b.expandDims(offs_k, 0), &.{ BN, BK });
+            const q_ptrs0 = qbase.addPtr(bn.add(bk));
+            const sn = b.broadcastTo(b.expandDims(offs_n, 1).mul(@divExact(KK, 16)), &.{ BN, BKS });
+            const sk = b.broadcastTo(b.expandDims(offs_ks, 0), &.{ BN, BKS });
+            const s_ptrs0 = sbase.addPtr(sn.add(sk));
+            const dn = b.broadcastTo(b.expandDims(offs_n, 1).mul(@divExact(KK, 256)), &.{ BN, BKD });
+            const dk = b.broadcastTo(b.expandDims(offs_kd, 0), &.{ BN, BKD });
+            const d_ptrs0 = dbase.addPtr(dn.add(dk));
+            const acc0 = b.zeros(&.{BN}, .f32);
+            var loop = b.openFor(0, @divExact(KK, BK), 1, .{ x_ptrs0, q_ptrs0, s_ptrs0, d_ptrs0, acc0 });
+            {
+                const xp = loop.carried[0]; const qp = loop.carried[1];
+                const sp = loop.carried[2]; const dp = loop.carried[3]; const ac = loop.carried[4];
+                const xv = b.load(xp);
+                const qv = b.load(qp).to(.f16);
+                const sc8v = b.load(sp).to(.f16);
+                const dv = b.load(dp);
+                const scg = b.reshape(sc8v, &.{ BN, BKD, 16 });
+                const de = b.broadcastTo(b.expandDims(dv, 2), &.{ BN, BKD, 16 });
+                const sce = b.reshape(scg.mul(de), &.{ BN, BKS });
+                const qg = b.reshape(qv, &.{ BN, BKS, 16 });
+                const sce2 = b.broadcastTo(b.expandDims(sce, 2), &.{ BN, BKS, 16 });
+                const w = b.reshape(qg.mul(sce2), &.{ BN, BK });
+                const xb = b.broadcastTo(b.expandDims(xv, 0), &.{ BN, BK });
+                const part = b.sumOpts(w.mul(xb).to(.f32), .{ .axis = 1 });
+                loop.yield(.{
+                    xp.addPtr(b.splat(BK, &.{BK})),
+                    qp.addPtr(b.splat(BK, &.{ BN, BK })),
+                    sp.addPtr(b.splat(BKS, &.{ BN, BKS })),
+                    dp.addPtr(b.splat(BKD, &.{ BN, BKD })),
+                    ac.add(part),
+                });
+            }
+            const accf = loop.results[4];
+            b.store(ybase.addPtr(offs_n), accf.to(.f16));
+        }
+    };
+    const y = S.Kernel.call(
+        .{ .x_ptr = x.z, .idx_ptr = idx.z, .q_ptr = q.z, .s_ptr = sc8.z, .d_ptr = d.z },
+        .{ .y = .init(.{ E, N }, .f16) },
+        .{ .cfg = .{}, .grid = .{ @intCast(@divExact(N, 16)), @intCast(E), 1 }, .num_warps = 4, .num_stages = 3 },
+    ).y;
+    return Tensor.fromZml(y);
+}

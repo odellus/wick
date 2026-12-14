@@ -1268,6 +1268,12 @@ pub const MoE = struct {
     dn_q: ?Tensor = null,
     dn_sc: ?Tensor = null,
     dn_mn: ?Tensor = null,
+    // 13.6d: Q6_K down source-exact pack (Astra §5): signed codes [E,H,I]
+    // i8 (-32..31) + sc8 i8 [E,H,I/16] + d f16 [E,H,I/256]; w = q*(d*sc8)
+    // formed in-kernel. Decode gemvSym6Idx(H,I); prefill batchedSym6 bridge.
+    dn6_q: ?Tensor = null,
+    dn6_sc8: ?Tensor = null,
+    dn6_d: ?Tensor = null,
 
     /// Decode gate/up uses packed affine when available and either the f16
     /// reference is absent (packed storage) or WICK_MOEINT prefers it.
@@ -1282,6 +1288,9 @@ pub const MoE = struct {
     }
     fn dnPacked(self: MoE) bool {
         return self.dn_q != null and (self.down == null or useMoeInt());
+    }
+    fn dn6Packed(self: MoE) bool {
+        return self.dn6_q != null and (self.down == null or useMoeInt());
     }
 
     /// Reference-only dense all-experts forward (parity/training). Packed-only
@@ -1351,6 +1360,9 @@ pub const MoE = struct {
         const eo = if (self.dnPacked()) blk: {
             const a2 = act.reshape(.{ k, I }).convert(.f16);
             break :blk affine.gemv5Idx(H, I, k, a2, idx, self.dn_q.?, self.dn_sc.?, self.dn_mn.?).reshape(.{ k, 1, H }).convert(x.dtype());
+        } else if (self.dn6Packed()) blk: {
+            const a2 = act.reshape(.{ k, I }).convert(.f16);
+            break :blk affine.gemvSym6Idx(H, I, k, a2, idx, self.dn6_q.?, self.dn6_sc8.?, self.dn6_d.?).reshape(.{ k, 1, H }).convert(x.dtype());
         } else bmmNd(act, gatherExpert(self.down orelse @panic("MoE.step: no down weights"), idx, E, I, H).dequant()); // [k,1,H]
         const routed = eo.mul(w.reshape(.{ k, 1, 1 })).sumAxis(0).reshape(.{ 1, H });
         const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
@@ -1391,6 +1403,9 @@ pub const MoE = struct {
         const eo = if (self.dnPacked()) blk: {
             const a2 = act.reshape(.{ Tk, I }).convert(.f16);
             break :blk affine.gemv5Idx(H, I, Tk, a2, idx, self.dn_q.?, self.dn_sc.?, self.dn_mn.?).reshape(.{ Tk, 1, H }).convert(x.dtype());
+        } else if (self.dn6Packed()) blk: {
+            const a2 = act.reshape(.{ Tk, I }).convert(.f16);
+            break :blk affine.gemvSym6Idx(H, I, Tk, a2, idx, self.dn6_q.?, self.dn6_sc8.?, self.dn6_d.?).reshape(.{ Tk, 1, H }).convert(x.dtype());
         } else bmmNd(act, gatherExpert(self.down orelse @panic("MoE.step2: no down weights"), idx, E, I, H).dequant()); // [Tk,1,H]
         const routed = eo.mul(w.reshape(.{ Tk, 1, 1 })).reshape(.{ T, k, H }).sumAxis(1).reshape(.{ T, H });
         const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
@@ -1481,6 +1496,11 @@ pub const MoE = struct {
         const eo = if (std.c.getenv("WICK_NOMOE_DN") != null) Tensor.scalar(0, x.dtype()).broadcastTo(.init(.{ E, cap, H }, x.dtype())) else if (self.dn_q) |dq| blk: {
             const aa = if (act.dtype() != .f16) act.convert(.f16) else act;
             const yd = affine.batched5(cap, H, I, E, aa, dq, self.dn_sc.?, self.dn_mn.?);
+            break :blk if (yd.dtype() != x.dtype()) yd.convert(x.dtype()) else yd;
+        } else if (self.dn6_q) |dq| blk: {
+            // Q6_K source-exact bridge (13.6d): w = q*(d*sc8) in-kernel.
+            const aa = if (act.dtype() != .f16) act.convert(.f16) else act;
+            const yd = affine.batchedSym6(cap, H, I, E, aa, dq, self.dn6_sc8.?, self.dn6_d.?);
             break :blk if (yd.dtype() != x.dtype()) yd.convert(x.dtype()) else yd;
         } else bmmNd(act, (self.down orelse @panic("MoE.grouped: no down weights")).dequant()); // [E,cap,H]
         // Combine: gather each assignment's result, weight, scatter-add per token.

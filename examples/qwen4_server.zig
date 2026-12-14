@@ -270,12 +270,12 @@ pub const Engine = struct {
         errdefer q2exe.deinit();
         // Packed decode MoE: the decode signature keeps gu_*/gu5_*/gu4x_*/dn_*
         // per layer by availability (13.6 packed storage, or WICK_MOEINT on
-        // dual storage) — A=(gu4,dn) blk.8-31, B=(gu5,f16-dn) blk.32-39,
+        // dual storage) — A=(gu4,dn) blk.8-31, B=(gu5,dn6) blk.32-39,
         // base=(gu4x,dn) blk.0-7; compile each when its layer combo exists.
         const moe_a = loaded.spec.layers[8].moe.gu_q != null and (loaded.spec.layers[8].moe.gate_up == null or q4.useMoeInt());
-        // B slot = the blk.32-39 variant: Q5_K gu byte-packed, Q6_K down f16
-        // (13.6b). Under reference/dual-no-MOEINT all layers strip to the
-        // uniform base and no B variant is needed.
+        // B slot = the blk.32-39 variant: Q5_K gu byte-packed (13.6b), Q6_K
+        // down source-exact byte-packed (13.6d). Under reference/dual-no-MOEINT
+        // all layers strip to the uniform base and no B variant is needed.
         const moe_b = loaded.spec.layers[32].moe.gu5_q != null and (loaded.spec.layers[32].moe.gate_up == null or q4.useMoeInt());
         var gsA_exe: ?zml.Exe = null;
         var qsA_exe: ?zml.Exe = null;
@@ -361,8 +361,8 @@ pub const Engine = struct {
             errdefer if (pcqa_exe) |*e| e.deinit();
         }
         // blk.32-39 variant: Q5_K gate/up byte-packed (gu5_*, 13.6b) and Q6_K
-        // down f16 (dn-null). Needed whenever blk.0-7 carry dn (base differs);
-        // under reference storage everything is uniform f16 and this skips.
+        // down byte-packed (dn6_*, 13.6d; dn-null). Needed whenever blk.0-7
+        // carry dn (base differs); under reference storage all uniform f16.
         if (loaded.spec.layers[0].moe.dn_q != null and loaded.spec.layers[32].moe.dn_q == null) {
             pcgb_exe = try wick.jit(q4.Model.GdnPrefillG(cfg, PREFILL_C, MOE_CAP).f).compile(alloc, io, platform, .{ wick.lower(loaded.spec.layers[32]), hyperC, wick.lower(st_spec.layers[0].linear), nvC_spec }, .{});
             errdefer if (pcgb_exe) |*e| e.deinit();
@@ -686,7 +686,7 @@ pub const Engine = struct {
 
     /// Decode runner for layer i: the per-layer packed-availability (gu,dn)
     /// combo selects the matching exe variant — A=(gu4,dn), base=(gu4x,dn)
-    /// blk.0-7, B=(gu5,null). Predicates must match decodeSpec/decodeBufs.
+    /// blk.0-7, B=(gu5,dn6) blk.32-39. Must match decodeSpec/decodeBufs.
     fn decRun(self: *Engine, i: usize, comptime full: bool, comptime two: bool) *zml.Exe.Runner {
         const m = self.wbufs.layers[i].moe;
         const gu = m.gu_q != null and (m.gate_up == null or q4.useMoeInt());
@@ -731,6 +731,11 @@ pub const Engine = struct {
             t.moe.dn_sc = null;
             t.moe.dn_mn = null;
         }
+        if (!(t.moe.dn6_q != null and (t.moe.down == null or q4.useMoeInt()))) {
+            t.moe.dn6_q = null;
+            t.moe.dn6_sc8 = null;
+            t.moe.dn6_d = null;
+        }
         return t;
     }
 
@@ -756,6 +761,11 @@ pub const Engine = struct {
             t.moe.dn_q = null;
             t.moe.dn_sc = null;
             t.moe.dn_mn = null;
+        }
+        if (!(t.moe.dn6_q != null and (t.moe.down == null or q4.useMoeInt()))) {
+            t.moe.dn6_q = null;
+            t.moe.dn6_sc8 = null;
+            t.moe.dn6_d = null;
         }
         return t;
     }
