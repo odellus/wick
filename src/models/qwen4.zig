@@ -1361,14 +1361,21 @@ pub const MoE = struct {
             const g = bmmNd(xe, gatherExpert(self.gate_up orelse @panic("MoE.step: no gate_up weights"), idx, E, H, 2 * I).dequant()); // [k,1,2I]
             break :blk g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
         };
-        const eo = if (self.dnPacked()) blk: {
+        // 13.7b: packed down paths fuse down GEMV + route-weighted reduce
+        // (downIdx*, §8.4) -> routed [1,H] directly, no [k,1,H] intermediate;
+        // f16 fallback keeps the eo route-mul + sumAxis chain.
+        const routed = if (self.dnPacked()) blk: {
             const a2 = act.reshape(.{ k, I }).convert(.f16);
-            break :blk affine.gemv5Idx(H, I, k, a2, idx, self.dn_q.?, self.dn_sc.?, self.dn_mn.?).reshape(.{ k, 1, H }).convert(x.dtype());
+            const w2 = w.reshape(.{k}).convert(.f16);
+            break :blk affine.downIdx5(H, I, k, k, a2, idx, w2, self.dn_q.?, self.dn_sc.?, self.dn_mn.?).convert(x.dtype());
         } else if (self.dn6Packed()) blk: {
             const a2 = act.reshape(.{ k, I }).convert(.f16);
-            break :blk affine.gemvSym6Idx(H, I, k, a2, idx, self.dn6_q.?, self.dn6_sc8.?, self.dn6_d.?).reshape(.{ k, 1, H }).convert(x.dtype());
-        } else bmmNd(act, gatherExpert(self.down orelse @panic("MoE.step: no down weights"), idx, E, I, H).dequant()); // [k,1,H]
-        const routed = eo.mul(w.reshape(.{ k, 1, 1 })).sumAxis(0).reshape(.{ 1, H });
+            const w2 = w.reshape(.{k}).convert(.f16);
+            break :blk affine.downIdx6(H, I, k, k, a2, idx, w2, self.dn6_q.?, self.dn6_sc8.?, self.dn6_d.?).convert(x.dtype());
+        } else blk: {
+            const eo = bmmNd(act, gatherExpert(self.down orelse @panic("MoE.step: no down weights"), idx, E, I, H).dequant()); // [k,1,H]
+            break :blk eo.mul(w.reshape(.{ k, 1, 1 })).sumAxis(0).reshape(.{ 1, H });
+        };
         const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
         const sho = dense(sh, self.shared_down);
         const sg = dense(flat, self.shared_gate_w).sigmoid();
@@ -1406,14 +1413,19 @@ pub const MoE = struct {
             const g = bmmNd(xe, gatherExpert(self.gate_up orelse @panic("MoE.step2: no gate_up weights"), idx, E, H, 2 * I).dequant()); // [Tk,1,2I]
             break :blk g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
         };
-        const eo = if (self.dnPacked()) blk: {
+        // 13.7b: fused down GEMV + route-weighted reduce -> routed [T,H].
+        const routed = if (self.dnPacked()) blk: {
             const a2 = act.reshape(.{ Tk, I }).convert(.f16);
-            break :blk affine.gemv5Idx(H, I, Tk, a2, idx, self.dn_q.?, self.dn_sc.?, self.dn_mn.?).reshape(.{ Tk, 1, H }).convert(x.dtype());
+            const w2 = w.reshape(.{Tk}).convert(.f16);
+            break :blk affine.downIdx5(H, I, k, Tk, a2, idx, w2, self.dn_q.?, self.dn_sc.?, self.dn_mn.?).convert(x.dtype());
         } else if (self.dn6Packed()) blk: {
             const a2 = act.reshape(.{ Tk, I }).convert(.f16);
-            break :blk affine.gemvSym6Idx(H, I, Tk, a2, idx, self.dn6_q.?, self.dn6_sc8.?, self.dn6_d.?).reshape(.{ Tk, 1, H }).convert(x.dtype());
-        } else bmmNd(act, gatherExpert(self.down orelse @panic("MoE.step2: no down weights"), idx, E, I, H).dequant()); // [Tk,1,H]
-        const routed = eo.mul(w.reshape(.{ Tk, 1, 1 })).reshape(.{ T, k, H }).sumAxis(1).reshape(.{ T, H });
+            const w2 = w.reshape(.{Tk}).convert(.f16);
+            break :blk affine.downIdx6(H, I, k, Tk, a2, idx, w2, self.dn6_q.?, self.dn6_sc8.?, self.dn6_d.?).convert(x.dtype());
+        } else blk: {
+            const eo = bmmNd(act, gatherExpert(self.down orelse @panic("MoE.step2: no down weights"), idx, E, I, H).dequant()); // [Tk,1,H]
+            break :blk eo.mul(w.reshape(.{ Tk, 1, 1 })).reshape(.{ T, k, H }).sumAxis(1).reshape(.{ T, H });
+        };
         const sh = dense(flat, self.shared_gate).silu().mul(dense(flat, self.shared_up));
         const sho = dense(sh, self.shared_down);
         const sg = dense(flat, self.shared_gate_w).sigmoid();
