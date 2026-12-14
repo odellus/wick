@@ -2134,3 +2134,35 @@ All 33 expert down + 41 expert gate/up tensors now byte-native. Remaining
 levers are SPEED, not residency: gateUp5P/down5P/gateUp4xP/down6P fly kernels
 (integer WMMA specializations), fused indexed decode GEMV (§8) for 40 tok/s,
 indexer t2cat TQ1_0 (340MB), 200k context gather-based sparse attention.
+
+## 49. Sprint 13.7a — fused indexed gate/up GEMV + SiLU-product (decode dispatch fusion)
+
+Astra reply_12 §8.3: the safe first fused decode kernel preserves the
+GREEDY32-proven gemv arithmetic and fuses DISPATCHES only (storage vs
+dispatch-fusion vs integer-activation arithmetic measured separately).
+gateUpIdx4 (Q4_K nibble) / gateUpIdx5 (Q5_K byte+min) / gateUpIdx4x (IQ4_XS
+symmetric byte): each CTA computes gate row i AND up row I+i for its route
+slot (grid {I/16, slots}), z = silu(g)*u in f32. Rounding points preserved
+exactly: acc f32 -> f16 (gemv output) -> f32 (x.dtype) -> silu/mul f32 ->
+f16 (dn input). One dispatch replaces gemv + split + silu + mul per layer;
+gu output write halves (2I -> I). MoE.step/step2 packed paths emit act
+[k/Tk,1,I] directly; f16 fallback keeps the old chain; grouped prefill
+unchanged.
+
+**Result (canonical selftest):** GREEDY32 **bit-exact**, France/affine
+**16/16**, diverse **16.2344 == cap16 f16-grouped ref (Δ0.0000)** — the
+fused kernel is numerically identical to the reference chain on the diverse
+prompt. TTFT 436ms, exit 0. Unit test PASSED.
+- Warmed decode (256-tok essay ×3): first pass 20.24/19.77/19.16 (autotune
+  cold for new kernel names), warmed re-run **22.93/22.91/20.79 tok/s** =
+  NEUTRAL vs 13.6d 23.03/19.27/23.40 (run noise ±15%). Dispatch fusion alone
+  does not move wall time yet — decode is bound by TOTAL dispatch count
+  (~1400/token, §35); gu fusion removes ~4/layer of those. Value: exact
+  numerics + the §8 target graph (z [Tk,I]) that 13.7b downIdxReduce and the
+  fly integer kernels build on. Astra §8 warning confirmed: do not optimize
+  solely against kernel count.
+
+Next: 13.7b downIdxReduce (§8.4 version 1 — fused route loop r=0..R-1,
+deterministic accumulation order, NO atomics; Q5 sc/mn-32 + Q6 sc8-16+d-256
+variants) replaces dn gemv + route-weight mul + sumAxis. Then fly
+integer-WMMA specializations + i8 dot4 activations (§8.2).
