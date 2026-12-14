@@ -1346,17 +1346,21 @@ pub const MoE = struct {
         if (cfg.norm_topk_prob) w = w.div(w.sumAxis(1).broadcastTo(w.shape()));
         const idx = tk.indices.reshape(.{k}); // [k] i32
         const xe = flat.reshape(.{ 1, 1, H }).broadcastTo(.init(.{ k, 1, H }, x.dtype()));
-        const g = if (self.guPacked()) blk: {
+        // 13.7a: packed paths fuse gate/up GEMV + SiLU-product in one kernel
+        // (gateUpIdx*, §8.3); f16 fallback keeps the split/silu/mul chain.
+        const act = if (self.guPacked()) blk: {
             const x2 = flat.convert(.f16).broadcastTo(.init(.{ k, H }, .f16));
-            break :blk affine.gemvIdx(2 * I, H, k, x2, idx, self.gu_q.?, self.gu_sc.?, self.gu_mn.?).reshape(.{ k, 1, 2 * I }).convert(x.dtype());
+            break :blk affine.gateUpIdx4(2 * I, H, k, x2, idx, self.gu_q.?, self.gu_sc.?, self.gu_mn.?).reshape(.{ k, 1, I }).convert(x.dtype());
         } else if (self.gu5Packed()) blk: {
             const x2 = flat.convert(.f16).broadcastTo(.init(.{ k, H }, .f16));
-            break :blk affine.gemv5Idx(2 * I, H, k, x2, idx, self.gu5_q.?, self.gu5_sc.?, self.gu5_mn.?).reshape(.{ k, 1, 2 * I }).convert(x.dtype());
+            break :blk affine.gateUpIdx5(2 * I, H, k, x2, idx, self.gu5_q.?, self.gu5_sc.?, self.gu5_mn.?).reshape(.{ k, 1, I }).convert(x.dtype());
         } else if (self.gu4xPacked()) blk: {
             const x2 = flat.convert(.f16).broadcastTo(.init(.{ k, H }, .f16));
-            break :blk affine.gemvSymIdx(2 * I, H, k, x2, idx, self.gu4x_q.?, self.gu4x_sc.?).reshape(.{ k, 1, 2 * I }).convert(x.dtype());
-        } else bmmNd(xe, gatherExpert(self.gate_up orelse @panic("MoE.step: no gate_up weights"), idx, E, H, 2 * I).dequant()); // [k,1,2I]
-        const act = g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
+            break :blk affine.gateUpIdx4x(2 * I, H, k, x2, idx, self.gu4x_q.?, self.gu4x_sc.?).reshape(.{ k, 1, I }).convert(x.dtype());
+        } else blk: {
+            const g = bmmNd(xe, gatherExpert(self.gate_up orelse @panic("MoE.step: no gate_up weights"), idx, E, H, 2 * I).dequant()); // [k,1,2I]
+            break :blk g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
+        };
         const eo = if (self.dnPacked()) blk: {
             const a2 = act.reshape(.{ k, I }).convert(.f16);
             break :blk affine.gemv5Idx(H, I, k, a2, idx, self.dn_q.?, self.dn_sc.?, self.dn_mn.?).reshape(.{ k, 1, H }).convert(x.dtype());
@@ -1389,17 +1393,19 @@ pub const MoE = struct {
         if (cfg.norm_topk_prob) w = w.div(w.sumAxis(1).broadcastTo(w.shape()));
         const idx = tk.indices.reshape(.{Tk}); // [T*k] i32
         const xe = flat.reshape(.{ T, 1, 1, H }).broadcastTo(.init(.{ T, k, 1, H }, x.dtype())).reshape(.{ Tk, 1, H });
-        const g = if (self.guPacked()) blk: {
+        const act = if (self.guPacked()) blk: {
             const x2 = flat.convert(.f16).reshape(.{ T, 1, H }).broadcastTo(.init(.{ T, k, H }, .f16)).reshape(.{ Tk, H });
-            break :blk affine.gemvIdx(2 * I, H, Tk, x2, idx, self.gu_q.?, self.gu_sc.?, self.gu_mn.?).reshape(.{ Tk, 1, 2 * I }).convert(x.dtype());
+            break :blk affine.gateUpIdx4(2 * I, H, Tk, x2, idx, self.gu_q.?, self.gu_sc.?, self.gu_mn.?).reshape(.{ Tk, 1, I }).convert(x.dtype());
         } else if (self.gu5Packed()) blk: {
             const x2 = flat.convert(.f16).reshape(.{ T, 1, H }).broadcastTo(.init(.{ T, k, H }, .f16)).reshape(.{ Tk, H });
-            break :blk affine.gemv5Idx(2 * I, H, Tk, x2, idx, self.gu5_q.?, self.gu5_sc.?, self.gu5_mn.?).reshape(.{ Tk, 1, 2 * I }).convert(x.dtype());
+            break :blk affine.gateUpIdx5(2 * I, H, Tk, x2, idx, self.gu5_q.?, self.gu5_sc.?, self.gu5_mn.?).reshape(.{ Tk, 1, I }).convert(x.dtype());
         } else if (self.gu4xPacked()) blk: {
             const x2 = flat.convert(.f16).reshape(.{ T, 1, H }).broadcastTo(.init(.{ T, k, H }, .f16)).reshape(.{ Tk, H });
-            break :blk affine.gemvSymIdx(2 * I, H, Tk, x2, idx, self.gu4x_q.?, self.gu4x_sc.?).reshape(.{ Tk, 1, 2 * I }).convert(x.dtype());
-        } else bmmNd(xe, gatherExpert(self.gate_up orelse @panic("MoE.step2: no gate_up weights"), idx, E, H, 2 * I).dequant()); // [Tk,1,2I]
-        const act = g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
+            break :blk affine.gateUpIdx4x(2 * I, H, Tk, x2, idx, self.gu4x_q.?, self.gu4x_sc.?).reshape(.{ Tk, 1, I }).convert(x.dtype());
+        } else blk: {
+            const g = bmmNd(xe, gatherExpert(self.gate_up orelse @panic("MoE.step2: no gate_up weights"), idx, E, H, 2 * I).dequant()); // [Tk,1,2I]
+            break :blk g.slice1d(2, 0, I).silu().mul(g.slice1d(2, I, I));
+        };
         const eo = if (self.dnPacked()) blk: {
             const a2 = act.reshape(.{ Tk, I }).convert(.f16);
             break :blk affine.gemv5Idx(H, I, Tk, a2, idx, self.dn_q.?, self.dn_sc.?, self.dn_mn.?).reshape(.{ Tk, 1, H }).convert(x.dtype());

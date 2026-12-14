@@ -669,3 +669,296 @@ pub fn gemvSym6Idx(comptime N: i64, comptime K: i64, E: i64, x: Tensor, idx: Ten
     ).y;
     return Tensor.fromZml(y);
 }
+
+/// 13.7a: fused indexed gate/up GEMV + SiLU-product (Astra reply_12 §8.3).
+/// One dispatch replaces gemvIdx + split + silu + mul: each CTA computes
+/// gate row i AND up row I+i for route slot pid_e, z = silu(g)*u in f32.
+/// Rounding points preserved vs the GREEDY32-proven chain: acc f32 -> f16
+/// (gemv output) -> f32 (x.dtype) -> silu/mul f32 -> f16 (dn input).
+/// N = 2I (full gu rows); grid {I/BN, slots}; y [slots, I] f16.
+pub fn gateUpIdx4(comptime N: i64, comptime K: i64, E: i64, x: Tensor, idx: Tensor, q: Tensor, sc: Tensor, mn: Tensor) Tensor {
+    const S = struct {
+        const Cfg = struct { BN: i32 = 16, BK: i32 = 512, N: i32 = N, K: i32 = K };
+        const Kernel = tri.Kernel(Cfg, .{
+            .name = "affine_moe_gemv_fused",
+            .inputs = &.{ "x_ptr", "idx_ptr", "q_ptr", "s_ptr", "m_ptr" },
+            .outputs = &.{"y"},
+            .run = run,
+        });
+        fn run(b: *tri.Builder, cfg: Cfg) tri.FinishError!void {
+            const a = try b.declareArgs(.{
+                .x_ptr = .{ .ptr = .f16 }, .idx_ptr = .{ .ptr = .i32 }, .q_ptr = .{ .ptr = .i8 },
+                .s_ptr = .{ .ptr = .f16 }, .m_ptr = .{ .ptr = .f16 },
+                .y_ptr = .{ .ptr = .f16 },
+            });
+            const BN = cfg.BN; const BK = cfg.BK; const NN = cfg.N; const KK = cfg.K;
+            const BKP = @divExact(BK, 2); const BKS = @divExact(BK, 32);
+            const II = @divExact(NN, 2);
+            const pid_n = b.programId(.x); const pid_e = b.programId(.y);
+            const eidx = b.load(a.idx_ptr.addPtr(pid_e));
+            const xbase = a.x_ptr.addPtr(pid_e.mul(KK));
+            const qbase = a.q_ptr.addPtr(eidx.mul(@divExact(NN * KK, 2)));
+            const sbase = a.s_ptr.addPtr(eidx.mul(@divExact(NN * KK, 32)));
+            const mbase = a.m_ptr.addPtr(eidx.mul(@divExact(NN * KK, 32)));
+            const ybase = a.y_ptr.addPtr(pid_e.mul(II));
+            const offs_n = pid_n.mul(BN).add(b.arange(0, BN, .i32));
+            const offs_k = b.arange(0, BK, .i32);
+            const offs_kp = b.arange(0, BKP, .i32);
+            const offs_ks = b.arange(0, BKS, .i32);
+            const x_ptrs0 = xbase.addPtr(offs_k);
+            const bn = b.broadcastTo(b.expandDims(offs_n, 1).mul(@divExact(KK, 2)), &.{ BN, BKP });
+            const bk = b.broadcastTo(b.expandDims(offs_kp, 0), &.{ BN, BKP });
+            const upq = b.splat(II * @divExact(KK, 2), &.{ BN, BKP });
+            const qg_ptrs0 = qbase.addPtr(bn.add(bk));
+            const qu_ptrs0 = qbase.addPtr(bn.add(bk).add(upq));
+            const sn = b.broadcastTo(b.expandDims(offs_n, 1).mul(@divExact(KK, 32)), &.{ BN, BKS });
+            const sk = b.broadcastTo(b.expandDims(offs_ks, 0), &.{ BN, BKS });
+            const ups = b.splat(II * @divExact(KK, 32), &.{ BN, BKS });
+            const sg_ptrs0 = sbase.addPtr(sn.add(sk));
+            const su_ptrs0 = sbase.addPtr(sn.add(sk).add(ups));
+            const mg_ptrs0 = mbase.addPtr(sn.add(sk));
+            const mu_ptrs0 = mbase.addPtr(sn.add(sk).add(ups));
+            const ag0 = b.zeros(&.{BN}, .f32);
+            const au0 = b.zeros(&.{BN}, .f32);
+            var loop = b.openFor(0, @divExact(KK, BK), 1, .{ x_ptrs0, qg_ptrs0, qu_ptrs0, sg_ptrs0, su_ptrs0, mg_ptrs0, mu_ptrs0, ag0, au0 });
+            {
+                const xp = loop.carried[0]; const qgp = loop.carried[1]; const qup = loop.carried[2];
+                const sgp = loop.carried[3]; const sup = loop.carried[4];
+                const mgp = loop.carried[5]; const mup = loop.carried[6];
+                const ag = loop.carried[7]; const au = loop.carried[8];
+                const xv = b.load(xp);
+                const xb = b.broadcastTo(b.expandDims(xv, 0), &.{ BN, BK });
+                const gbyte = b.load(qgp).to(.i32).bitAnd(0xff);
+                const gcodes = b.join(gbyte.bitAnd(15), gbyte.div(16));
+                const gqv = b.reshape(gcodes, &.{ BN, BK }).to(.f16);
+                const ubyte = b.load(qup).to(.i32).bitAnd(0xff);
+                const ucodes = b.join(ubyte.bitAnd(15), ubyte.div(16));
+                const uqv = b.reshape(ucodes, &.{ BN, BK }).to(.f16);
+                const gsc = b.load(sgp); const usc = b.load(sup);
+                const gmn = b.load(mgp); const umn = b.load(mup);
+                const gqg = b.reshape(gqv, &.{ BN, BKS, 32 });
+                const uqg = b.reshape(uqv, &.{ BN, BKS, 32 });
+                const gsce = b.broadcastTo(b.expandDims(gsc, 2), &.{ BN, BKS, 32 });
+                const usce = b.broadcastTo(b.expandDims(usc, 2), &.{ BN, BKS, 32 });
+                const gmne = b.broadcastTo(b.expandDims(gmn, 2), &.{ BN, BKS, 32 });
+                const umne = b.broadcastTo(b.expandDims(umn, 2), &.{ BN, BKS, 32 });
+                const gw = b.reshape(gqg.mul(gsce).sub(gmne), &.{ BN, BK });
+                const uw = b.reshape(uqg.mul(usce).sub(umne), &.{ BN, BK });
+                const pg = b.sumOpts(gw.mul(xb).to(.f32), .{ .axis = 1 });
+                const pu = b.sumOpts(uw.mul(xb).to(.f32), .{ .axis = 1 });
+                loop.yield(.{
+                    xp.addPtr(b.splat(BK, &.{BK})),
+                    qgp.addPtr(b.splat(BKP, &.{ BN, BKP })),
+                    qup.addPtr(b.splat(BKP, &.{ BN, BKP })),
+                    sgp.addPtr(b.splat(BKS, &.{ BN, BKS })),
+                    sup.addPtr(b.splat(BKS, &.{ BN, BKS })),
+                    mgp.addPtr(b.splat(BKS, &.{ BN, BKS })),
+                    mup.addPtr(b.splat(BKS, &.{ BN, BKS })),
+                    ag.add(pg),
+                    au.add(pu),
+                });
+            }
+            const gf = loop.results[7].to(.f16).to(.f32);
+            const uf = loop.results[8].to(.f16).to(.f32);
+            const one = b.full(&.{BN}, 1.0, .f32);
+            const sig = one.div(one.add(b.exp(b.negf(gf))));
+            const z = gf.mul(sig).mul(uf);
+            b.store(ybase.addPtr(offs_n), z.to(.f16));
+        }
+    };
+    const y = S.Kernel.call(
+        .{ .x_ptr = x.z, .idx_ptr = idx.z, .q_ptr = q.z, .s_ptr = sc.z, .m_ptr = mn.z },
+        .{ .y = .init(.{ E, @divExact(N, 2) }, .f16) },
+        .{ .cfg = .{}, .grid = .{ @intCast(@divExact(N, 32)), @intCast(E), 1 }, .num_warps = 4, .num_stages = 3 },
+    ).y;
+    return Tensor.fromZml(y);
+}
+
+/// 13.7a: Q5_K byte-code variant of gateUpIdx4 (w = q*sc - mn).
+/// One dispatch replaces gemv5Idx + split + silu + mul: each CTA computes
+/// gate row i AND up row I+i for route slot pid_e, z = silu(g)*u in f32.
+/// Rounding points preserved vs the GREEDY32-proven chain: acc f32 -> f16
+/// (gemv output) -> f32 (x.dtype) -> silu/mul f32 -> f16 (dn input).
+/// N = 2I (full gu rows); grid {I/BN, slots}; y [slots, I] f16.
+pub fn gateUpIdx5(comptime N: i64, comptime K: i64, E: i64, x: Tensor, idx: Tensor, q: Tensor, sc: Tensor, mn: Tensor) Tensor {
+    const S = struct {
+        const Cfg = struct { BN: i32 = 16, BK: i32 = 512, N: i32 = N, K: i32 = K };
+        const Kernel = tri.Kernel(Cfg, .{
+            .name = "affine5_moe_gemv_fused",
+            .inputs = &.{ "x_ptr", "idx_ptr", "q_ptr", "s_ptr", "m_ptr" },
+            .outputs = &.{"y"},
+            .run = run,
+        });
+        fn run(b: *tri.Builder, cfg: Cfg) tri.FinishError!void {
+            const a = try b.declareArgs(.{
+                .x_ptr = .{ .ptr = .f16 }, .idx_ptr = .{ .ptr = .i32 }, .q_ptr = .{ .ptr = .i8 },
+                .s_ptr = .{ .ptr = .f16 }, .m_ptr = .{ .ptr = .f16 },
+                .y_ptr = .{ .ptr = .f16 },
+            });
+            const BN = cfg.BN; const BK = cfg.BK; const NN = cfg.N; const KK = cfg.K;
+            const BKS = @divExact(BK, 32);
+            const II = @divExact(NN, 2);
+            const pid_n = b.programId(.x); const pid_e = b.programId(.y);
+            const eidx = b.load(a.idx_ptr.addPtr(pid_e));
+            const xbase = a.x_ptr.addPtr(pid_e.mul(KK));
+            const qbase = a.q_ptr.addPtr(eidx.mul(NN * KK));
+            const sbase = a.s_ptr.addPtr(eidx.mul(@divExact(NN * KK, 32)));
+            const mbase = a.m_ptr.addPtr(eidx.mul(@divExact(NN * KK, 32)));
+            const ybase = a.y_ptr.addPtr(pid_e.mul(II));
+            const offs_n = pid_n.mul(BN).add(b.arange(0, BN, .i32));
+            const offs_k = b.arange(0, BK, .i32);
+            const offs_ks = b.arange(0, BKS, .i32);
+            const x_ptrs0 = xbase.addPtr(offs_k);
+            const bn = b.broadcastTo(b.expandDims(offs_n, 1).mul(KK), &.{ BN, BK });
+            const bk = b.broadcastTo(b.expandDims(offs_k, 0), &.{ BN, BK });
+            const upq = b.splat(II * KK, &.{ BN, BK });
+            const qg_ptrs0 = qbase.addPtr(bn.add(bk));
+            const qu_ptrs0 = qbase.addPtr(bn.add(bk).add(upq));
+            const sn = b.broadcastTo(b.expandDims(offs_n, 1).mul(@divExact(KK, 32)), &.{ BN, BKS });
+            const sk = b.broadcastTo(b.expandDims(offs_ks, 0), &.{ BN, BKS });
+            const ups = b.splat(II * @divExact(KK, 32), &.{ BN, BKS });
+            const sg_ptrs0 = sbase.addPtr(sn.add(sk));
+            const su_ptrs0 = sbase.addPtr(sn.add(sk).add(ups));
+            const mg_ptrs0 = mbase.addPtr(sn.add(sk));
+            const mu_ptrs0 = mbase.addPtr(sn.add(sk).add(ups));
+            const ag0 = b.zeros(&.{BN}, .f32);
+            const au0 = b.zeros(&.{BN}, .f32);
+            var loop = b.openFor(0, @divExact(KK, BK), 1, .{ x_ptrs0, qg_ptrs0, qu_ptrs0, sg_ptrs0, su_ptrs0, mg_ptrs0, mu_ptrs0, ag0, au0 });
+            {
+                const xp = loop.carried[0]; const qgp = loop.carried[1]; const qup = loop.carried[2];
+                const sgp = loop.carried[3]; const sup = loop.carried[4];
+                const mgp = loop.carried[5]; const mup = loop.carried[6];
+                const ag = loop.carried[7]; const au = loop.carried[8];
+                const xv = b.load(xp);
+                const xb = b.broadcastTo(b.expandDims(xv, 0), &.{ BN, BK });
+                const gqv = b.load(qgp).to(.f16);
+                const uqv = b.load(qup).to(.f16);
+                const gsc = b.load(sgp); const usc = b.load(sup);
+                const gmn = b.load(mgp); const umn = b.load(mup);
+                const gqg = b.reshape(gqv, &.{ BN, BKS, 32 });
+                const uqg = b.reshape(uqv, &.{ BN, BKS, 32 });
+                const gsce = b.broadcastTo(b.expandDims(gsc, 2), &.{ BN, BKS, 32 });
+                const usce = b.broadcastTo(b.expandDims(usc, 2), &.{ BN, BKS, 32 });
+                const gmne = b.broadcastTo(b.expandDims(gmn, 2), &.{ BN, BKS, 32 });
+                const umne = b.broadcastTo(b.expandDims(umn, 2), &.{ BN, BKS, 32 });
+                const gw = b.reshape(gqg.mul(gsce).sub(gmne), &.{ BN, BK });
+                const uw = b.reshape(uqg.mul(usce).sub(umne), &.{ BN, BK });
+                const pg = b.sumOpts(gw.mul(xb).to(.f32), .{ .axis = 1 });
+                const pu = b.sumOpts(uw.mul(xb).to(.f32), .{ .axis = 1 });
+                loop.yield(.{
+                    xp.addPtr(b.splat(BK, &.{BK})),
+                    qgp.addPtr(b.splat(BK, &.{ BN, BK })),
+                    qup.addPtr(b.splat(BK, &.{ BN, BK })),
+                    sgp.addPtr(b.splat(BKS, &.{ BN, BKS })),
+                    sup.addPtr(b.splat(BKS, &.{ BN, BKS })),
+                    mgp.addPtr(b.splat(BKS, &.{ BN, BKS })),
+                    mup.addPtr(b.splat(BKS, &.{ BN, BKS })),
+                    ag.add(pg),
+                    au.add(pu),
+                });
+            }
+            const gf = loop.results[7].to(.f16).to(.f32);
+            const uf = loop.results[8].to(.f16).to(.f32);
+            const one = b.full(&.{BN}, 1.0, .f32);
+            const sig = one.div(one.add(b.exp(b.negf(gf))));
+            const z = gf.mul(sig).mul(uf);
+            b.store(ybase.addPtr(offs_n), z.to(.f16));
+        }
+    };
+    const y = S.Kernel.call(
+        .{ .x_ptr = x.z, .idx_ptr = idx.z, .q_ptr = q.z, .s_ptr = sc.z, .m_ptr = mn.z },
+        .{ .y = .init(.{ E, @divExact(N, 2) }, .f16) },
+        .{ .cfg = .{}, .grid = .{ @intCast(@divExact(N, 32)), @intCast(E), 1 }, .num_warps = 4, .num_stages = 3 },
+    ).y;
+    return Tensor.fromZml(y);
+}
+
+/// 13.7a: IQ4_XS symmetric variant of gateUpIdx4 (w = q*sc, no min).
+/// One dispatch replaces gemvSymIdx + split + silu + mul: each CTA computes
+/// gate row i AND up row I+i for route slot pid_e, z = silu(g)*u in f32.
+/// Rounding points preserved vs the GREEDY32-proven chain: acc f32 -> f16
+/// (gemv output) -> f32 (x.dtype) -> silu/mul f32 -> f16 (dn input).
+/// N = 2I (full gu rows); grid {I/BN, slots}; y [slots, I] f16.
+pub fn gateUpIdx4x(comptime N: i64, comptime K: i64, E: i64, x: Tensor, idx: Tensor, q: Tensor, sc: Tensor) Tensor {
+    const S = struct {
+        const Cfg = struct { BN: i32 = 16, BK: i32 = 512, N: i32 = N, K: i32 = K };
+        const Kernel = tri.Kernel(Cfg, .{
+            .name = "affinesym_moe_gemv_fused",
+            .inputs = &.{ "x_ptr", "idx_ptr", "q_ptr", "s_ptr" },
+            .outputs = &.{"y"},
+            .run = run,
+        });
+        fn run(b: *tri.Builder, cfg: Cfg) tri.FinishError!void {
+            const a = try b.declareArgs(.{
+                .x_ptr = .{ .ptr = .f16 }, .idx_ptr = .{ .ptr = .i32 }, .q_ptr = .{ .ptr = .i8 },
+                .s_ptr = .{ .ptr = .f16 },
+                .y_ptr = .{ .ptr = .f16 },
+            });
+            const BN = cfg.BN; const BK = cfg.BK; const NN = cfg.N; const KK = cfg.K;
+            const BKS = @divExact(BK, 32);
+            const II = @divExact(NN, 2);
+            const pid_n = b.programId(.x); const pid_e = b.programId(.y);
+            const eidx = b.load(a.idx_ptr.addPtr(pid_e));
+            const xbase = a.x_ptr.addPtr(pid_e.mul(KK));
+            const qbase = a.q_ptr.addPtr(eidx.mul(NN * KK));
+            const sbase = a.s_ptr.addPtr(eidx.mul(@divExact(NN * KK, 32)));
+            const ybase = a.y_ptr.addPtr(pid_e.mul(II));
+            const offs_n = pid_n.mul(BN).add(b.arange(0, BN, .i32));
+            const offs_k = b.arange(0, BK, .i32);
+            const offs_ks = b.arange(0, BKS, .i32);
+            const x_ptrs0 = xbase.addPtr(offs_k);
+            const bn = b.broadcastTo(b.expandDims(offs_n, 1).mul(KK), &.{ BN, BK });
+            const bk = b.broadcastTo(b.expandDims(offs_k, 0), &.{ BN, BK });
+            const upq = b.splat(II * KK, &.{ BN, BK });
+            const qg_ptrs0 = qbase.addPtr(bn.add(bk));
+            const qu_ptrs0 = qbase.addPtr(bn.add(bk).add(upq));
+            const sn = b.broadcastTo(b.expandDims(offs_n, 1).mul(@divExact(KK, 32)), &.{ BN, BKS });
+            const sk = b.broadcastTo(b.expandDims(offs_ks, 0), &.{ BN, BKS });
+            const ups = b.splat(II * @divExact(KK, 32), &.{ BN, BKS });
+            const sg_ptrs0 = sbase.addPtr(sn.add(sk));
+            const su_ptrs0 = sbase.addPtr(sn.add(sk).add(ups));
+            const ag0 = b.zeros(&.{BN}, .f32);
+            const au0 = b.zeros(&.{BN}, .f32);
+            var loop = b.openFor(0, @divExact(KK, BK), 1, .{ x_ptrs0, qg_ptrs0, qu_ptrs0, sg_ptrs0, su_ptrs0, ag0, au0 });
+            {
+                const xp = loop.carried[0]; const qgp = loop.carried[1]; const qup = loop.carried[2];
+                const sgp = loop.carried[3]; const sup = loop.carried[4];
+                const ag = loop.carried[5]; const au = loop.carried[6];
+                const xv = b.load(xp);
+                const xb = b.broadcastTo(b.expandDims(xv, 0), &.{ BN, BK });
+                const gqv = b.load(qgp).to(.f16);
+                const uqv = b.load(qup).to(.f16);
+                const gsc = b.load(sgp); const usc = b.load(sup);
+                const gqg = b.reshape(gqv, &.{ BN, BKS, 32 });
+                const uqg = b.reshape(uqv, &.{ BN, BKS, 32 });
+                const gsce = b.broadcastTo(b.expandDims(gsc, 2), &.{ BN, BKS, 32 });
+                const usce = b.broadcastTo(b.expandDims(usc, 2), &.{ BN, BKS, 32 });
+                const gw = b.reshape(gqg.mul(gsce), &.{ BN, BK });
+                const uw = b.reshape(uqg.mul(usce), &.{ BN, BK });
+                const pg = b.sumOpts(gw.mul(xb).to(.f32), .{ .axis = 1 });
+                const pu = b.sumOpts(uw.mul(xb).to(.f32), .{ .axis = 1 });
+                loop.yield(.{
+                    xp.addPtr(b.splat(BK, &.{BK})),
+                    qgp.addPtr(b.splat(BK, &.{ BN, BK })),
+                    qup.addPtr(b.splat(BK, &.{ BN, BK })),
+                    sgp.addPtr(b.splat(BKS, &.{ BN, BKS })),
+                    sup.addPtr(b.splat(BKS, &.{ BN, BKS })),
+                    ag.add(pg),
+                    au.add(pu),
+                });
+            }
+            const gf = loop.results[5].to(.f16).to(.f32);
+            const uf = loop.results[6].to(.f16).to(.f32);
+            const one = b.full(&.{BN}, 1.0, .f32);
+            const sig = one.div(one.add(b.exp(b.negf(gf))));
+            const z = gf.mul(sig).mul(uf);
+            b.store(ybase.addPtr(offs_n), z.to(.f16));
+        }
+    };
+    const y = S.Kernel.call(
+        .{ .x_ptr = x.z, .idx_ptr = idx.z, .q_ptr = q.z, .s_ptr = sc.z },
+        .{ .y = .init(.{ E, @divExact(N, 2) }, .f16) },
+        .{ .cfg = .{}, .grid = .{ @intCast(@divExact(N, 32)), @intCast(E), 1 }, .num_warps = 4, .num_stages = 3 },
+    ).y;
+    return Tensor.fromZml(y);
+}
