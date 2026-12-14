@@ -1399,7 +1399,7 @@ fn handleChat(eng: *Engine, tk: *wick.tokenizer.Gpt2, alloc: std.mem.Allocator, 
     }
 }
 
-fn handleConnection(eng: *Engine, tk: *wick.tokenizer.Gpt2, io: std.Io, alloc: std.mem.Allocator, stream: std.Io.net.Stream) !void {
+fn handleConnection(eng: *Engine, tk: *wick.tokenizer.Gpt2, io: std.Io, alloc: std.mem.Allocator, stream: std.Io.net.Stream, api_key: ?[]const u8) !void {
     var rbuf: [16384]u8 = undefined;
     var wbuf: [16384]u8 = undefined;
     var sr = stream.reader(io, &rbuf);
@@ -1407,6 +1407,20 @@ fn handleConnection(eng: *Engine, tk: *wick.tokenizer.Gpt2, io: std.Io, alloc: s
     var server = std.http.Server.init(&sr.interface, &sw.interface);
     while (true) {
         var req = server.receiveHead() catch return;
+        if (api_key) |key| {
+            var authed = false;
+            var it = req.iterateHeaders();
+            while (it.next()) |h| {
+                if (!std.ascii.eqlIgnoreCase(h.name, "authorization")) continue;
+                const v = std.mem.trim(u8, h.value, " ");
+                if (std.mem.startsWith(u8, v, "Bearer ") and std.mem.eql(u8, v["Bearer ".len..], key)) authed = true;
+            }
+            if (!authed) {
+                try req.respond("{\"error\":\"invalid or missing api key\"}", .{ .status = .unauthorized, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+                if (!req.head.keep_alive) return;
+                continue;
+            }
+        }
         const target = req.head.target;
         if (std.mem.eql(u8, target, "/v1/models")) {
             const mj = "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"owned_by\":\"wick\"}]}";
@@ -1431,7 +1445,7 @@ fn handleConnection(eng: *Engine, tk: *wick.tokenizer.Gpt2, io: std.Io, alloc: s
     }
 }
 
-fn serve(eng: *Engine, tk: *wick.tokenizer.Gpt2, io: std.Io, alloc: std.mem.Allocator, port: u16) !void {
+fn serve(eng: *Engine, tk: *wick.tokenizer.Gpt2, io: std.Io, alloc: std.mem.Allocator, port: u16, api_key: ?[]const u8) !void {
     var addr = try std.Io.net.IpAddress.parse("0.0.0.0", port);
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
@@ -1441,7 +1455,7 @@ fn serve(eng: *Engine, tk: *wick.tokenizer.Gpt2, io: std.Io, alloc: std.mem.Allo
             log.err("accept: {}", .{e});
             continue;
         };
-        handleConnection(eng, tk, io, alloc, stream) catch |e| log.err("connection: {}", .{e});
+        handleConnection(eng, tk, io, alloc, stream, api_key) catch |e| log.err("connection: {}", .{e});
         stream.close(io);
     }
 }
@@ -1662,5 +1676,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const port: u16 = if (init.environ_map.get("WICK_PORT")) |p| std.fmt.parseInt(u16, p, 10) catch 8000 else 8000;
-    try serve(eng, &tk, io, alloc, port);
+    const api_key = init.environ_map.get("WICK_API_KEY");
+    if (api_key != null) log.info("API key auth enabled (Bearer)", .{});
+    try serve(eng, &tk, io, alloc, port, api_key);
 }
