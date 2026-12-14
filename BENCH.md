@@ -2166,3 +2166,38 @@ Next: 13.7b downIdxReduce (§8.4 version 1 — fused route loop r=0..R-1,
 deterministic accumulation order, NO atomics; Q5 sc/mn-32 + Q6 sc8-16+d-256
 variants) replaces dn gemv + route-weight mul + sumAxis. Then fly
 integer-WMMA specializations + i8 dot4 activations (§8.2).
+
+## §50 — 13.7b downIdxReduce: fused down GEMV + route-weighted reduce (cd9ae9a)
+
+Astra reply_12 §8.4 **version 1** landed: `downIdx5` (Q5_K sc/mn f16 per-32,
+blk.0-31+40) and `downIdx6` (Q6_K sc8 i8 per-16 + d f16 per-256, blk.32-39)
+in affine.zig. One dispatch replaces the down gemv + eo route-mul + sumAxis
+chain AND the [Tk,1,H] intermediate. Each CTA owns an H-tile for token pid_t
+and loops the R=top-k routes in **deterministic order, NO atomics** (GREEDY32
+reproducible): partial = dot(z[slot,:], dn[e,h,:]) f32 acc -> f16 -> f32
+(preserves the eo rounding point), total += router[slot]*partial. grid
+{H/16, T, 1}, T = Tk/R. Load math copied verbatim from gemv5Idx / gemvSym6Idx.
+MoE.step/step2 packed dn paths emit routed [1/T,H] directly; f16 fallback keeps
+the eo mul+sumAxis chain. Route loop is a comptime `inline for` over the outer
+R — tri.Kernel.run receives cfg as a RUNTIME value, so cfg.R cannot bound an
+inline for (build error "inline loop condition must be comptime-known"); the
+outer comptime param R is accessible in the nested run fn.
+
+**Result (canonical selftest 137b):** GREEDY32 **bit-exact**, France/affine
+**16/16**, diverse **16.2031 within 0.5 of cap16 f16-grouped ref 16.2344
+(Δ0.0313)** — the f32 route accumulation (vs reference f16 route-mul+sum)
+shifts the top logit by 0.0313, well inside the gate. TTFT 436ms, exit 0.
+72 unit tests PASSED.
+- Warmed decode (256-tok essay ×3, two passes): cold 20.58/20.92/22.52;
+  warmed **22.52/18.65/20.36** and **19.99/20.25/18.77** = 6-run avg ~20.1
+  tok/s vs 13.7a 22.2 / 13.6d 21.9 — **NEUTRAL within ±15% run noise**, on the
+  lower side. The fused route loop cuts dispatches (dn gemv + route-mul +
+  sumAxis -> 1) and the [Tk,1,H] write, but trades CTA parallelism: decode
+  grid drops from {H/16, k=8} = 1024 CTAs to {H/16, T=1} = 128 CTAs each doing
+  8× the work. Net wall time unchanged — confirms Astra §8: dispatch count
+  alone is not the lever; the §8 target graph (z [Tk,I] -> routed [T,H] with
+  no intermediate) is the foundation for the fly integer-WMMA specializations.
+
+Next: 13.7c fly integer-WMMA specializations gateUp5P/down5P/gateUp4xP/down6P
+(§3.4/§11) + i8 dot4 activations (§8.2, only after fused reference-arithmetic
+proven). 12.10d GEMM occupancy / PREFILL_C 512 for prefill 600.
